@@ -239,6 +239,12 @@ for seg in $SEGMENTS; do
     echo "segment $seg ($want) done $(date -Is)" >>"$OUT/plan"
 done
 
+# ⛔ Leave the engine on the SHIPPED arm. The last segment is B (off), and on
+# 2026-10-01 a CPU ledger nearly ran on a pool left off two days earlier.
+got=$("$B" -c "$CFG" $KNOB on 2>/dev/null | tail -1)
+echo "knob restored to '$got' after the segments" >>"$OUT/plan"
+[ "$got" = on ] || echo "⚠ FAILED to restore $KNOB to on (engine echoed '$got')" >&2
+
 echo "done; engine and fio still running. Report with:"
 echo "  tools/page_pool_report.py $OUT"
 echo "Stop with:  pkill -x fio; $B -c $CFG stop"
