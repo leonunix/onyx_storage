@@ -152,6 +152,25 @@ def read_snapshot(path):
     return values
 
 
+def record_seconds(data_path):
+    """The record's own duration from `perf report --header-only`.
+
+    ⛔ Not the t.<window> span: that brackets perf's start-up (mmap synthesis for
+    every engine thread on every CPU), its write-out, and two `status` calls.
+    2026-10-01 p2: a 60.2 s record sat in a 124 s window, so dividing by the
+    window halved every CPU figure in the ledger.
+    """
+    try:
+        out = subprocess.run(
+            ["perf", "report", "-i", data_path, "--header-only"],
+            capture_output=True, text=True, check=False,
+        ).stdout
+    except OSError:
+        return None
+    match = re.search(r"sample duration\s*:\s*([\d.]+)\s*ms", out)
+    return float(match.group(1)) / 1000.0 if match else None
+
+
 def snapshot_busy(start, end):
     """Busy CPU-seconds system-wide, and the engine's own utime/stime, over a window.
 
@@ -305,7 +324,12 @@ def main():
     # snapshots bracket a `status` call that takes tens of seconds under load.
     # So the calibration is done in CPUs (a rate), never in CPU-seconds, and
     # the sampled record's own duration is the denominator for the profile.
-    record = float(os.environ.get("PERF_WINDOW", "0")) or None
+    record = float(os.environ.get("PERF_WINDOW", "0")) or record_seconds(
+        os.path.join(rundir, f"{which}.data")
+    )
+    if record is None:
+        print(f"⚠ could not read the record duration of {which}.data; falling back to the "
+              f"{wall:.0f}s window, which UNDERCOUNTS every CPU figure by window/record")
     # Everything below is in CPUs: samples / rate / seconds-of-record.
     cpus = lambda n: n / rate / (record or wall)
     print(f"== {rundir} [{which}]  rate {rate:.0f}Hz  busy samples {total}"
