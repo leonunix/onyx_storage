@@ -104,6 +104,27 @@ const PRIVATE_READY_WAIT: Duration = Duration::from_millis(10);
 /// finds work and a driver never blocks here at all.
 const SHARED_IDLE_READY_WAIT: Duration = Duration::from_millis(10);
 
+/// Whether a zero `ready_wait` probes the ready channel with `try_recv`.
+///
+/// `recv_timeout(Duration::ZERO)` is NOT a non-blocking probe in crossbeam:
+/// `recv(Some(deadline))` runs its whole `Backoff` (127 PAUSE + 4
+/// `sched_yield`) on an empty channel before it looks at the deadline. A pooled
+/// driver passes ZERO on every pass but one per rotation, so the old path paid
+/// four yields per barren pass — measured on nvme-box as ~389k
+/// `sched_yield`/s from the coalesce threads alone, on a box where a yielding
+/// waiter takes CPU from runnable work (memory
+/// `cpu_ledger_2_channel_spin_yield`). Runtime-flippable (IPC
+/// `coalesce-try-recv on|off`) so both arms alternate inside one process.
+static ZERO_WAIT_TRY_RECV: AtomicBool = AtomicBool::new(true);
+
+pub fn zero_wait_try_recv_enabled() -> bool {
+    ZERO_WAIT_TRY_RECV.load(Ordering::Relaxed)
+}
+
+pub fn set_zero_wait_try_recv_enabled(enabled: bool) {
+    ZERO_WAIT_TRY_RECV.store(enabled, Ordering::Relaxed);
+}
+
 /// What one pass of the admission stage achieved. A pooled driver needs to
 /// tell "this shard had nothing" apart from "this shard is finished", because
 /// only the first is a reason to move on and come back.
@@ -669,7 +690,19 @@ impl BufferFlusher {
 
         if new_entries.is_empty() {
             let recv_start = Instant::now();
-            match pool.recv_ready_timeout_for_shard(shard_idx, ready_wait) {
+            let received = if ready_wait.is_zero() && zero_wait_try_recv_enabled() {
+                pool.try_recv_ready_for_shard(shard_idx).map_err(|e| match e {
+                    crossbeam_channel::TryRecvError::Empty => {
+                        crossbeam_channel::RecvTimeoutError::Timeout
+                    }
+                    crossbeam_channel::TryRecvError::Disconnected => {
+                        crossbeam_channel::RecvTimeoutError::Disconnected
+                    }
+                })
+            } else {
+                pool.recv_ready_timeout_for_shard(shard_idx, ready_wait)
+            };
+            match received {
                 Ok(seq) => {
                     let idle_ns = recv_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     this_iter_idle_ns = this_iter_idle_ns.saturating_add(idle_ns);

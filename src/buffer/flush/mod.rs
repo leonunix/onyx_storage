@@ -485,6 +485,10 @@ pub use writer::{
     writer_read_active_batch_target_units,
 };
 
+/// Coalesce zero-wait ready probe (`try_recv` vs crossbeam's spin+yield
+/// `recv_timeout(ZERO)`). Public because the IPC surface flips it live.
+pub use stages::coalesce::{set_zero_wait_try_recv_enabled, zero_wait_try_recv_enabled};
+
 pub use failpoints::{
     clear_test_dedup_hit_failpoint, clear_test_failpoint, clear_test_packed_pause_hook,
     install_test_dedup_hit_failpoint, install_test_failpoint, install_test_packed_pause_hook,

@@ -807,6 +807,41 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // How a pooled coalesce driver probes its lane's ready channel
+                // on a zero-wait pass. `off` restores `recv_timeout(ZERO)`,
+                // which in crossbeam spins 127 PAUSE + 4 `sched_yield` before
+                // it times out: the baseline arm, told apart by
+                // `perf stat -e syscalls:sys_enter_sched_yield` per thread.
+                "coalesce-try-recv" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::buffer::flush::set_zero_wait_try_recv_enabled(true);
+                                tracing::info!("coalesce zero-wait probe: try_recv");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::buffer::flush::set_zero_wait_try_recv_enabled(false);
+                                tracing::info!("coalesce zero-wait probe: recv_timeout(0)");
+                            }
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: coalesce-try-recv [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let msg = format!(
+                        "{}\nok\n",
+                        if crate::buffer::flush::zero_wait_try_recv_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // The same switch for the LV2 commit-log sync arena, separate
                 // from `mem-arena` so the two consumers are separately
                 // measurable: one flag for both would flip them together and

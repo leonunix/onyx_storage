@@ -1,0 +1,198 @@
+#!/bin/bash
+# Interleaved A/B for the coalesce zero-wait ready probe, INSIDE ONE PROCESS.
+#
+#   coalesce_try_recv_ab.sh <tag> [config]
+#
+# What is being tested: a pooled coalesce driver passes `ready_wait = ZERO` on
+# every pass but one per rotation, and used to hand that to crossbeam's
+# `recv_timeout`. crossbeam's `recv(Some(deadline))` runs its whole `Backoff`
+# (127 PAUSE + 4 `sched_yield`) on an empty channel BEFORE it checks the
+# deadline, so each "non-blocking" probe paid four yields. CPU ledger #2
+# (2026-10-01) counted 1.17 M sched_yield/s machine-wide, 389k/s of it from the
+# coalesce threads (memory `cpu_ledger_2_channel_spin_yield`). `on` probes with
+# `try_recv`; `off` restores `recv_timeout(ZERO)` — the baseline.
+#
+# JUDGE ORDER -- mechanism first, throughput last:
+#
+#   1. self-proof   -- per-thread sched_yield/s: `flusher-coalesc` must collapse
+#                      under ON and come back under OFF. If it does not follow
+#                      the knob, the arms are one arm.
+#   2. engine CPUs  -- utime+stime of the engine process over the window
+#   3. ctx-sw/s     -- /proc/stat `ctxt`, machine-wide
+#   4. throughput   -- status delta, inside the same-arm bracket
+set -u
+
+TAG=${1:?usage: coalesce_try_recv_ab.sh <tag> [config]}
+CFG=${2:-/root/onyx_storage/config/nvme-chunklet.toml}
+B=/root/onyx_storage/target/release/onyx-storage
+OUT=/root/tryrecv/$TAG
+# Fixed burn: on this pool the ring oscillates under checkpoint pressure and
+# never satisfies a stillness gate (memory `metadb_page_pool`, p2). Match
+# regimes on ring%/MiB/s in the report instead.
+BURN=${BURN:-1200}
+# A flip changes the next probe; nothing has to drain. Settle only covers the
+# status/perf start-up skew.
+SETTLE=${SETTLE:-15}
+MEASURE=${MEASURE:-120}
+# QD256 j16d16 4k-32k randrw 70/30 — the canonical shape. ⛔ Any other QD must
+# be agreed first and stated in the conclusion (memory
+# `qd_ladder_congestion_collapse`).
+RWMIX=${RWMIX:-70}
+JOBS=${JOBS:-16}
+DEPTH=${DEPTH:-16}
+SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
+ATTACH=${ATTACH:-0}
+KNOB=coalesce-try-recv
+
+mkdir -p "$OUT"
+echo "$MEASURE" >"$OUT/measure"
+SOCK=$(sed -n 's/^socket_path *= *"\(.*\)"/\1/p' "$CFG" | head -1)
+
+# ⚠ `start` opens the chunklet pool twice inside ONE process and the second
+# flock can race the first one's release (memory
+# `chunklet_fresh_pool_double_open_flock_race`): wait until every PD is
+# lockable, drop the stale socket, retry ONLY that failure.
+start_engine() {
+    local attempt pid busy d
+    for attempt in 1 2 3 4 5 6 7 8; do
+        for _ in $(seq 1 30); do
+            busy=0
+            for d in /dev/nvme[0-9]n1; do
+                flock -n "$d" true 2>/dev/null || busy=1
+            done
+            [ "$busy" = 0 ] && break
+            sleep 1
+        done
+        [ -n "$SOCK" ] && rm -f "$SOCK" "$SOCK.io"
+        echo "=== start attempt $attempt $(date -Is)" >>"$OUT/engine.log"
+        RUST_LOG=${RUST_LOG:-"info,onyx_storage::io::block_backend=error,onyx_chunklet::pool::ld_ops=error"} \
+            nohup "$B" -c "$CFG" start -v fio-volume >>"$OUT/engine.log" 2>&1 </dev/null &
+        pid=$!
+        for _ in $(seq 1 20); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "engine pid $pid (start attempt $attempt)" >>"$OUT/plan"
+            ENGINE_PID=$pid
+            return 0
+        fi
+        if ! tail -5 "$OUT/engine.log" | grep -qE "flock|held by another|PoolLocked"; then
+            echo "FAIL: engine exited, and not on the flock race (see $OUT/engine.log)" >&2
+            return 1
+        fi
+        sleep 3
+    done
+    echo "FAIL: engine lost the flock race 8 times in a row" >&2
+    return 1
+}
+
+if [ "$ATTACH" = "0" ]; then
+    start_engine || exit 1
+fi
+ENGINE_PID=${ENGINE_PID:-$(pgrep -x onyx-storage | head -1)}
+[ -n "$ENGINE_PID" ] || { echo "FAIL: no onyx-storage process" >&2; exit 1; }
+
+UBLK=""
+for _ in $(seq 1 360); do
+    UBLK=$(ls -1 /dev/ublkb* 2>/dev/null | head -1)
+    [ -n "$UBLK" ] && break
+    if ! kill -0 "$ENGINE_PID" 2>/dev/null; then
+        echo "FAIL: engine died before ublk came up (see $OUT/engine.log)" >&2
+        exit 1
+    fi
+    sleep 2
+done
+[ -n "$UBLK" ] || { echo "FAIL: no /dev/ublkb* (see $OUT/engine.log)" >&2; exit 1; }
+sleep 5
+
+# ⭐ Self-proof of the SWITCH, both ways, before any measurement. An engine
+# built before this knob answers with an error, which fails here — that is the
+# "rsync ≠ rebuild" guard. ⚠ `tail -1`, stderr dropped: the CLI logs first.
+for want in off on; do
+    got=$("$B" -c "$CFG" $KNOB "$want" 2>/dev/null | tail -1)
+    if [ "$got" != "$want" ]; then
+        echo "FAIL self-proof: asked for '$want', engine echoed '$got'" >&2
+        exit 2
+    fi
+done
+echo "self-proof ok: $KNOB moves both ways" >>"$OUT/plan"
+
+# ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
+# whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
+# pool-OFF engine).
+for k in metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2; do
+    got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)
+    if [ "$got" != on ]; then
+        echo "FAIL: $k reads '$got', not the shipped 'on'" >&2
+        exit 2
+    fi
+done
+echo "other knobs read back on: metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2" >>"$OUT/plan"
+
+NSEG=$(echo "$SEGMENTS" | wc -w)
+RUNTIME=$((BURN + NSEG * (SETTLE + MEASURE + 60) + 300))
+fio --name=onyx-tryrecv --filename="$UBLK" --direct=1 --ioengine=io_uring \
+    --rw=randrw --rwmixread="$RWMIX" --bsrange=4k-32k --iodepth="$DEPTH" \
+    --numjobs="$JOBS" --runtime="$RUNTIME" --time_based --group_reporting \
+    --refill_buffers --write_bw_log="$OUT/bw" --log_avg_msec=5000 \
+    >"$OUT/fio.log" 2>&1 </dev/null &
+FIOPID=$!
+echo "fio pid $FIOPID ublk=$UBLK runtime ${RUNTIME}s segments: $SEGMENTS" >>"$OUT/plan"
+
+# Engine CPU ticks (utime + stime), fields 14/15 of /proc/<pid>/stat. The comm
+# field has no spaces here, so plain field numbering holds.
+engine_ticks() {
+    awk '{print $14 + $15}' "/proc/$ENGINE_PID/stat" 2>/dev/null
+}
+
+# Machine-wide: busy ticks, total ticks, context switches.
+machine_snapshot() {
+    awk '/^cpu / {t=0; for (i=2; i<=NF; i++) t+=$i; print "busy", t-$5-$6; print "total", t}
+         /^ctxt / {print "ctxt", $2}' /proc/stat
+}
+
+sleep "$BURN"
+echo "burn done after ${BURN}s $(date -Is)" >>"$OUT/plan"
+
+for seg in $SEGMENTS; do
+    case "$seg" in
+        A*) want=on ;;
+        B*) want=off ;;
+    esac
+    got=$("$B" -c "$CFG" $KNOB "$want" 2>/dev/null | tail -1)
+    if [ "$got" != "$want" ]; then
+        echo "FAIL: segment $seg wanted '$want', engine echoed '$got'" >&2
+        exit 2
+    fi
+    echo "$got" >"$OUT/knob.$seg"
+    sleep "$SETTLE"
+
+    date +%s.%N >"$OUT/t.$seg.start"
+    engine_ticks >"$OUT/ticks.$seg.start"
+    machine_snapshot >"$OUT/stat.$seg.start"
+    "$B" -c "$CFG" status >"$OUT/status.$seg.start" 2>/dev/null
+    # Both perf runs sit inside the status window. Counting, not recording: at
+    # ~1 M events/s a `perf record` of the tracepoint is itself the load.
+    perf stat -a -x, -e syscalls:sys_enter_sched_yield,syscalls:sys_enter_futex \
+        -- sleep "$MEASURE" 2>"$OUT/yield.$seg" &
+    STATPID=$!
+    perf stat --per-thread -p "$ENGINE_PID" -x, -e syscalls:sys_enter_sched_yield \
+        -- sleep "$MEASURE" 2>"$OUT/yield_thread.$seg" &
+    THRPID=$!
+    wait "$STATPID" "$THRPID" 2>/dev/null
+    "$B" -c "$CFG" status >"$OUT/status.$seg.end" 2>/dev/null
+    machine_snapshot >"$OUT/stat.$seg.end"
+    engine_ticks >"$OUT/ticks.$seg.end"
+    date +%s.%N >"$OUT/t.$seg.end"
+    echo "segment $seg ($want) done $(date -Is)" >>"$OUT/plan"
+done
+
+# ⛔ Leave the engine on the SHIPPED arm. The last segment is B (off).
+got=$("$B" -c "$CFG" $KNOB on 2>/dev/null | tail -1)
+echo "knob restored to '$got' after the segments" >>"$OUT/plan"
+[ "$got" = on ] || echo "⚠ FAILED to restore $KNOB to on (engine echoed '$got')" >&2
+
+echo "done; engine and fio still running. Report with:"
+echo "  tools/coalesce_try_recv_report.py $OUT"
+echo "Stop with:  pkill -x fio; $B -c $CFG stop"

@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Report a `coalesce_try_recv_ab.sh` run in the order the judge has to read it.
+
+Mechanism first, throughput last. The change removes waiting work (crossbeam's
+127-PAUSE + 4-`sched_yield` backoff on every zero-wait coalesce probe); the
+direct effect is fewer yields from `flusher-coalesc` threads. Whether the freed
+CPU turns into MiB/s is a separate, weaker question.
+
+    1. self-proof: `flusher-coalesc` sched_yield/s follows the knob
+    2. engine CPUs (utime + stime) and machine busy CPUs
+    3. context switches/s, futex/s
+    4. MiB/s, inside the same-arm bracket
+
+Usage:  coalesce_try_recv_report.py <rundir>
+"""
+import os
+import re
+import sys
+from collections import defaultdict
+
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+# Thread comms are truncated to 15 bytes (`flusher-coalesce-shared-3` ->
+# `flusher-coalesc`), so classes are grouped on that prefix.
+WATCH = "flusher-coalesc"
+
+
+def read_status(path):
+    out = {}
+    if not os.path.exists(path):
+        return out
+    # ⛔ status shares an ANSI-coloured writer with engine.log; strip first.
+    text = re.sub(r"\x1b\[[0-9;]*m", "", open(path, errors="replace").read())
+    for line in text.splitlines():
+        if line.startswith("volume_bytes:"):
+            for key, value in re.findall(r"(\w+)=(\d+)", line):
+                out[f"bytes_{key}"] = int(value)
+        elif line.startswith("buffer_physical_fill_pct:"):
+            out["ring_fill_pct"] = int(line.split(":")[1])
+    return out
+
+
+def read_float(path):
+    try:
+        return float(open(path).read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def read_kv(path):
+    out = {}
+    if os.path.exists(path):
+        for line in open(path):
+            parts = line.split()
+            if len(parts) == 2:
+                out[parts[0]] = int(parts[1])
+    return out
+
+
+def read_yield(path):
+    """{event: count} from a machine-wide `perf stat -x,` file."""
+    out = {}
+    if os.path.exists(path):
+        for line in open(path, errors="replace"):
+            f = line.strip().split(",")
+            if len(f) >= 3 and f[0].replace(".", "").isdigit():
+                out[f[2]] = float(f[0])
+    return out
+
+
+def thread_class(comm_tid):
+    """`flusher-coalesc-4711` -> `flusher-coalesc`; `ublk-io-worke-12` alike.
+
+    The tid is the trailing `-<digits>`; a per-index suffix that survived the
+    15-byte truncation (`read-pool-fg-3`) is folded too, so a class is a role.
+    """
+    name = re.sub(r"-\d+$", "", comm_tid)
+    return re.sub(r"[-_]?\d+$", "", name) or name
+
+
+def read_yield_threads(path):
+    """{thread class: count} from `perf stat --per-thread -x,`."""
+    out = defaultdict(float)
+    if os.path.exists(path):
+        for line in open(path, errors="replace"):
+            f = line.strip().split(",")
+            # comm-tid,count,unit,event,...
+            if len(f) >= 4 and f[1].replace(".", "").isdigit():
+                out[thread_class(f[0])] += float(f[1])
+    return out
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    run = sys.argv[1]
+    segments = [m.group(1) for n in os.listdir(run) if (m := re.fullmatch(r"t\.(\w+)\.start", n))]
+    # Chronological, which is what the drift check needs.
+    segments.sort(key=lambda s: read_float(os.path.join(run, f"t.{s}.start")) or 0)
+
+    rows = []
+    for seg in segments:
+        p = lambda name: os.path.join(run, name)  # noqa: E731
+        start, end = read_status(p(f"status.{seg}.start")), read_status(p(f"status.{seg}.end"))
+        t0, t1 = read_float(p(f"t.{seg}.start")), read_float(p(f"t.{seg}.end"))
+        if not start or not end or t0 is None or t1 is None:
+            continue
+        wall = t1 - t0
+        delta = lambda key: end.get(key, 0) - start.get(key, 0)  # noqa: E731
+        ticks0, ticks1 = read_float(p(f"ticks.{seg}.start")), read_float(p(f"ticks.{seg}.end"))
+        m0, m1 = read_kv(p(f"stat.{seg}.start")), read_kv(p(f"stat.{seg}.end"))
+        ys = read_yield(p(f"yield.{seg}"))
+        threads = read_yield_threads(p(f"yield_thread.{seg}"))
+        knob_path = p(f"knob.{seg}")
+        knob = open(knob_path).read().strip() if os.path.exists(knob_path) else "?"
+        # perf counts cover MEASURE, not the status window around it (which
+        # also holds the status calls); fall back to wall only if unrecorded.
+        perf_secs = read_float(p("measure")) or wall
+        rows.append({
+            "seg": seg,
+            "knob": knob,
+            "yield_s": ys.get("syscalls:sys_enter_sched_yield", 0) / perf_secs if ys else None,
+            "futex_s": ys.get("syscalls:sys_enter_futex", 0) / perf_secs if ys else None,
+            "coal_s": threads.get(WATCH, 0) / perf_secs if threads else None,
+            "threads": {k: v / perf_secs for k, v in threads.items()},
+            "eng_cpu": (ticks1 - ticks0) / CLK_TCK / wall if ticks0 is not None and ticks1 is not None else None,
+            "busy_cpu": (m1["busy"] - m0["busy"]) / CLK_TCK / wall if m0 and m1 else None,
+            "ctxt_s": (m1["ctxt"] - m0["ctxt"]) / wall if m0 and m1 else None,
+            "mibs": (delta("bytes_write") + delta("bytes_read")) / wall / (1 << 20),
+            "write_mibs": delta("bytes_write") / wall / (1 << 20),
+            "ring": end.get("ring_fill_pct"),
+        })
+
+    if not rows:
+        sys.exit(f"no complete segments in {run}")
+
+    def fmt(v, spec):
+        if v is not None:
+            return format(v, spec)
+        width = re.match(r"\d*", spec).group(0)
+        return format("-", ">" + width) if width else "-"
+
+    print(f"== {run}   arms: A = try_recv probe (on), B = recv_timeout(0) (baseline)\n")
+    print(
+        f"{'seg':>4} {'knob':>4} {'yield/s':>10} {'coalesc/s':>10} {'futex/s':>10} "
+        f"{'engCPU':>7} {'busyCPU':>7} {'ctxsw/s':>10} {'MiB/s':>8} {'wrMiB/s':>8} {'ring%':>6}"
+    )
+    for r in rows:
+        print(
+            f"{r['seg']:>4} {r['knob']:>4} {fmt(r['yield_s'], '10,.0f')} {fmt(r['coal_s'], '10,.0f')} "
+            f"{fmt(r['futex_s'], '10,.0f')} {fmt(r['eng_cpu'], '7.2f')} {fmt(r['busy_cpu'], '7.2f')} "
+            f"{fmt(r['ctxt_s'], '10,.0f')} {r['mibs']:>8.1f} {r['write_mibs']:>8.1f} "
+            f"{r['ring'] if r['ring'] is not None else '-':>6}"
+        )
+
+    # Self-proof: ON must take coalesce's yields to (near) zero, OFF must not.
+    on = [r["coal_s"] for r in rows if r["knob"] == "on" and r["coal_s"] is not None]
+    off = [r["coal_s"] for r in rows if r["knob"] == "off" and r["coal_s"] is not None]
+    if not on or not off:
+        print("\n⛔ SELF-PROOF MISSING: no per-thread yield counts — nothing below is attributable.")
+    elif max(on) >= 0.5 * min(off):
+        print(f"\n⛔ SELF-PROOF FAILED: {WATCH} yields ON {max(on):,.0f}/s vs OFF {min(off):,.0f}/s — "
+              "the arms are not the arms they are labelled as.")
+    rings = [r["ring"] for r in rows if r["ring"] is not None]
+    if rings and max(rings) - min(rings) > 10:
+        print(f"\n⚠ ring% moved {min(rings)}..{max(rings)} across segments — compare only adjacent "
+              "A/B pairs with matching ring%.")
+
+    def arm(prefix, key):
+        return [r[key] for r in rows if r["seg"].startswith(prefix) and r[key] is not None]
+
+    mean = lambda xs: sum(xs) / len(xs) if xs else None  # noqa: E731
+    print("\n-- arm means (A = try_recv, B = baseline), with each arm's own spread")
+    for key, label, better in (
+        ("coal_s", "coalesc y/s", "lower"),
+        ("yield_s", "yield/s", "lower"),
+        ("eng_cpu", "engine CPU", "lower"),
+        ("busy_cpu", "busy CPU", "lower"),
+        ("ctxt_s", "ctx-sw/s", "lower"),
+        ("futex_s", "futex/s", "lower"),
+        ("mibs", "MiB/s", "higher"),
+        ("write_mibs", "write MiB/s", "higher"),
+    ):
+        a, b = arm("A", key), arm("B", key)
+        if not a or not b:
+            continue
+        ma, mb = mean(a), mean(b)
+        delta = 100.0 * (ma - mb) / mb if mb else float("nan")
+        spread = lambda xs, m: 100.0 * (max(xs) - min(xs)) / m if m else float("nan")  # noqa: E731
+        verdict = "EFFECT > both spreads" if abs(delta) > max(spread(a, ma), spread(b, mb)) else "inside the spread"
+        print(
+            f"   {label:<12} A {ma:>11,.2f} (±{spread(a, ma):5.1f}%)   B {mb:>11,.2f} (±{spread(b, mb):5.1f}%)"
+            f"   A vs B {delta:+7.1f}%  ({better}; {verdict})"
+        )
+
+    print("\n-- sched_yield/s by thread class (arm mean, top 12 by baseline)")
+    classes = defaultdict(lambda: {"A": [], "B": []})
+    for r in rows:
+        for name, rate in r["threads"].items():
+            classes[name][r["seg"][0]].append(rate)
+    top = sorted(classes.items(), key=lambda kv: -(mean(kv[1]["B"]) or 0))[:12]
+    for name, arms in top:
+        print(f"   {name:<18} A {mean(arms['A']) or 0:>11,.0f}   B {mean(arms['B']) or 0:>11,.0f}")
+
+
+if __name__ == "__main__":
+    main()

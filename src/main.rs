@@ -194,6 +194,17 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip how a pooled coalesce driver probes its ready channel on a
+    /// zero-wait pass.
+    ///
+    /// `on` (default) uses `try_recv`. `off` restores `recv_timeout(ZERO)`,
+    /// which crossbeam serves by spinning 127 PAUSE + 4 `sched_yield` before it
+    /// looks at the deadline — the baseline arm for the wait-strategy work;
+    /// `perf stat -e syscalls:sys_enter_sched_yield` tells the two apart.
+    CoalesceTryRecv {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or set the LV3 write-bundle width (`flush.stripe_run_max_stripes`).
     ///
     /// How many consecutive exactly-full stripe groups share one contiguous extent
@@ -1380,6 +1391,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("mem-arena-lv2 {s}"),
                 None => "mem-arena-lv2".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::CoalesceTryRecv { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "coalesce-try-recv talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("coalesce-try-recv {s}"),
+                None => "coalesce-try-recv".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");
