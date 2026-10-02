@@ -48,6 +48,27 @@ pub fn set_lv2_park_first_enabled(enabled: bool) {
     LV2_PARK_FIRST.store(enabled, Ordering::Relaxed);
 }
 
+/// Park-first receives on the foreground IO path: a ublk io worker waiting
+/// for its next request, and `ZoneManager` waiting for a read-pool reply.
+/// ~255k sched_yield/s came from ublk-io-worker in CPU ledger #2.
+///
+/// Default OFF, measured. nvme-box 2026-10-02, QD256 randrw 70/30, 6
+/// interleaved 120 s segments in one process: ublk-io-worker sched_yield
+/// 251-281k/s -> 3-4k/s, but engine CPU 30.01 vs 29.95 and MiB/s -0.7 %, and
+/// mean READ latency was higher with it on in all three pairs (2375/2359,
+/// 2473/2257, 2086/2001 us on/off). Read replies often land inside the spin, so
+/// parking at once adds a wake to the foreground path. Re-measure on direct-io
+/// before flipping.
+static IO_PARK_FIRST: AtomicBool = AtomicBool::new(false);
+
+pub fn io_park_first_enabled() -> bool {
+    IO_PARK_FIRST.load(Ordering::Relaxed)
+}
+
+pub fn set_io_park_first_enabled(enabled: bool) {
+    IO_PARK_FIRST.store(enabled, Ordering::Relaxed);
+}
+
 /// Blocking receive with no spin or yield before parking.
 pub fn recv_park<T>(rx: &Receiver<T>) -> Result<T, RecvError> {
     let mut sel = Select::new_biased();
@@ -81,6 +102,15 @@ pub fn lv2_recv_timeout<T>(rx: &Receiver<T>, timeout: Duration) -> Result<T, Rec
         recv_timeout_park(rx, timeout)
     } else {
         rx.recv_timeout(timeout)
+    }
+}
+
+/// `recv` on the foreground IO path: park-first when the switch is on.
+pub fn io_recv<T>(rx: &Receiver<T>) -> Result<T, RecvError> {
+    if io_park_first_enabled() {
+        recv_park(rx)
+    } else {
+        rx.recv()
     }
 }
 
@@ -144,5 +174,16 @@ mod tests {
             assert_eq!(lv2_recv_timeout(&rx, Duration::from_millis(1)), Ok(on));
         }
         set_lv2_park_first_enabled(true);
+    }
+
+    #[test]
+    fn io_wrapper_follows_the_switch() {
+        let (tx, rx) = bounded(1);
+        for on in [true, false] {
+            set_io_park_first_enabled(on);
+            assert_eq!(io_park_first_enabled(), on);
+            tx.send(on).unwrap();
+            assert_eq!(io_recv(&rx), Ok(on));
+        }
     }
 }

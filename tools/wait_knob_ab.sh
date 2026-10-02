@@ -14,6 +14,10 @@
 #                      `on` parks at once (one-operation `Select`). Watch
 #                      class: persistent-slot. ⚠ The lanes sit on the ack path,
 #                      so mean write latency is a judge, not a footnote.
+#   io-park-first      foreground IO path: a ublk io worker waiting for its next
+#                      request and `ZoneManager` waiting for a read-pool reply.
+#                      Watch class: ublk-io-worker-. ⚠ Both waits are inside the
+#                      user IO latency, so mean read latency is a judge.
 #
 # CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
 # `cpu_ledger_2_channel_spin_yield`).
@@ -49,7 +53,7 @@ JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
 ATTACH=${ATTACH:-0}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -135,7 +139,7 @@ echo "self-proof ok: $KNOB moves both ways" >>"$OUT/plan"
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)

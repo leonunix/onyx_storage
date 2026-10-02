@@ -25,6 +25,7 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 WATCH_BY_KNOB = {
     "coalesce-try-recv": "flusher-coalesc",
     "lv2-park-first": "persistent-slot",
+    "io-park-first": "ublk-io-worker-",
 }
 
 

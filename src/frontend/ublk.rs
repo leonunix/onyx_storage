@@ -490,7 +490,7 @@ fn spawn_io_workers(
                         crate::affinity::ThreadRole::Ublk,
                         affinity_base + worker_idx,
                     );
-                    while let Ok(mut req) = rx.recv() {
+                    while let Ok(mut req) = crate::wait::io_recv(&rx) {
                         let sinks = req.sinks.clone();
                         let tx = &sinks.completion_tx;
                         let durable_tx = &sinks.durability_tx;

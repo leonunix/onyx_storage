@@ -793,7 +793,7 @@ impl ZoneManager {
             }
             let mut result: OnyxResult<()> = Ok(());
             for (rx, start_slot, _hazard_guards) in raw_receivers {
-                match rx.recv().map_err(|_| {
+                match crate::wait::io_recv(&rx).map_err(|_| {
                     crate::error::OnyxError::Io(std::io::Error::other("read-pool reply dropped"))
                 }) {
                     Ok(Ok(payload)) => {
@@ -818,7 +818,7 @@ impl ZoneManager {
                 if result.is_err() {
                     break;
                 }
-                match rx.recv().map_err(|_| {
+                match crate::wait::io_recv(&rx).map_err(|_| {
                     crate::error::OnyxError::Io(std::io::Error::other("read-pool reply dropped"))
                 }) {
                     Ok(Ok(payload)) => {
