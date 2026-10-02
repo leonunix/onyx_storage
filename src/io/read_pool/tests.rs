@@ -35,7 +35,7 @@ fn queued_request(purpose: ReadPurpose, pba: Pba) -> ReadRequest {
     let (reply, _rx) = bounded(1);
     ReadRequest {
         mapping: make_mapping(pba, BLOCK_SIZE, 0),
-        reply,
+        reply: Some(reply),
         enqueued_at: Instant::now(),
         purpose,
         return_unit: false,
@@ -76,7 +76,12 @@ fn full_background_queue_cannot_block_reserved_foreground_worker() {
     let worker = std::thread::spawn(move || {
         let request = receive_next(&foreground_rx, None).unwrap();
         assert_eq!(request.purpose, ReadPurpose::Foreground);
-        request.reply.send(Ok(vec![0xA5])).unwrap();
+        request
+            .reply
+            .as_ref()
+            .unwrap()
+            .send(Ok(vec![0xA5]))
+            .unwrap();
     });
     let mut pool = ReadPool {
         senders: Some(RequestSenders {
@@ -85,6 +90,7 @@ fn full_background_queue_cannot_block_reserved_foreground_worker() {
         }),
         workers: vec![WorkerHandle { join: Some(worker) }],
         metrics: Arc::new(EngineMetrics::default()),
+        inline: None,
     };
 
     let _background_reply = pool
@@ -470,4 +476,110 @@ fn read_pool_backend_round_trip_raid6() {
         .submit_read(make_mapping(Pba(0), BLOCK_SIZE, crc))
         .unwrap();
     assert_eq!(got, payload);
+}
+
+/// Serialises the tests that flip the process-wide `read-inline` switch.
+static READ_INLINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One raw 2-block extent at PBA 0..2 plus a 2-LBA uncompressed unit at
+/// PBA 4..6, behind a `start_backend` pool (a `RawDevice` is a `BlockBackend`).
+fn foreground_fixture() -> (
+    ReadPool,
+    Arc<EngineMetrics>,
+    Vec<BlockmapValue>,
+    BlockmapValue,
+    Vec<u8>,
+    Vec<u8>,
+    NamedTempFile,
+) {
+    let (dev, tmp) = fresh_device();
+    let engine = IoEngine::new_raw(dev, false);
+    let mut raw = Vec::new();
+    let mut raw_bytes = Vec::new();
+    for i in 0..2u64 {
+        let payload = vec![0x50 + i as u8; BLOCK_SIZE as usize];
+        write_uncompressed(&engine, Pba(i), &payload);
+        raw_bytes.extend_from_slice(&payload);
+        raw.push(make_mapping(Pba(i), BLOCK_SIZE, crc32fast::hash(&payload)));
+    }
+    let unit_bytes = 2 * BLOCK_SIZE as usize;
+    let mut unit = vec![0u8; unit_bytes];
+    for (i, chunk) in unit.chunks_mut(BLOCK_SIZE as usize).enumerate() {
+        chunk.fill(0x60 + i as u8);
+    }
+    engine.write_blocks(Pba(4), &unit).unwrap();
+    let mut unit_mapping = make_mapping(Pba(4), unit_bytes as u32, crc32fast::hash(&unit));
+    unit_mapping.unit_original_size = unit_bytes as u32;
+    unit_mapping.unit_lba_count = 2;
+
+    let backend: Arc<dyn BlockBackend> =
+        Arc::new(RawDevice::open_or_create(tmp.path(), 4 * 1024 * 1024).unwrap());
+    let metrics = Arc::new(EngineMetrics::default());
+    let pool = ReadPool::start_backend(1, backend, 0, BLOCK_SIZE, false, metrics.clone()).unwrap();
+    (pool, metrics, raw, unit_mapping, raw_bytes, unit, tmp)
+}
+
+#[test]
+fn read_foreground_inline_matches_pool() {
+    let _guard = READ_INLINE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (pool, metrics, raw, unit_mapping, raw_bytes, unit, _tmp) = foreground_fixture();
+    let reads = || {
+        vec![
+            ForegroundRead::RawExtent(raw.clone()),
+            ForegroundRead::Unit(unit_mapping),
+        ]
+    };
+
+    set_read_inline_enabled(false);
+    let via_pool: Vec<Vec<u8>> = pool
+        .read_foreground(reads())
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(metrics.read_pool_requests.load(Ordering::Relaxed), 2);
+
+    set_read_inline_enabled(true);
+    let (calls_before, reads_before) = read_inline_stats();
+    let inline: Vec<Vec<u8>> = pool
+        .read_foreground(reads())
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let (calls_after, reads_after) = read_inline_stats();
+    set_read_inline_enabled(true);
+
+    assert_eq!(via_pool, vec![raw_bytes, unit]);
+    assert_eq!(inline, via_pool);
+    // Inline never touched the pool, and both reads went through one call.
+    assert_eq!(metrics.read_pool_requests.load(Ordering::Relaxed), 2);
+    assert!(calls_after > calls_before);
+    assert!(reads_after >= reads_before + 2);
+    assert_eq!(metrics.lv3_read_ops.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn read_foreground_inline_reports_crc_mismatch() {
+    let _guard = READ_INLINE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (pool, metrics, raw, mut unit_mapping, _, _, _tmp) = foreground_fixture();
+    unit_mapping.crc32 = unit_mapping.crc32.wrapping_add(1);
+
+    set_read_inline_enabled(true);
+    let results = pool
+        .read_foreground(vec![
+            ForegroundRead::RawExtent(raw),
+            ForegroundRead::Unit(unit_mapping),
+        ])
+        .unwrap();
+    set_read_inline_enabled(true);
+
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_ok());
+    assert!(matches!(results[1], Err(OnyxError::CrcMismatch { .. })));
+    assert_eq!(metrics.read_crc_errors.load(Ordering::Relaxed), 1);
 }

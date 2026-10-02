@@ -18,6 +18,11 @@
 #                      request and `ZoneManager` waiting for a read-pool reply.
 #                      Watch class: ublk-io-worker-. ⚠ Both waits are inside the
 #                      user IO latency, so mean read latency is a judge.
+#   read-inline        a foreground host read's LV3 reads run on the calling
+#                      ublk / direct-io worker as one chunklet `read_many_at`
+#                      instead of one read-pool request (and two wakes) per
+#                      extent. Watch class: read-pool-fg (idle under ON). ⚠ Mean
+#                      read latency is THE judge; wakes/s is the mechanism.
 #
 # CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
 # `cpu_ledger_2_channel_spin_yield`).
@@ -53,7 +58,7 @@ JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
 ATTACH=${ATTACH:-0}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"

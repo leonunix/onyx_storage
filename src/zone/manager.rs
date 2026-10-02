@@ -7,7 +7,7 @@ use crate::buffer::flush::BufferFlusher;
 use crate::buffer::pool::{BufferAppendTicket, WriteBufferPool};
 use crate::error::OnyxResult;
 use crate::io::engine::IoEngine;
-use crate::io::read_pool::ReadPool;
+use crate::io::read_pool::{ForegroundRead, ReadPool};
 use crate::meta::schema::BlockmapValue;
 use crate::meta::store::MetaStore;
 use crate::metrics::EngineMetrics;
@@ -779,58 +779,45 @@ impl ZoneManager {
         #[cfg(any(test, feature = "diagnostic-metrics"))]
         let pass4_start = Instant::now();
         let pass4_result = if let Some(pool) = self.read_pool.as_deref() {
-            let mut raw_receivers = Vec::with_capacity(raw_extents.len());
+            let mut reads = Vec::with_capacity(raw_extents.len() + groups.len());
+            let mut raw_slots = Vec::with_capacity(raw_extents.len());
+            let mut _hazard_guards = Vec::with_capacity(raw_extents.len());
             for raw in raw_extents.into_iter() {
-                let rx = pool.submit_raw_extent_read_async(raw.mappings)?;
-                raw_receivers.push((rx, raw.start_slot, raw._hazard_guards));
+                raw_slots.push(raw.start_slot);
+                _hazard_guards.push(raw._hazard_guards);
+                reads.push(ForegroundRead::RawExtent(raw.mappings));
             }
-            let mut receivers = Vec::with_capacity(groups.len());
             let mut units: Vec<ReadUnitGroup> = Vec::with_capacity(groups.len());
             for (_, group) in groups.into_iter() {
-                let rx = pool.submit_unit_read_async(group.mapping)?;
-                receivers.push(rx);
+                reads.push(ForegroundRead::Unit(group.mapping));
                 units.push(group);
             }
+            let raw_count = raw_slots.len();
             let mut result: OnyxResult<()> = Ok(());
-            for (rx, start_slot, _hazard_guards) in raw_receivers {
-                match crate::wait::io_recv(&rx).map_err(|_| {
-                    crate::error::OnyxError::Io(std::io::Error::other("read-pool reply dropped"))
-                }) {
-                    Ok(Ok(payload)) => {
-                        let start = start_slot * bs;
-                        let end = start + payload.len();
-                        if end > out_buf.len() {
-                            result = Err(crate::error::OnyxError::Compress(format!(
-                                "raw extent output out of bounds: {start}..{end} > {}",
-                                out_buf.len()
-                            )));
-                            break;
-                        }
-                        out_buf[start..end].copy_from_slice(&payload);
-                    }
-                    Ok(Err(e)) | Err(e) => {
+            for (idx, reply) in pool.read_foreground(reads)?.into_iter().enumerate() {
+                let payload = match reply {
+                    Ok(payload) => payload,
+                    Err(e) => {
                         result = Err(e);
                         break;
                     }
-                }
-            }
-            for (rx, group) in receivers.into_iter().zip(units.into_iter()) {
-                if result.is_err() {
+                };
+                if idx < raw_count {
+                    let start = raw_slots[idx] * bs;
+                    let end = start + payload.len();
+                    if end > out_buf.len() {
+                        result = Err(crate::error::OnyxError::Compress(format!(
+                            "raw extent output out of bounds: {start}..{end} > {}",
+                            out_buf.len()
+                        )));
+                        break;
+                    }
+                    out_buf[start..end].copy_from_slice(&payload);
+                } else if let Err(e) =
+                    self.fan_out_unit(&payload, &units[idx - raw_count].members, out_buf)
+                {
+                    result = Err(e);
                     break;
-                }
-                match crate::wait::io_recv(&rx).map_err(|_| {
-                    crate::error::OnyxError::Io(std::io::Error::other("read-pool reply dropped"))
-                }) {
-                    Ok(Ok(payload)) => {
-                        if let Err(e) = self.fan_out_unit(&payload, &group.members, out_buf) {
-                            result = Err(e);
-                            break;
-                        }
-                    }
-                    Ok(Err(e)) | Err(e) => {
-                        result = Err(e);
-                        break;
-                    }
                 }
             }
             result

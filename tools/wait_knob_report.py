@@ -26,6 +26,7 @@ WATCH_BY_KNOB = {
     "coalesce-try-recv": "flusher-coalesc",
     "lv2-park-first": "persistent-slot",
     "io-park-first": "ublk-io-worker-",
+    "read-inline": "read-pool-fg",
 }
 
 

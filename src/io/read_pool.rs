@@ -34,8 +34,9 @@
 //! latency SLO and may sit in its channel for milliseconds, which drags the
 //! aggregate away from the only number the foreground path cares about.
 
+use std::cell::RefCell;
 use std::os::fd::RawFd;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -121,7 +122,9 @@ impl ReadPurpose {
 
 struct ReadRequest {
     mapping: BlockmapValue,
-    reply: Sender<OnyxResult<Vec<u8>>>,
+    /// `None` for a foreground read run inline on the caller's thread, whose
+    /// result is returned instead of sent.
+    reply: Option<Sender<OnyxResult<Vec<u8>>>>,
     #[cfg(any(test, feature = "diagnostic-metrics"))]
     enqueued_at: Instant,
     purpose: ReadPurpose,
@@ -134,6 +137,12 @@ struct ReadRequest {
 }
 
 impl ReadRequest {
+    fn respond(&self, result: OnyxResult<Vec<u8>>) {
+        if let Some(reply) = &self.reply {
+            let _ = reply.send(result);
+        }
+    }
+
     fn start_pba(&self) -> crate::types::Pba {
         self.mapping.pba
     }
@@ -162,6 +171,74 @@ pub struct ReadPool {
     /// Held on the submit side too, so enqueue can charge offered load and the
     /// live channel depth to the request's class.
     metrics: Arc<EngineMetrics>,
+    /// What `read_foreground` needs to run a read on the caller's thread.
+    /// Chunklet backend only: `read_many_at` is callable from any thread
+    /// (chunklet keeps its io_uring per thread), whereas the single-fd path's
+    /// rings belong to the workers.
+    inline: Option<InlineReader>,
+}
+
+struct InlineReader {
+    backend: Arc<dyn BlockBackend>,
+    pba_offset: u64,
+    block_size: u32,
+    use_hugepages: bool,
+}
+
+/// Run foreground reads on the calling thread instead of handing them to a
+/// `read-pool-fg` worker. Off = the pool.
+///
+/// The caller (a ublk io worker or a direct-io worker) blocks on the reply
+/// anyway, so the pool hop buys no concurrency for it — it costs a wake to the
+/// worker and a wake back per request, and a host read sends 2.5 requests on
+/// average (one per raw extent / compressed unit). nvme-box 2026-10-02, QD256
+/// randrw 70/30: io-worker <-> read-pool was 83k of 324k wakes/s, 26 % of the
+/// engine's handoffs (memory `wake_edge_graph_2026_10_02`). Inline, one host
+/// read is one `read_many_at` over all of its extents; the cost is the pool's
+/// cross-request batching (4.7 requests per submit).
+///
+/// Default on. nvme-box 2026-10-02, QD256 randrw 70/30, 6 interleaved 120 s
+/// segments in one process (`/root/waitab/r1`): mean read latency lower in
+/// every pair, 1630/2223, 1435/2173, 1473/2794 us (on/off); MiB/s +3.9 /
+/// +5.2 / +12.1 %; ctx-switches -16 %; engine CPU 28.00 vs 28.71 (inside
+/// spread). read-pool-fg went idle (sched_yield 75k/s -> 0).
+static READ_INLINE: AtomicBool = AtomicBool::new(true);
+static INLINE_CALLS: AtomicU64 = AtomicU64::new(0);
+static INLINE_READS: AtomicU64 = AtomicU64::new(0);
+
+/// `worker` label on CRC logs from the inline path.
+const INLINE_WORKER: usize = usize::MAX;
+
+pub fn read_inline_enabled() -> bool {
+    READ_INLINE.load(Ordering::Relaxed)
+}
+
+pub fn set_read_inline_enabled(enabled: bool) {
+    READ_INLINE.store(enabled, Ordering::Relaxed);
+}
+
+/// `(calls, reads)` served inline since process start: the self-proof that the
+/// switch took effect.
+pub fn read_inline_stats() -> (u64, u64) {
+    (
+        INLINE_CALLS.load(Ordering::Relaxed),
+        INLINE_READS.load(Ordering::Relaxed),
+    )
+}
+
+/// One LV3 read of a foreground host IO.
+pub enum ForegroundRead {
+    /// Consecutive uncompressed 4 KiB blocks at consecutive PBAs, read as one
+    /// span; returns the raw bytes.
+    RawExtent(Vec<BlockmapValue>),
+    /// One compression unit; returns the full decoded payload.
+    Unit(BlockmapValue),
+}
+
+thread_local! {
+    /// The inline path's read buffers, kept per caller thread like a pool
+    /// worker's `BatchScratch`.
+    static INLINE_BUFS: RefCell<Vec<AlignedBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 impl ReadPool {
@@ -256,6 +333,7 @@ impl ReadPool {
             }),
             workers: handles,
             metrics,
+            inline: None,
         })
     }
 
@@ -336,6 +414,12 @@ impl ReadPool {
             }),
             workers: handles,
             metrics,
+            inline: Some(InlineReader {
+                backend,
+                pba_offset,
+                block_size,
+                use_hugepages,
+            }),
         })
     }
 
@@ -397,6 +481,138 @@ impl ReadPool {
         self.enqueue_raw_extent(first, mappings)
     }
 
+    /// Every LV3 read of one foreground host IO; results come back in `reads`
+    /// order. With `read-inline` on (and a chunklet backend) they run on this
+    /// thread as one `read_many_at`; otherwise they fan out to the pool and
+    /// are collected. The result list stops at the first error.
+    pub fn read_foreground(
+        &self,
+        reads: Vec<ForegroundRead>,
+    ) -> OnyxResult<Vec<OnyxResult<Vec<u8>>>> {
+        if let Some(inline) = self.inline.as_ref().filter(|_| read_inline_enabled()) {
+            return Ok(self.read_inline(inline, reads));
+        }
+        let mut receivers = Vec::with_capacity(reads.len());
+        for read in reads {
+            receivers.push(match read {
+                ForegroundRead::RawExtent(mappings) => {
+                    self.submit_raw_extent_read_async(mappings)?
+                }
+                ForegroundRead::Unit(mapping) => self.submit_unit_read_async(mapping)?,
+            });
+        }
+        let mut results = Vec::with_capacity(receivers.len());
+        for rx in receivers {
+            let result = crate::wait::io_recv(&rx)
+                .map_err(|_| OnyxError::Io(std::io::Error::other("read-pool reply dropped")))
+                .and_then(|r| r);
+            let failed = result.is_err();
+            results.push(result);
+            if failed {
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    fn read_inline(
+        &self,
+        inline: &InlineReader,
+        reads: Vec<ForegroundRead>,
+    ) -> Vec<OnyxResult<Vec<u8>>> {
+        let bs = inline.block_size as usize;
+        let mut requests = Vec::with_capacity(reads.len());
+        for read in reads {
+            let (mapping, raw_extent) = match read {
+                ForegroundRead::RawExtent(mappings) => {
+                    if let Err(e) = validate_raw_extent(&mappings) {
+                        return vec![Err(e)];
+                    }
+                    let Some(first) = mappings.first().copied() else {
+                        return vec![Err(OnyxError::Config(
+                            "ReadPool raw extent requires at least one mapping".into(),
+                        ))];
+                    };
+                    (first, Some(mappings))
+                }
+                ForegroundRead::Unit(mapping) => (mapping, None),
+            };
+            requests.push(ReadRequest {
+                mapping,
+                reply: None,
+                #[cfg(any(test, feature = "diagnostic-metrics"))]
+                enqueued_at: Instant::now(),
+                purpose: ReadPurpose::Foreground,
+                return_unit: true,
+                raw_extent,
+            });
+        }
+        INLINE_CALLS.fetch_add(1, Ordering::Relaxed);
+        INLINE_READS.fetch_add(requests.len() as u64, Ordering::Relaxed);
+
+        let mut sizes = Vec::with_capacity(requests.len());
+        for req in &requests {
+            let read_size = req.read_size(bs);
+            if read_size == 0 {
+                return vec![Err(OnyxError::Compress(
+                    "ReadPool: zero-length compressed unit".into(),
+                ))];
+            }
+            sizes.push(read_size);
+        }
+
+        INLINE_BUFS.with(|bufs| {
+            let mut bufs = bufs.borrow_mut();
+            for (i, &size) in sizes.iter().enumerate() {
+                if i == bufs.len() {
+                    match AlignedBuf::new(size, inline.use_hugepages) {
+                        Ok(buf) => bufs.push(buf),
+                        Err(e) => return vec![Err(e)],
+                    }
+                } else if bufs[i].len() < size {
+                    match AlignedBuf::new(size, inline.use_hugepages) {
+                        Ok(buf) => bufs[i] = buf,
+                        Err(e) => return vec![Err(e)],
+                    }
+                }
+            }
+            let res = {
+                let mut ops: Vec<(u64, &mut [u8])> = bufs
+                    .iter_mut()
+                    .zip(requests.iter().zip(&sizes))
+                    .map(|(buf, (req, &size))| {
+                        let offset = (req.start_pba().0 + inline.pba_offset) * bs as u64;
+                        (offset, &mut buf.as_mut_slice()[..size])
+                    })
+                    .collect();
+                inline.backend.read_many_at(&mut ops)
+            };
+            if let Err(e) = res {
+                return vec![Err(OnyxError::Device {
+                    path: std::path::PathBuf::from("chunklet"),
+                    reason: format!("chunklet read_many_at failed: {e}"),
+                })];
+            }
+            let mut results = Vec::with_capacity(requests.len());
+            for (i, req) in requests.iter().enumerate() {
+                let result = decode_request(
+                    &self.metrics,
+                    INLINE_WORKER,
+                    req,
+                    &bufs[i].as_slice()[..sizes[i]],
+                    sizes[i] as u32,
+                    ReadPoolClass::Foreground,
+                );
+                let failed = result.is_err();
+                results.push(result);
+                if failed {
+                    break;
+                }
+            }
+            results
+        })
+    }
+
     fn enqueue(
         &self,
         mapping: BlockmapValue,
@@ -418,7 +634,7 @@ impl ReadPool {
         sender
             .send(ReadRequest {
                 mapping,
-                reply: reply_tx,
+                reply: Some(reply_tx),
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 enqueued_at: Instant::now(),
                 purpose,
@@ -447,7 +663,7 @@ impl ReadPool {
         sender
             .send(ReadRequest {
                 mapping: first,
-                reply: reply_tx,
+                reply: Some(reply_tx),
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 enqueued_at: Instant::now(),
                 purpose: ReadPurpose::Foreground,
@@ -715,7 +931,7 @@ fn process_batch(
     for req in batch.drain(..) {
         let read_size = req.read_size(bs);
         if read_size == 0 {
-            let _ = req.reply.send(Err(OnyxError::Compress(
+            req.respond(Err(OnyxError::Compress(
                 "ReadPool: zero-length compressed unit".into(),
             )));
             continue;
@@ -727,7 +943,7 @@ fn process_batch(
         #[cfg(any(test, feature = "diagnostic-metrics"))]
         let alloc_start = Instant::now();
         if let Err(e) = scratch.prepare_buffer(slot, read_size, ctx.use_hugepages) {
-            let _ = req.reply.send(Err(e));
+            req.respond(Err(e));
             continue;
         }
         crate::diagnostic_metrics! {
@@ -783,11 +999,9 @@ fn process_uring_submit(
                 );
             }
             for req in &scratch.requests {
-                let _ = req
-                    .reply
-                    .send(Err(OnyxError::Io(std::io::Error::other(format!(
-                        "read-pool submit_batch failed: {e}"
-                    )))));
+                req.respond(Err(OnyxError::Io(std::io::Error::other(format!(
+                    "read-pool submit_batch failed: {e}"
+                )))));
             }
             return;
         }
@@ -805,7 +1019,7 @@ fn process_uring_submit(
         let offset = scratch.offsets[i];
         let cqe = &cqes[i];
         if let Some(errno) = cqe.errno() {
-            let _ = scratch.requests[i].reply.send(Err(OnyxError::Device {
+            scratch.requests[i].respond(Err(OnyxError::Device {
                 path: ctx.device_path.clone(),
                 reason: format!("io_uring read failed at offset={offset}: errno={errno}"),
             }));
@@ -813,7 +1027,7 @@ fn process_uring_submit(
         }
         let bytes = cqe.bytes().unwrap_or(0);
         if bytes != exp_bytes {
-            let _ = scratch.requests[i].reply.send(Err(OnyxError::Device {
+            scratch.requests[i].respond(Err(OnyxError::Device {
                 path: ctx.device_path.clone(),
                 reason: format!(
                     "io_uring short read at offset={offset}: got {bytes} of {exp_bytes}"
@@ -869,7 +1083,7 @@ fn process_backend_submit(
 
     if let Err(e) = res {
         for req in &scratch.requests {
-            let _ = req.reply.send(Err(OnyxError::Device {
+            req.respond(Err(OnyxError::Device {
                 path: ctx.device_path.clone(),
                 reason: format!("chunklet read_many_at failed: {e}"),
             }));
@@ -895,10 +1109,31 @@ fn finish_request(
     req: &ReadRequest,
     buf: &[u8],
     exp_bytes: u32,
-    _class: ReadPoolClass,
+    class: ReadPoolClass,
 ) {
-    ctx.metrics.lv3_read_ops.fetch_add(1, Ordering::Relaxed);
-    ctx.metrics
+    req.respond(decode_request(
+        &ctx.metrics,
+        ctx.worker_idx,
+        req,
+        buf,
+        exp_bytes,
+        class,
+    ));
+}
+
+/// CRC + decompress for one successfully-read buffer, shared by the pool
+/// workers and the inline foreground path. `worker_idx` only labels logs
+/// (`INLINE_WORKER` for the inline path).
+fn decode_request(
+    metrics: &EngineMetrics,
+    worker_idx: usize,
+    req: &ReadRequest,
+    buf: &[u8],
+    exp_bytes: u32,
+    _class: ReadPoolClass,
+) -> OnyxResult<Vec<u8>> {
+    metrics.lv3_read_ops.fetch_add(1, Ordering::Relaxed);
+    metrics
         .lv3_read_compressed_bytes
         .fetch_add(exp_bytes as u64, Ordering::Relaxed);
 
@@ -910,20 +1145,15 @@ fn finish_request(
     let decode_start = Instant::now();
     let count_crc_error = counts_as_crc_error(req.purpose);
     let result = if let Some(mappings) = req.raw_extent.as_ref() {
-        decode_raw_extent(buf, mappings, &ctx.metrics)
+        decode_raw_extent(buf, mappings, metrics)
     } else if req.return_unit {
-        decode_unit_with_crc_accounting(buf, &req.mapping, &ctx.metrics, count_crc_error)
+        decode_unit_with_crc_accounting(buf, &req.mapping, metrics, count_crc_error)
             .map(|payload| payload.into_owned())
     } else {
-        extract_lba_from_compressed_with_crc_accounting(
-            buf,
-            &req.mapping,
-            &ctx.metrics,
-            count_crc_error,
-        )
+        extract_lba_from_compressed_with_crc_accounting(buf, &req.mapping, metrics, count_crc_error)
     };
     if let Err(OnyxError::CrcMismatch { expected, actual }) = &result {
-        record_purpose_mismatch(&ctx.metrics, req.purpose);
+        record_purpose_mismatch(metrics, req.purpose);
         if matches!(
             req.purpose,
             ReadPurpose::DedupVerify
@@ -931,7 +1161,7 @@ fn finish_request(
                 | ReadPurpose::DedupVerifyCandidate
         ) {
             tracing::debug!(
-                worker = ctx.worker_idx,
+                worker = worker_idx,
                 purpose = ?req.purpose,
                 pba = req.mapping.pba.0,
                 slot_offset = req.mapping.slot_offset,
@@ -946,7 +1176,7 @@ fn finish_request(
             );
         } else {
             tracing::warn!(
-                worker = ctx.worker_idx,
+                worker = worker_idx,
                 purpose = ?req.purpose,
                 pba = req.mapping.pba.0,
                 slot_offset = req.mapping.slot_offset,
@@ -963,9 +1193,9 @@ fn finish_request(
         }
     }
     crate::diagnostic_metrics! {
-        ctx.metrics.record_read_pool_decode_ns(_class, elapsed_ns(decode_start));
+        metrics.record_read_pool_decode_ns(_class, elapsed_ns(decode_start));
     }
-    let _ = req.reply.send(result);
+    result
 }
 
 /// DIAGNOSTIC (replay CRC hunt): per-victim forensics — last LV3 write record

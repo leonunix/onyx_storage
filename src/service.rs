@@ -877,6 +877,40 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Foreground LV3 reads on the caller's thread instead of a
+                // read-pool worker (chunklet backend only). The reply carries
+                // the inline call/read counters ahead of the state line, so a
+                // flip can be proven by the counters moving.
+                "read-inline" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::io::read_pool::set_read_inline_enabled(true);
+                                tracing::info!("foreground reads: inline on the caller thread");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::io::read_pool::set_read_inline_enabled(false);
+                                tracing::info!("foreground reads: read pool");
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: read-inline [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (calls, reads) = crate::io::read_pool::read_inline_stats();
+                    let msg = format!(
+                        "inline_calls={calls} inline_reads={reads}\n{}\nok\n",
+                        if crate::io::read_pool::read_inline_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Park-first receives on the foreground IO path (ublk io
                 // worker request wait, read-pool reply wait). `off` is crossbeam's own
                 // `recv`, which spins 127 PAUSE + 4 `sched_yield` before it
