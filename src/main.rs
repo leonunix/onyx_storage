@@ -229,6 +229,13 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip splitting of uncompressed units that no free run can hold
+    /// whole into one-block units. Default `on`; `off` = fail the allocation
+    /// and retry (the old behaviour).
+    RawSplit {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or set the LV3 write-bundle width (`flush.stripe_run_max_stripes`).
     ///
     /// How many consecutive exactly-full stripe groups share one contiguous extent
@@ -1432,6 +1439,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("lv2-park-first {s}"),
                 None => "lv2-park-first".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::RawSplit { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "raw-split talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("raw-split {s}"),
+                None => "raw-split".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

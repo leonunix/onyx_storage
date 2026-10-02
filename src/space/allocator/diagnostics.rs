@@ -1,6 +1,21 @@
 use super::*;
 
 impl SpaceAllocator {
+    /// Longest free run any region's general pool holds, from the per-region
+    /// `largest_hint`s: lock-free, one atomic load per region. Lane-cached
+    /// extents are not counted, so it can read LOW but not high while no
+    /// mutation is in flight. The writer uses it to tell whether an
+    /// uncompressed multi-block unit can still be placed whole.
+    pub fn largest_free_run_hint(&self) -> u32 {
+        self.regions
+            .largest_hint
+            .iter()
+            .map(|hint| hint.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32
+    }
+
     /// Return true if the whole extent is already covered by a free extent
     /// or all its blocks are sitting in lane caches.
     pub fn is_extent_free(&self, extent: Extent) -> bool {

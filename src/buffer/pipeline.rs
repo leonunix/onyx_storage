@@ -47,6 +47,13 @@ impl DedupCompletion {
     pub fn seqs(&self) -> &[u64] {
         &self.seqs
     }
+
+    /// Account for `extra` more sub-units of a unit that already holds one
+    /// count (the writer splitting an in-flight unit). The caller's own count
+    /// keeps `remaining` above zero, so no completion can fire in between.
+    pub fn add_pending(&self, extra: u32) {
+        self.remaining.fetch_add(extra, Ordering::AcqRel);
+    }
 }
 
 /// A group of contiguous LBAs from the same volume, merged from buffer entries.
@@ -154,6 +161,12 @@ impl RawBlockPayload {
         }
     }
 
+    fn single_block(&self, position: usize) -> Self {
+        Self {
+            blocks: vec![self.blocks[position].clone()],
+        }
+    }
+
     fn block(&self, position: usize) -> &[u8] {
         self.blocks[position].bytes()
     }
@@ -192,6 +205,17 @@ impl CompressedPayload {
         match self {
             Self::Contiguous(data) => Some(data),
             Self::RawBlocks(_) => None,
+        }
+    }
+
+    /// The 4 KiB block at `position`, as its own payload.
+    fn single_block(&self, position: usize) -> Self {
+        match self {
+            Self::Contiguous(data) => {
+                let bs = BLOCK_SIZE as usize;
+                Self::Contiguous(data[position * bs..(position + 1) * bs].to_vec())
+            }
+            Self::RawBlocks(data) => Self::RawBlocks(data.single_block(position)),
         }
     }
 
@@ -275,6 +299,52 @@ impl CompressedUnit {
 
     pub(crate) fn payload_block(&self, position: usize) -> &[u8] {
         self.payload.block(position)
+    }
+
+    /// The LBA at `position` of an UNCOMPRESSED unit as a one-block unit that
+    /// shares `completion`. Commit already maps every LBA of a full raw unit to
+    /// its own PBA (`blockmap_for_unit_position_with_raw_split`), so N one-block
+    /// units commit exactly the mappings the N-block unit would have; only the
+    /// allocation stops needing N contiguous blocks. The caller guarantees the
+    /// unit is full raw (`compression == 0`, one payload block per LBA).
+    pub(crate) fn single_block_unit(
+        &self,
+        position: usize,
+        completion: Arc<DedupCompletion>,
+    ) -> CompressedUnit {
+        let lba = Lba(self.start_lba.0 + position as u64);
+        let payload = self.payload.single_block(position);
+        let crc32 = crc32fast::hash(self.payload_block(position));
+        // Every seq that wrote this LBA, as one-LBA ranges (several seqs can
+        // cover the same LBA when the coalescer kept overwritten ones).
+        let seq_lba_ranges = self
+            .seq_lba_ranges
+            .iter()
+            .filter(|(_, start, count)| lba.0 >= start.0 && lba.0 < start.0 + *count as u64)
+            .map(|(seq, _, _)| (*seq, lba, 1))
+            .collect();
+        let dedup_stale_repairs = self
+            .dedup_stale_repairs
+            .as_ref()
+            .and_then(|repairs| repairs[position].clone())
+            .map(|repair| vec![Some(repair)]);
+        CompressedUnit {
+            shard_idx: self.shard_idx,
+            vol_id: self.vol_id.clone(),
+            start_lba: lba,
+            lba_count: 1,
+            original_size: BLOCK_SIZE,
+            payload,
+            compression: 0,
+            crc32,
+            vol_created_at: self.vol_created_at,
+            seq_lba_ranges,
+            block_hashes: self.block_hashes.as_ref().map(|h| vec![h[position]]),
+            dedup_stale_repairs,
+            dedup_skipped: self.dedup_skipped,
+            compression_bypassed: self.compression_bypassed,
+            dedup_completion: Some(completion),
+        }
     }
 }
 

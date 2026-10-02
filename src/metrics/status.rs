@@ -1969,7 +1969,7 @@ impl EngineStatusSnapshot {
         );
         let _ = writeln!(
             out,
-            "defrag: mode={} targets={} target_blocks={} quarantine_free={} reserve={} completed={} cancelled={} stale={} cycles={} laps={} retired_windows={} scan_timeboxed={} scan_lock_skip={} walk_skip={} ring_full_aborts={} classified={} clusters_ok={} clusters_rej={} candidates={} selected={} reappended={} dedup_rejected={} stripe_starved_batches={} group_aligned={} group_unaligned={} group_short={} group_fallback_units={} group_unused_blocks={}",
+            "defrag: mode={} targets={} target_blocks={} quarantine_free={} reserve={} completed={} cancelled={} stale={} cycles={} laps={} retired_windows={} scan_timeboxed={} scan_lock_skip={} walk_skip={} ring_full_aborts={} classified={} clusters_ok={} clusters_rej={} candidates={} selected={} reappended={} dedup_rejected={} stripe_starved_batches={} group_aligned={} group_unaligned={} group_short={} group_fallback_units={} group_unused_blocks={} raw_split_units={} raw_split_pieces={}",
             self.metrics.gc_defrag_mode_active,
             self.metrics.gc_defrag_targets_active,
             self.metrics.gc_defrag_target_blocks,
@@ -1997,7 +1997,9 @@ impl EngineStatusSnapshot {
             self.metrics.flush_writer_group_unaligned_ops,
             self.metrics.flush_writer_group_short_extent_allocs,
             self.metrics.flush_writer_group_fallback_units,
-            self.metrics.flush_writer_group_unused_blocks
+            self.metrics.flush_writer_group_unused_blocks,
+            self.metrics.flush_writer_raw_split_units,
+            self.metrics.flush_writer_raw_split_pieces
         );
         if let Some(h) = &self.heat {
             let _ = writeln!(

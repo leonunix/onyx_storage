@@ -595,6 +595,8 @@ impl EngineMetrics {
             ),
             flush_writer_group_fallback_units: load(&self.flush_writer_group_fallback_units),
             flush_writer_group_unused_blocks: load(&self.flush_writer_group_unused_blocks),
+            flush_writer_raw_split_units: load(&self.flush_writer_raw_split_units),
+            flush_writer_raw_split_pieces: load(&self.flush_writer_raw_split_pieces),
             gc_errors: load(&self.gc_errors),
             gc_reclaim_premature_free_averted: load(&self.gc_reclaim_premature_free_averted),
             gc_lineage_freed_blocks: load(&self.gc_lineage_freed_blocks),
@@ -1308,6 +1310,10 @@ pub struct EngineMetricsSnapshot {
     pub flush_writer_group_fallback_units: u64,
     #[serde(default)]
     pub flush_writer_group_unused_blocks: u64,
+    #[serde(default)]
+    pub flush_writer_raw_split_units: u64,
+    #[serde(default)]
+    pub flush_writer_raw_split_pieces: u64,
     pub gc_errors: u64,
     pub gc_reclaim_premature_free_averted: u64,
     pub gc_lineage_freed_blocks: u64,
@@ -1866,6 +1872,8 @@ impl EngineMetricsSnapshot {
             flush_writer_group_short_extent_allocs,
             flush_writer_group_fallback_units,
             flush_writer_group_unused_blocks,
+            flush_writer_raw_split_units,
+            flush_writer_raw_split_pieces,
             gc_errors,
             gc_reclaim_premature_free_averted,
             gc_lineage_freed_blocks,
@@ -1958,6 +1966,8 @@ mod compatibility_tests {
             "flush_writer_group_short_extent_allocs",
             "flush_writer_group_fallback_units",
             "flush_writer_group_unused_blocks",
+            "flush_writer_raw_split_units",
+            "flush_writer_raw_split_pieces",
             "buffer_append_order_wait_ns",
             "buffer_append_order_hold_ns",
             "buffer_append_order_wait_max_ns",

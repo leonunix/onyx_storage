@@ -517,6 +517,9 @@ use qos::{FlushAdmissionQos, FlushAdmissionQosConfig};
 mod tests;
 
 pub(crate) use writer::TARGET_OPS_PER_COMMIT;
+/// Split of unplaceable uncompressed units — see `split_unplaceable_raw_units`.
+/// Public because the IPC surface flips it live.
+pub use writer::{raw_split_enabled, set_raw_split_enabled};
 /// LV3 write-bundle width (design D1) — see
 /// [`crate::config::FlushConfig::stripe_run_max_stripes`]. Public because the IPC
 /// surface flips it in a running engine; the A/B has to happen inside one process.

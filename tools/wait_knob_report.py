@@ -27,6 +27,8 @@ WATCH_BY_KNOB = {
     "lv2-park-first": "persistent-slot",
     "io-park-first": "ublk-io-worker-",
     "read-inline": "read-pool-fg",
+    # No thread class follows this knob; see the flush table instead.
+    "raw-split": "flusher-writer-",
 }
 
 
@@ -48,6 +50,15 @@ def read_status(path):
                 out[f"lat_{key}"] = int(value)
         elif line.startswith("buffer_physical_fill_pct:"):
             out["ring_fill_pct"] = int(line.split(":")[1])
+        elif line.startswith("flush:"):
+            for key in ("units", "written_units", "errors"):
+                m = re.search(rf"\b{key}=(\d+)", line)
+                if m:
+                    out[f"flush_{key}"] = int(m.group(1))
+        elif line.startswith("defrag:"):
+            m = re.search(r"\braw_split_pieces=(\d+)", line)
+            if m:
+                out["raw_split_pieces"] = int(m.group(1))
     return out
 
 
@@ -144,6 +155,10 @@ def main():
             "mibs": (delta("bytes_write") + delta("bytes_read")) / wall / (1 << 20),
             "write_mibs": delta("bytes_write") / wall / (1 << 20),
             "ring": end.get("ring_fill_pct"),
+            "units_s": delta("flush_units") / wall,
+            "written_s": delta("flush_written_units") / wall,
+            "errors_s": delta("flush_errors") / wall,
+            "split_s": delta("raw_split_pieces") / wall,
         })
 
     if not rows:
@@ -167,6 +182,15 @@ def main():
             f"{fmt(r['ctxt_s'], '10,.0f')} {fmt(r['rd_us'], '7.0f')} {fmt(r['wr_us'], '7.0f')} {r['mibs']:>8.1f} {r['write_mibs']:>8.1f} "
             f"{r['ring'] if r['ring'] is not None else '-':>6}"
         )
+
+    # Flush outcome per segment: produced vs written units and failed attempts.
+    # `raw-split`'s self-proof lives here (pieces only under ON, errors only
+    # under OFF), not in the yield columns.
+    print(f"\n{'seg':>4} {'knob':>4} {'units/s':>10} {'written/s':>10} {'written%':>8} {'errors/s':>9} {'split/s':>9}")
+    for r in rows:
+        pct = 100 * r["written_s"] / r["units_s"] if r["units_s"] else 0
+        print(f"{r['seg']:>4} {r['knob']:>4} {r['units_s']:>10,.0f} {r['written_s']:>10,.0f} {pct:>7.1f}% "
+              f"{r['errors_s']:>9,.0f} {r['split_s']:>9,.0f}")
 
     # Self-proof: ON must take coalesce's yields to (near) zero, OFF must not.
     on = [r["coal_s"] for r in rows if r["knob"] == "on" and r["coal_s"] is not None]

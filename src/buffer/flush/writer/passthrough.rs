@@ -849,6 +849,91 @@ impl BufferFlusher {
     /// unit buffers this cycle assembles. `None` = heap path (tests, the A/B
     /// baseline arm).
     #[allow(clippy::too_many_arguments)]
+    /// Split each uncompressed multi-block unit that no free run can hold
+    /// whole into one-block units sharing a `DedupCompletion`.
+    ///
+    /// A full raw unit's LBAs are committed as independent single-block
+    /// mappings anyway, so the only thing that needs N contiguous blocks is the
+    /// allocation, and random overwrites fragment free space below unit size.
+    /// nvme-box 2026-10-02 (aged pool, QD256 randrw 70/30, incompressible):
+    /// 37 % of the pool free but `largest_run = 5`, so every 6-8 block unit
+    /// failed `allocate_exact_extent` with SpaceExhausted and was retried a
+    /// second later through the whole pipeline — 14 % of produced units,
+    /// ~5k/s, 11 M error lines in a 40 min run (memory
+    /// `space_exhausted_is_fragmentation`). The pieces still get packed into
+    /// whatever short runs exist by the grouping below, so IOs stay run-sized.
+    ///
+    /// Compressed units keep needing contiguous space (one blob) and are left
+    /// as they are.
+    fn split_unplaceable_raw_units(
+        allocator: &SpaceAllocator,
+        metrics: &EngineMetrics,
+        units: Vec<CompressedUnit>,
+        seqs_per_unit: Vec<Vec<u64>>,
+        completions_per_unit: Vec<Option<Arc<crate::buffer::pipeline::DedupCompletion>>>,
+    ) -> (
+        Vec<CompressedUnit>,
+        Vec<Vec<u64>>,
+        Vec<Option<Arc<crate::buffer::pipeline::DedupCompletion>>>,
+    ) {
+        let splittable = |unit: &CompressedUnit| unit.lba_count > 1 && Self::is_full_raw_unit(unit);
+        if !raw_split_enabled() || !units.iter().any(splittable) {
+            return (units, seqs_per_unit, completions_per_unit);
+        }
+        // `largest_free_run_hint` is the single longest run anywhere: it says
+        // one unit of that size fits, not that this batch's units do. Below
+        // `RAW_SPLIT_FRAGMENTED_RUN` the pool is fragmented, so every
+        // multi-block raw unit is split and the grouping packs the pieces into
+        // whatever short runs exist. Gating on `lba_count > largest_run` alone
+        // left ~1k/s SpaceExhausted on the box (s1): one 12-block run made
+        // every <= 12-block unit try for it.
+        let largest_run = allocator.largest_free_run_hint();
+        let split_all = largest_run < RAW_SPLIT_FRAGMENTED_RUN;
+        let must_split =
+            |unit: &CompressedUnit| splittable(unit) && (split_all || unit.lba_count > largest_run);
+        if !units.iter().any(must_split) {
+            return (units, seqs_per_unit, completions_per_unit);
+        }
+
+        let mut out_units = Vec::with_capacity(units.len());
+        let mut out_seqs = Vec::with_capacity(units.len());
+        let mut out_completions = Vec::with_capacity(units.len());
+        for ((unit, seqs), completion) in units
+            .into_iter()
+            .zip(seqs_per_unit)
+            .zip(completions_per_unit)
+        {
+            if !must_split(&unit) {
+                out_units.push(unit);
+                out_seqs.push(seqs);
+                out_completions.push(completion);
+                continue;
+            }
+            let pieces = unit.lba_count;
+            // The unit holds one count of its completion; the pieces hold
+            // `pieces`, and done fires once the last of them settles.
+            let shared = match completion {
+                Some(dc) => {
+                    dc.add_pending(pieces - 1);
+                    dc
+                }
+                None => crate::buffer::pipeline::DedupCompletion::new(pieces, seqs.clone()),
+            };
+            for position in 0..pieces as usize {
+                out_units.push(unit.single_block_unit(position, shared.clone()));
+                out_seqs.push(seqs.clone());
+                out_completions.push(Some(shared.clone()));
+            }
+            metrics
+                .flush_writer_raw_split_units
+                .fetch_add(1, Ordering::Relaxed);
+            metrics
+                .flush_writer_raw_split_pieces
+                .fetch_add(pieces as u64, Ordering::Relaxed);
+        }
+        (out_units, out_seqs, out_completions)
+    }
+
     pub(in crate::buffer::flush) fn write_units_batch(
         shard_idx: usize,
         units: Vec<CompressedUnit>,
@@ -869,6 +954,13 @@ impl BufferFlusher {
             return;
         }
         let total_start = Instant::now();
+        let (units, seqs_per_unit, completions_per_unit) = Self::split_unplaceable_raw_units(
+            allocator,
+            metrics,
+            units,
+            seqs_per_unit,
+            completions_per_unit,
+        );
         let n = units.len();
         debug_assert_eq!(seqs_per_unit.len(), n);
         debug_assert_eq!(completions_per_unit.len(), n);
@@ -1589,6 +1681,26 @@ impl BufferFlusher {
             );
         }
     }
+}
+
+/// Longest free run (blocks) below which the pool counts as fragmented and
+/// every multi-block raw unit is split. 16 blocks = 64 KiB, twice the largest
+/// host write: a healthy pool's longest run is hundreds of blocks (558 right
+/// after an engine start on the box), an aged one 3-12.
+const RAW_SPLIT_FRAGMENTED_RUN: u32 = 16;
+
+/// Split unplaceable uncompressed units (`split_unplaceable_raw_units`).
+/// Runtime-flippable (IPC `raw-split on|off`) so the fix can be A/B'd inside
+/// one process; off = the old behaviour, where such a unit fails its exact
+/// allocation and is retried.
+static RAW_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn raw_split_enabled() -> bool {
+    RAW_SPLIT.load(Ordering::Relaxed)
+}
+
+pub fn set_raw_split_enabled(enabled: bool) {
+    RAW_SPLIT.store(enabled, Ordering::Relaxed);
 }
 
 #[cfg(test)]

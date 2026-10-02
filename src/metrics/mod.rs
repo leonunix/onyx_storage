@@ -1073,6 +1073,10 @@ pub struct EngineMetrics {
     pub flush_writer_group_short_extent_allocs: AtomicU64,
     pub flush_writer_group_fallback_units: AtomicU64,
     pub flush_writer_group_unused_blocks: AtomicU64,
+    /// Uncompressed multi-block units split into single-block units because no
+    /// free run could hold them whole, and the pieces that produced.
+    pub flush_writer_raw_split_units: AtomicU64,
+    pub flush_writer_raw_split_pieces: AtomicU64,
     pub gc_errors: AtomicU64,
     /// Number of batched all-volume L2P scans the retired-extent reclaim path
     /// has run. With batching this is ~1 per GC cycle (was up to

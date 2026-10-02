@@ -877,6 +877,34 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Split uncompressed units that no free run can hold whole
+                // into one-block units instead of failing their allocation.
+                "raw-split" => {
+                    use crate::buffer::flush as pt;
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                pt::set_raw_split_enabled(true);
+                                tracing::info!("unplaceable raw units: split");
+                            }
+                            "off" | "false" | "0" => {
+                                pt::set_raw_split_enabled(false);
+                                tracing::info!("unplaceable raw units: fail and retry");
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: raw-split [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let msg = format!(
+                        "{}\nok\n",
+                        if pt::raw_split_enabled() { "on" } else { "off" }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Foreground LV3 reads on the caller's thread instead of a
                 // read-pool worker (chunklet backend only). The reply carries
                 // the inline call/read counters ahead of the state line, so a

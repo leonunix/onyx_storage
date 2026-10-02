@@ -23,6 +23,11 @@
 #                      instead of one read-pool request (and two wakes) per
 #                      extent. Watch class: read-pool-fg (idle under ON). ⚠ Mean
 #                      read latency is THE judge; wakes/s is the mechanism.
+#   raw-split          an uncompressed unit no free run can hold whole is split
+#                      into one-block units instead of failing its allocation
+#                      (SpaceExhausted) and retrying. Self-proof is the report's
+#                      flush table: split/s > 0 only under ON, errors/s only
+#                      under OFF. The yield self-proof line does not apply.
 #
 # CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
 # `cpu_ledger_2_channel_spin_yield`).
@@ -58,7 +63,7 @@ JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
 ATTACH=${ATTACH:-0}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"

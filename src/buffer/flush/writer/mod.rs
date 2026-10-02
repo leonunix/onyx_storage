@@ -6,6 +6,7 @@ mod passthrough;
 mod post_commit;
 
 pub(crate) use commit_worker::TARGET_OPS_PER_COMMIT;
+pub use passthrough::{raw_split_enabled, set_raw_split_enabled};
 pub(in crate::buffer::flush) use commit_worker::{
     commit_executor_queue_capacity, route_volume_to_worker, CommitBatch, CommitExecutorLoad,
     CommitJob, DedupHitCommitJob, DedupHitCommitResponse, PackedCommitJob, PassthroughCommitJob,

@@ -470,6 +470,8 @@ impl Default for EngineMetrics {
             flush_writer_group_short_extent_allocs: AtomicU64::new(0),
             flush_writer_group_fallback_units: AtomicU64::new(0),
             flush_writer_group_unused_blocks: AtomicU64::new(0),
+            flush_writer_raw_split_units: AtomicU64::new(0),
+            flush_writer_raw_split_pieces: AtomicU64::new(0),
             gc_errors: AtomicU64::new(0),
             gc_reclaim_blockmap_scans: AtomicU64::new(0),
             gc_reclaim_premature_free_averted: AtomicU64::new(0),

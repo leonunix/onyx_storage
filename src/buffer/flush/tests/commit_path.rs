@@ -2209,3 +2209,259 @@ fn packed_group_io_failure_rolls_back_whole_stripe_without_leak() {
         );
     }
 }
+
+/// Allocate the whole free space, then hand back `singles` isolated blocks
+/// (every other PBA), so the longest free run is one block.
+fn fragment_to_single_blocks(allocator: &SpaceAllocator, singles: u64) {
+    let total = allocator.free_block_count() as u32;
+    let whole = allocator.allocate_extent(total).unwrap();
+    for k in 0..singles {
+        allocator
+            .free_extent(Extent::new(Pba(whole.start.0 + 2 * k), 1))
+            .unwrap();
+    }
+    assert_eq!(allocator.largest_free_run_hint(), 1);
+}
+
+/// An uncompressed 4-block unit on a pool whose longest free run is ONE block
+/// used to fail `allocate_exact_extent` with SpaceExhausted forever. It is now
+/// split into four one-block units: every LBA lands on its own PBA, reads back
+/// its own bytes, and the unit's seq is reported done exactly once.
+#[test]
+fn raw_unit_larger_than_any_free_run_is_split_and_committed() {
+    let (meta, pool, lifecycle, allocator, io_engine, metrics, _meta_dir, _buf_tmp, _data_tmp) =
+        setup_flush_test_env();
+    fragment_to_single_blocks(&allocator, 32);
+
+    let seq = 7u64;
+    for off in 0..4u64 {
+        pool.note_latest_lba_seq_for_test("flush-race", Lba(100 + off), seq, 1);
+    }
+    let in_flight = Arc::new(super::FlusherInFlightTracker::default());
+    let (done_tx, done_rx) = unbounded::<Vec<u64>>();
+    let (cw_tx, cw_rx) = unbounded::<super::writer::CommitJob>();
+    BufferFlusher::write_units_batch(
+        0,
+        vec![make_raw_unit_at(100, 4, 0x70, seq)],
+        vec![vec![seq]],
+        vec![None],
+        &pool,
+        &allocator,
+        &io_engine,
+        None,
+        Some(&test_arena()),
+        &metrics,
+        &in_flight,
+        &done_tx,
+        std::slice::from_ref(&cw_tx),
+        1,
+    );
+    drop(cw_tx);
+    let candidate = crate::dedup::CandidateCache::new(8, 64);
+    drain_passthrough_commits(
+        cw_rx, &pool, &meta, &lifecycle, &allocator, &in_flight, &metrics, &done_tx, &candidate,
+    );
+
+    assert_eq!(
+        metrics.flush_writer_raw_split_units.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        metrics
+            .flush_writer_raw_split_pieces
+            .load(Ordering::Relaxed),
+        4
+    );
+    assert_eq!(metrics.flush_errors.load(Ordering::Relaxed), 0);
+
+    let vol = VolumeId("flush-race".into());
+    let worker = ZoneWorker::new(ZoneId(0), meta.clone(), pool.clone(), io_engine.clone());
+    let mut pbas = std::collections::HashSet::new();
+    for off in 0..4u64 {
+        let m = meta.get_mapping(&vol, Lba(100 + off)).unwrap().unwrap();
+        assert_eq!(m.unit_lba_count, 1, "each LBA is its own raw block");
+        assert!(pbas.insert(m.pba), "LBAs must not share a PBA");
+        let got = worker
+            .handle_read("flush-race", Lba(100 + off))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, vec![0x70 + off as u8; BLOCK_SIZE as usize]);
+    }
+
+    drop(done_tx);
+    let done: Vec<u64> = done_rx.try_iter().flatten().collect();
+    assert_eq!(
+        done,
+        vec![seq],
+        "the split unit completes once, after all pieces"
+    );
+}
+
+/// With room for the unit, nothing is split: the 4 blocks stay one unit on
+/// four consecutive PBAs.
+#[test]
+fn raw_unit_that_fits_is_not_split() {
+    let (meta, pool, lifecycle, allocator, io_engine, metrics, _meta_dir, _buf_tmp, _data_tmp) =
+        setup_flush_test_env();
+    let seq = 8u64;
+    for off in 0..4u64 {
+        pool.note_latest_lba_seq_for_test("flush-race", Lba(200 + off), seq, 1);
+    }
+    let in_flight = Arc::new(super::FlusherInFlightTracker::default());
+    let (done_tx, _done_rx) = unbounded::<Vec<u64>>();
+    let (cw_tx, cw_rx) = unbounded::<super::writer::CommitJob>();
+    BufferFlusher::write_units_batch(
+        0,
+        vec![make_raw_unit_at(200, 4, 0x20, seq)],
+        vec![vec![seq]],
+        vec![None],
+        &pool,
+        &allocator,
+        &io_engine,
+        None,
+        Some(&test_arena()),
+        &metrics,
+        &in_flight,
+        &done_tx,
+        std::slice::from_ref(&cw_tx),
+        1,
+    );
+    drop(cw_tx);
+    let candidate = crate::dedup::CandidateCache::new(8, 64);
+    drain_passthrough_commits(
+        cw_rx, &pool, &meta, &lifecycle, &allocator, &in_flight, &metrics, &done_tx, &candidate,
+    );
+
+    assert_eq!(
+        metrics.flush_writer_raw_split_units.load(Ordering::Relaxed),
+        0
+    );
+    let vol = VolumeId("flush-race".into());
+    let base = meta.get_mapping(&vol, Lba(200)).unwrap().unwrap().pba;
+    for off in 0..4u64 {
+        let m = meta.get_mapping(&vol, Lba(200 + off)).unwrap().unwrap();
+        assert_eq!(m.pba, Pba(base.0 + off));
+    }
+}
+
+/// A unit that already carries a dedup sub-unit completion (it is one of
+/// several misses of a coalesced unit) keeps it: the pieces join the same
+/// counter, so done still fires once, after the sibling sub-unit too.
+#[test]
+fn split_raw_unit_joins_an_existing_dedup_completion() {
+    let (meta, pool, lifecycle, allocator, io_engine, metrics, _meta_dir, _buf_tmp, _data_tmp) =
+        setup_flush_test_env();
+    fragment_to_single_blocks(&allocator, 32);
+
+    let seq = 9u64;
+    for off in 0..3u64 {
+        pool.note_latest_lba_seq_for_test("flush-race", Lba(300 + off), seq, 1);
+    }
+    // Two sub-units of one dedup split: this 3-block one, and a sibling that
+    // has not completed yet.
+    let dc = crate::buffer::pipeline::DedupCompletion::new(2, vec![seq]);
+    let mut unit = make_raw_unit_at(300, 3, 0x40, seq);
+    unit.dedup_completion = Some(dc.clone());
+    let in_flight = Arc::new(super::FlusherInFlightTracker::default());
+    let (done_tx, done_rx) = unbounded::<Vec<u64>>();
+    let (cw_tx, cw_rx) = unbounded::<super::writer::CommitJob>();
+    BufferFlusher::write_units_batch(
+        0,
+        vec![unit],
+        vec![vec![seq]],
+        vec![Some(dc.clone())],
+        &pool,
+        &allocator,
+        &io_engine,
+        None,
+        Some(&test_arena()),
+        &metrics,
+        &in_flight,
+        &done_tx,
+        std::slice::from_ref(&cw_tx),
+        1,
+    );
+    drop(cw_tx);
+    let candidate = crate::dedup::CandidateCache::new(8, 64);
+    drain_passthrough_commits(
+        cw_rx, &pool, &meta, &lifecycle, &allocator, &in_flight, &metrics, &done_tx, &candidate,
+    );
+
+    assert_eq!(
+        metrics
+            .flush_writer_raw_split_pieces
+            .load(Ordering::Relaxed),
+        3
+    );
+    assert!(
+        done_rx.try_iter().next().is_none(),
+        "the sibling sub-unit is still outstanding"
+    );
+    assert_eq!(
+        dc.decrement(),
+        Some(vec![seq]),
+        "the sibling is the last count"
+    );
+}
+
+/// On a fragmented pool (longest run 8 < 16 blocks) a 4-block raw unit is
+/// split even though one run could hold it: the global longest run says one
+/// unit fits, not that every unit of the batch does.
+#[test]
+fn raw_unit_is_split_on_a_fragmented_pool_even_if_one_run_fits() {
+    let (meta, pool, lifecycle, allocator, io_engine, metrics, _meta_dir, _buf_tmp, _data_tmp) =
+        setup_flush_test_env();
+    let total = allocator.free_block_count() as u32;
+    let whole = allocator.allocate_extent(total).unwrap();
+    allocator
+        .free_extent(Extent::new(Pba(whole.start.0 + 100), 8))
+        .unwrap();
+    assert_eq!(allocator.largest_free_run_hint(), 8);
+
+    let seq = 11u64;
+    for off in 0..4u64 {
+        pool.note_latest_lba_seq_for_test("flush-race", Lba(400 + off), seq, 1);
+    }
+    let in_flight = Arc::new(super::FlusherInFlightTracker::default());
+    let (done_tx, done_rx) = unbounded::<Vec<u64>>();
+    let (cw_tx, cw_rx) = unbounded::<super::writer::CommitJob>();
+    BufferFlusher::write_units_batch(
+        0,
+        vec![make_raw_unit_at(400, 4, 0x90, seq)],
+        vec![vec![seq]],
+        vec![None],
+        &pool,
+        &allocator,
+        &io_engine,
+        None,
+        Some(&test_arena()),
+        &metrics,
+        &in_flight,
+        &done_tx,
+        std::slice::from_ref(&cw_tx),
+        1,
+    );
+    drop(cw_tx);
+    let candidate = crate::dedup::CandidateCache::new(8, 64);
+    drain_passthrough_commits(
+        cw_rx, &pool, &meta, &lifecycle, &allocator, &in_flight, &metrics, &done_tx, &candidate,
+    );
+
+    assert_eq!(
+        metrics
+            .flush_writer_raw_split_pieces
+            .load(Ordering::Relaxed),
+        4
+    );
+    let vol = VolumeId("flush-race".into());
+    let worker = ZoneWorker::new(ZoneId(0), meta.clone(), pool.clone(), io_engine.clone());
+    for off in 0..4u64 {
+        let got = worker
+            .handle_read("flush-race", Lba(400 + off))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, vec![0x90 + off as u8; BLOCK_SIZE as usize]);
+    }
+    drop(done_tx);
+    assert_eq!(done_rx.try_iter().flatten().collect::<Vec<_>>(), vec![seq]);
+}
