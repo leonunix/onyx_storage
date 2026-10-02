@@ -39,6 +39,13 @@ pub struct HazardStats {
 #[derive(Default)]
 struct HazardState {
     counts: HashMap<Pba, u32>,
+    /// Threads blocked in `wait_clear` on this shard. `unpin` only notifies
+    /// when it is non-zero: std's futex `Condvar::notify_all` issues a
+    /// `FUTEX_WAKE` syscall whether or not anyone waits, and every LV3 read
+    /// unpins its PBAs. nvme-box 2026-10-02, QD256 randrw 70/30: 237k/s
+    /// FUTEX_WAKE from ublk-io-worker that woke nobody, 70 % of them from
+    /// here (memory `futex_wasted_wakes`).
+    waiters: u32,
 }
 
 struct HazardShard {
@@ -120,8 +127,10 @@ impl PbaHazards {
         let blocked_at = Instant::now();
         let mut last_log = blocked_at;
         while state.counts.contains_key(&pba) {
+            state.waiters += 1;
             let (next_state, _) = shard.cv.wait_timeout(state, WAIT_LOG_INTERVAL).unwrap();
             state = next_state;
+            state.waiters -= 1;
             if state.counts.contains_key(&pba) && last_log.elapsed() >= WAIT_LOG_INTERVAL {
                 tracing::debug!(pba = pba.0, "waiting for in-flight PBA readers");
                 last_log = Instant::now();
@@ -168,7 +177,9 @@ impl PbaHazards {
             *count -= 1;
             if *count == 0 {
                 state.counts.remove(&pba);
-                shard.cv.notify_all();
+                if state.waiters > 0 {
+                    shard.cv.notify_all();
+                }
             }
         }
     }

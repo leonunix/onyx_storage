@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -385,7 +385,19 @@ enum EnqueuePendingSeq {
 #[derive(Default)]
 struct FlusherInFlightTracker {
     active: Mutex<HashMap<u64, ActiveSeq>>,
+    /// Threads blocked in `wait_volume_generation_idle`. Only read and written
+    /// under `active`; `track_seq_done` skips the notify (a `FUTEX_WAKE`
+    /// syscall even with no waiter) when it is zero.
+    active_waiters: AtomicUsize,
     retry_after: Mutex<HashMap<u64, Instant>>,
+    /// `retry_after.len()`, published under its lock. Only failed writes
+    /// `defer_retry`, so the map is almost always empty, and every pooled
+    /// coalesce driver called `retry_ready` once per seq: the contended lock
+    /// cost ~19k/s FUTEX_WAKE that woke nobody (nvme-box 2026-10-02, memory
+    /// `futex_wasted_wakes`). `defer_retry` happens before the failing
+    /// writer's `done_tx` send, so a coalescer that saw the done sees the
+    /// count; a stale zero would only retry a failed seq early.
+    retry_len: AtomicUsize,
     cv: Condvar,
 }
 
@@ -400,7 +412,7 @@ impl FlusherInFlightTracker {
 
     fn track_seq_done(&self, seq: u64) {
         let mut active = self.active.lock().unwrap();
-        if active.remove(&seq).is_some() {
+        if active.remove(&seq).is_some() && self.active_waiters.load(Ordering::Relaxed) > 0 {
             self.cv.notify_all();
         }
     }
@@ -414,14 +426,19 @@ impl FlusherInFlightTracker {
         for seq in seqs {
             retry_after.insert(*seq, deadline);
         }
+        self.retry_len.store(retry_after.len(), Ordering::Release);
     }
 
     fn retry_ready(&self, seq: u64) -> bool {
+        if self.retry_len.load(Ordering::Acquire) == 0 {
+            return true;
+        }
         let mut retry_after = self.retry_after.lock().unwrap();
         match retry_after.get(&seq).copied() {
             Some(deadline) if deadline > Instant::now() => false,
             Some(_) => {
                 retry_after.remove(&seq);
+                self.retry_len.store(retry_after.len(), Ordering::Release);
                 true
             }
             None => true,
@@ -450,8 +467,10 @@ impl FlusherInFlightTracker {
             }
 
             let wait = deadline.saturating_duration_since(now);
+            self.active_waiters.fetch_add(1, Ordering::Relaxed);
             let (guard, _) = self.cv.wait_timeout(active, wait).unwrap();
             active = guard;
+            self.active_waiters.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
