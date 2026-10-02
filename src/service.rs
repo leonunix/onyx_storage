@@ -842,6 +842,41 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Park-first receives on the LV2 commit-log sync threads
+                // (prepare, write lanes, coordinator). `off` is crossbeam's own
+                // `recv`, which spins 127 PAUSE + 4 `sched_yield` before it
+                // parks: the baseline arm, told apart by per-thread
+                // `perf stat -e syscalls:sys_enter_sched_yield`.
+                "lv2-park-first" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::wait::set_lv2_park_first_enabled(true);
+                                tracing::info!("LV2 sync receives: park-first");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::wait::set_lv2_park_first_enabled(false);
+                                tracing::info!("LV2 sync receives: crossbeam spin+yield");
+                            }
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: lv2-park-first [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let msg = format!(
+                        "{}\nok\n",
+                        if crate::wait::lv2_park_first_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // The same switch for the LV2 commit-log sync arena, separate
                 // from `mem-arena` so the two consumers are separately
                 // measurable: one flag for both would flip them together and

@@ -1,31 +1,38 @@
 #!/bin/bash
-# Interleaved A/B for the coalesce zero-wait ready probe, INSIDE ONE PROCESS.
+# Interleaved A/B for a WAIT-STRATEGY runtime knob, INSIDE ONE PROCESS.
 #
-#   coalesce_try_recv_ab.sh <tag> [config]
+#   KNOB=<ipc knob> wait_knob_ab.sh <tag> [config]
 #
-# What is being tested: a pooled coalesce driver passes `ready_wait = ZERO` on
-# every pass but one per rotation, and used to hand that to crossbeam's
-# `recv_timeout`. crossbeam's `recv(Some(deadline))` runs its whole `Backoff`
-# (127 PAUSE + 4 `sched_yield`) on an empty channel BEFORE it checks the
-# deadline, so each "non-blocking" probe paid four yields. CPU ledger #2
-# (2026-10-01) counted 1.17 M sched_yield/s machine-wide, 389k/s of it from the
-# coalesce threads (memory `cpu_ledger_2_channel_spin_yield`). `on` probes with
-# `try_recv`; `off` restores `recv_timeout(ZERO)` — the baseline.
+# Knobs (A = on, B = off = baseline):
+#   coalesce-try-recv  a pooled coalesce driver passes `ready_wait = ZERO` on
+#                      every pass but one per rotation, and used to hand that to
+#                      crossbeam's `recv_timeout`, whose Backoff (127 PAUSE + 4
+#                      `sched_yield`) runs BEFORE the deadline check. `on` probes
+#                      with `try_recv`. Watch class: flusher-coalesc.
+#   lv2-park-first     the LV2 commit-log sync threads (prepare, write lanes,
+#                      coordinator) receive with crossbeam's spin+yield `recv`.
+#                      `on` parks at once (one-operation `Select`). Watch
+#                      class: persistent-slot. ⚠ The lanes sit on the ack path,
+#                      so mean write latency is a judge, not a footnote.
+#
+# CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
+# `cpu_ledger_2_channel_spin_yield`).
 #
 # JUDGE ORDER -- mechanism first, throughput last:
 #
-#   1. self-proof   -- per-thread sched_yield/s: `flusher-coalesc` must collapse
-#                      under ON and come back under OFF. If it does not follow
-#                      the knob, the arms are one arm.
+#   1. self-proof   -- per-thread sched_yield/s of the watched class must
+#                      collapse under ON and come back under OFF. If it does not
+#                      follow the knob, the arms are one arm.
 #   2. engine CPUs  -- utime+stime of the engine process over the window
 #   3. ctx-sw/s     -- /proc/stat `ctxt`, machine-wide
-#   4. throughput   -- status delta, inside the same-arm bracket
+#   4. latency      -- mean read/write latency from `user_io_latency_ns`
+#   5. throughput   -- status delta, inside the same-arm bracket
 set -u
 
-TAG=${1:?usage: coalesce_try_recv_ab.sh <tag> [config]}
+TAG=${1:?usage: KNOB=<knob> wait_knob_ab.sh <tag> [config]}
 CFG=${2:-/root/onyx_storage/config/nvme-chunklet.toml}
 B=/root/onyx_storage/target/release/onyx-storage
-OUT=/root/tryrecv/$TAG
+OUT=/root/waitab/$TAG
 # Fixed burn: on this pool the ring oscillates under checkpoint pressure and
 # never satisfies a stillness gate (memory `metadb_page_pool`, p2). Match
 # regimes on ring%/MiB/s in the report instead.
@@ -42,10 +49,11 @@ JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
 ATTACH=${ATTACH:-0}
-KNOB=coalesce-try-recv
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
+echo "$KNOB" >"$OUT/knob"
 SOCK=$(sed -n 's/^socket_path *= *"\(.*\)"/\1/p' "$CFG" | head -1)
 
 # ⚠ `start` opens the chunklet pool twice inside ONE process and the second
@@ -109,6 +117,12 @@ sleep 5
 # ⭐ Self-proof of the SWITCH, both ways, before any measurement. An engine
 # built before this knob answers with an error, which fails here — that is the
 # "rsync ≠ rebuild" guard. ⚠ `tail -1`, stderr dropped: the CLI logs first.
+SHIPPED=$("$B" -c "$CFG" $KNOB 2>/dev/null | tail -1)
+case "$SHIPPED" in on|off) ;; *)
+    echo "FAIL: $KNOB reads '$SHIPPED' — engine predates this knob? (rsync ≠ rebuild)" >&2
+    exit 2 ;;
+esac
+echo "$KNOB starts at '$SHIPPED' (restored after the segments)" >>"$OUT/plan"
 for want in off on; do
     got=$("$B" -c "$CFG" $KNOB "$want" 2>/dev/null | tail -1)
     if [ "$got" != "$want" ]; then
@@ -121,18 +135,20 @@ echo "self-proof ok: $KNOB moves both ways" >>"$OUT/plan"
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-for k in metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2; do
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv"
+for k in $OTHERS; do
+    [ "$k" = "$KNOB" ] && continue
     got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)
     if [ "$got" != on ]; then
         echo "FAIL: $k reads '$got', not the shipped 'on'" >&2
         exit 2
     fi
 done
-echo "other knobs read back on: metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2" >>"$OUT/plan"
+echo "other knobs read back on: $OTHERS (minus $KNOB)" >>"$OUT/plan"
 
 NSEG=$(echo "$SEGMENTS" | wc -w)
 RUNTIME=$((BURN + NSEG * (SETTLE + MEASURE + 60) + 300))
-fio --name=onyx-tryrecv --filename="$UBLK" --direct=1 --ioengine=io_uring \
+fio --name=onyx-waitab --filename="$UBLK" --direct=1 --ioengine=io_uring \
     --rw=randrw --rwmixread="$RWMIX" --bsrange=4k-32k --iodepth="$DEPTH" \
     --numjobs="$JOBS" --runtime="$RUNTIME" --time_based --group_reporting \
     --refill_buffers --write_bw_log="$OUT/bw" --log_avg_msec=5000 \
@@ -189,10 +205,10 @@ for seg in $SEGMENTS; do
 done
 
 # ⛔ Leave the engine on the SHIPPED arm. The last segment is B (off).
-got=$("$B" -c "$CFG" $KNOB on 2>/dev/null | tail -1)
+got=$("$B" -c "$CFG" $KNOB "$SHIPPED" 2>/dev/null | tail -1)
 echo "knob restored to '$got' after the segments" >>"$OUT/plan"
-[ "$got" = on ] || echo "⚠ FAILED to restore $KNOB to on (engine echoed '$got')" >&2
+[ "$got" = "$SHIPPED" ] || echo "⚠ FAILED to restore $KNOB to $SHIPPED (engine echoed '$got')" >&2
 
 echo "done; engine and fio still running. Report with:"
-echo "  tools/coalesce_try_recv_report.py $OUT"
+echo "  tools/wait_knob_report.py $OUT"
 echo "Stop with:  pkill -x fio; $B -c $CFG stop"

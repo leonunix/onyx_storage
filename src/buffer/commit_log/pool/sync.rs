@@ -1234,7 +1234,7 @@ impl WriteBufferPool {
                         if !shard.stage_input_ready(&reorder) {
                             #[cfg(any(test, feature = "diagnostic-metrics"))]
                             let idle_started = Instant::now();
-                            let woken = wake_rx.recv_timeout(Duration::from_millis(50));
+                            let woken = crate::wait::lv2_recv_timeout(&wake_rx, Duration::from_millis(50));
                             crate::diagnostic_metrics! {
                                 if let Some(metrics) = metrics.get() {
                                     metrics.buffer_lv2_prepare_idle_ns.fetch_add(
@@ -1368,7 +1368,7 @@ impl WriteBufferPool {
                     loop {
                         #[cfg(any(test, feature = "diagnostic-metrics"))]
                         let idle_started = Instant::now();
-                        let Ok(first) = lane_rx.recv() else {
+                        let Ok(first) = crate::wait::lv2_recv(&lane_rx) else {
                             return;
                         };
                         crate::diagnostic_metrics! {
@@ -1391,7 +1391,7 @@ impl WriteBufferPool {
                                 if now >= deadline {
                                     break;
                                 }
-                                match lane_rx.recv_timeout(deadline - now) {
+                                match crate::wait::lv2_recv_timeout(&lane_rx, deadline - now) {
                                     Ok(batch) => {
                                         crate::diagnostic_metrics! {
                                             if let Some(metrics) = metrics.get() {
@@ -1592,7 +1592,7 @@ impl WriteBufferPool {
                 // `1 - idle/interval` is the ceiling this stage can sustain.
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 let idle_started = Instant::now();
-                let Ok(mut batches) = written_rx.recv() else {
+                let Ok(mut batches) = crate::wait::lv2_recv(&written_rx) else {
                     break;
                 };
                 #[cfg(any(test, feature = "diagnostic-metrics"))]

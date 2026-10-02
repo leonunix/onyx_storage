@@ -205,6 +205,16 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip park-first receives on the LV2 commit-log sync threads.
+    ///
+    /// `on` parks on an empty channel at once (a one-operation `Select`).
+    /// `off` is crossbeam's `recv`, which spins 127 PAUSE + 4 `sched_yield`
+    /// before parking — the baseline arm; per-thread
+    /// `perf stat -e syscalls:sys_enter_sched_yield` tells the two apart.
+    Lv2ParkFirst {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or set the LV3 write-bundle width (`flush.stripe_run_max_stripes`).
     ///
     /// How many consecutive exactly-full stripe groups share one contiguous extent
@@ -1391,6 +1401,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("mem-arena-lv2 {s}"),
                 None => "mem-arena-lv2".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::Lv2ParkFirst { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "lv2-park-first talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("lv2-park-first {s}"),
+                None => "lv2-park-first".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

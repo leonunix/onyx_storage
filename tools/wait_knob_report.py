@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Report a `coalesce_try_recv_ab.sh` run in the order the judge has to read it.
+"""Report a `wait_knob_ab.sh` run in the order the judge has to read it.
 
-Mechanism first, throughput last. The change removes waiting work (crossbeam's
-127-PAUSE + 4-`sched_yield` backoff on every zero-wait coalesce probe); the
-direct effect is fewer yields from `flusher-coalesc` threads. Whether the freed
-CPU turns into MiB/s is a separate, weaker question.
+Mechanism first, throughput last. Both knobs remove waiting work (crossbeam's
+127-PAUSE + 4-`sched_yield` backoff before a receive parks); the direct effect
+is fewer yields from the watched thread class. Whether the freed CPU turns into
+MiB/s is a separate, weaker question, and park-first can cost wake latency.
 
-    1. self-proof: `flusher-coalesc` sched_yield/s follows the knob
+    1. self-proof: the watched class's sched_yield/s follows the knob
     2. engine CPUs (utime + stime) and machine busy CPUs
     3. context switches/s, futex/s
-    4. MiB/s, inside the same-arm bracket
+    4. mean read/write latency (`user_io_latency_ns` / `volume_ops`)
+    5. MiB/s, inside the same-arm bracket
 
-Usage:  coalesce_try_recv_report.py <rundir>
+Usage:  wait_knob_report.py <rundir>
 """
 import os
 import re
@@ -21,7 +22,10 @@ from collections import defaultdict
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 # Thread comms are truncated to 15 bytes (`flusher-coalesce-shared-3` ->
 # `flusher-coalesc`), so classes are grouped on that prefix.
-WATCH = "flusher-coalesc"
+WATCH_BY_KNOB = {
+    "coalesce-try-recv": "flusher-coalesc",
+    "lv2-park-first": "persistent-slot",
+}
 
 
 def read_status(path):
@@ -34,6 +38,12 @@ def read_status(path):
         if line.startswith("volume_bytes:"):
             for key, value in re.findall(r"(\w+)=(\d+)", line):
                 out[f"bytes_{key}"] = int(value)
+        elif line.startswith("volume_ops:"):
+            for key, value in re.findall(r"(\w+)=(\d+)", line):
+                out[f"ops_{key}"] = int(value)
+        elif line.startswith("user_io_latency_ns:"):
+            for key, value in re.findall(r"(\w+)=(\d+)", line):
+                out[f"lat_{key}"] = int(value)
         elif line.startswith("buffer_physical_fill_pct:"):
             out["ring_fill_pct"] = int(line.split(":")[1])
     return out
@@ -93,6 +103,8 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     run = sys.argv[1]
+    knob_name = open(os.path.join(run, "knob")).read().strip() if os.path.exists(os.path.join(run, "knob")) else "coalesce-try-recv"
+    WATCH = WATCH_BY_KNOB.get(knob_name, knob_name)
     segments = [m.group(1) for n in os.listdir(run) if (m := re.fullmatch(r"t\.(\w+)\.start", n))]
     # Chronological, which is what the drift check needs.
     segments.sort(key=lambda s: read_float(os.path.join(run, f"t.{s}.start")) or 0)
@@ -125,6 +137,8 @@ def main():
             "eng_cpu": (ticks1 - ticks0) / CLK_TCK / wall if ticks0 is not None and ticks1 is not None else None,
             "busy_cpu": (m1["busy"] - m0["busy"]) / CLK_TCK / wall if m0 and m1 else None,
             "ctxt_s": (m1["ctxt"] - m0["ctxt"]) / wall if m0 and m1 else None,
+            "rd_us": delta("lat_read_total") / delta("ops_read") / 1e3 if delta("ops_read") else None,
+            "wr_us": delta("lat_write_total") / delta("ops_write") / 1e3 if delta("ops_write") else None,
             "mibs": (delta("bytes_write") + delta("bytes_read")) / wall / (1 << 20),
             "write_mibs": delta("bytes_write") / wall / (1 << 20),
             "ring": end.get("ring_fill_pct"),
@@ -139,16 +153,16 @@ def main():
         width = re.match(r"\d*", spec).group(0)
         return format("-", ">" + width) if width else "-"
 
-    print(f"== {run}   arms: A = try_recv probe (on), B = recv_timeout(0) (baseline)\n")
+    print(f"== {run}   knob {knob_name}: A = on, B = off (baseline); watched class {WATCH}\n")
     print(
-        f"{'seg':>4} {'knob':>4} {'yield/s':>10} {'coalesc/s':>10} {'futex/s':>10} "
-        f"{'engCPU':>7} {'busyCPU':>7} {'ctxsw/s':>10} {'MiB/s':>8} {'wrMiB/s':>8} {'ring%':>6}"
+        f"{'seg':>4} {'knob':>4} {'yield/s':>10} {'watched/s':>10} {'futex/s':>10} "
+        f"{'engCPU':>7} {'busyCPU':>7} {'ctxsw/s':>10} {'rd us':>7} {'wr us':>7} {'MiB/s':>8} {'wrMiB/s':>8} {'ring%':>6}"
     )
     for r in rows:
         print(
             f"{r['seg']:>4} {r['knob']:>4} {fmt(r['yield_s'], '10,.0f')} {fmt(r['coal_s'], '10,.0f')} "
             f"{fmt(r['futex_s'], '10,.0f')} {fmt(r['eng_cpu'], '7.2f')} {fmt(r['busy_cpu'], '7.2f')} "
-            f"{fmt(r['ctxt_s'], '10,.0f')} {r['mibs']:>8.1f} {r['write_mibs']:>8.1f} "
+            f"{fmt(r['ctxt_s'], '10,.0f')} {fmt(r['rd_us'], '7.0f')} {fmt(r['wr_us'], '7.0f')} {r['mibs']:>8.1f} {r['write_mibs']:>8.1f} "
             f"{r['ring'] if r['ring'] is not None else '-':>6}"
         )
 
@@ -169,14 +183,16 @@ def main():
         return [r[key] for r in rows if r["seg"].startswith(prefix) and r[key] is not None]
 
     mean = lambda xs: sum(xs) / len(xs) if xs else None  # noqa: E731
-    print("\n-- arm means (A = try_recv, B = baseline), with each arm's own spread")
+    print("\n-- arm means (A = on, B = baseline), with each arm's own spread")
     for key, label, better in (
-        ("coal_s", "coalesc y/s", "lower"),
+        ("coal_s", "watched y/s", "lower"),
         ("yield_s", "yield/s", "lower"),
         ("eng_cpu", "engine CPU", "lower"),
         ("busy_cpu", "busy CPU", "lower"),
         ("ctxt_s", "ctx-sw/s", "lower"),
         ("futex_s", "futex/s", "lower"),
+        ("rd_us", "read lat us", "lower"),
+        ("wr_us", "write lat us", "lower"),
         ("mibs", "MiB/s", "higher"),
         ("write_mibs", "write MiB/s", "higher"),
     ):
