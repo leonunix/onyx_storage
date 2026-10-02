@@ -145,8 +145,8 @@ fn coalesce_enqueue_caps_ready_window_bytes() {
     }
 
     let tracker = FlusherInFlightTracker::default();
-    let in_flight = HashMap::new();
-    let mut seen = HashSet::new();
+    let in_flight = SeqMap::default();
+    let mut seen = SeqSet::default();
     let mut queued_bytes = 0usize;
     let mut new_entries = Vec::new();
     let mut window_full = false;
@@ -156,6 +156,7 @@ fn coalesce_enqueue_caps_ready_window_bytes() {
         if matches!(
             BufferFlusher::try_enqueue_pending_seq(
                 seq,
+                0,
                 &pool,
                 &in_flight,
                 &tracker,
@@ -221,8 +222,8 @@ fn fully_superseded_entry_skipped_at_coalesce() {
     }
 
     let tracker = FlusherInFlightTracker::default();
-    let in_flight = HashMap::new();
-    let mut seen = HashSet::new();
+    let in_flight = SeqMap::default();
+    let mut seen = SeqSet::default();
     let mut queued_bytes = 0usize;
     let mut new_entries = Vec::new();
     let test_metrics = EngineMetrics::default();
@@ -230,6 +231,7 @@ fn fully_superseded_entry_skipped_at_coalesce() {
     // Old seq must be dropped and counters bumped.
     let out = BufferFlusher::try_enqueue_pending_seq(
         seq_old,
+        0,
         &pool,
         &in_flight,
         &tracker,
@@ -252,6 +254,7 @@ fn fully_superseded_entry_skipped_at_coalesce() {
     // New seq is the head of the line — must still enqueue normally.
     let out = BufferFlusher::try_enqueue_pending_seq(
         seq_new,
+        0,
         &pool,
         &in_flight,
         &tracker,
@@ -282,6 +285,7 @@ fn fully_superseded_entry_skipped_at_coalesce() {
     }
     let out = BufferFlusher::try_enqueue_pending_seq(
         seq_old2,
+        0,
         &pool,
         &in_flight,
         &tracker,
@@ -311,14 +315,15 @@ fn coalesce_write_window_releases_mature_entries_or_pressure_bypass() {
     let payload = vec![0xA5; BLOCK_SIZE as usize];
     let seq = pool.append("window-vol", Lba(7), 1, &payload, 0).unwrap();
     let tracker = FlusherInFlightTracker::default();
-    let in_flight = HashMap::new();
+    let in_flight = SeqMap::default();
     let metrics = EngineMetrics::default();
 
-    let mut seen = HashSet::new();
+    let mut seen = SeqSet::default();
     let mut queued_bytes = 0;
     let mut entries = Vec::new();
     let deferred = BufferFlusher::try_enqueue_pending_seq(
         seq,
+        0,
         &pool,
         &in_flight,
         &tracker,
@@ -343,6 +348,7 @@ fn coalesce_write_window_releases_mature_entries_or_pressure_bypass() {
     let mature_cutoff = Instant::now().checked_sub(Duration::from_millis(1));
     let admitted_when_mature = BufferFlusher::try_enqueue_pending_seq(
         seq,
+        0,
         &pool,
         &in_flight,
         &tracker,
@@ -364,6 +370,7 @@ fn coalesce_write_window_releases_mature_entries_or_pressure_bypass() {
     seen.clear();
     let admitted_under_pressure = BufferFlusher::try_enqueue_pending_seq(
         seq,
+        0,
         &pool,
         &in_flight,
         &tracker,

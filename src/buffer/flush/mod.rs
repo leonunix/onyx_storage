@@ -352,6 +352,35 @@ pub fn replay_buffer_pending(
     flusher.drain_with_budget(&pool, budget)
 }
 
+/// Hasher for the coalesce stage's per-seq sets and maps. Seqs are dense
+/// u64s, so one Fibonacci multiply spreads them over the high bits hashbrown
+/// probes with; SipHash's DoS resistance buys nothing for keys we mint
+/// ourselves. Every admitted seq used to pay a SipHash `in_flight` probe and a
+/// SipHash `seen` insert (CPU ledger #2: `try_enqueue_pending_seq` 7.3 % of
+/// coalesce samples).
+#[derive(Default, Clone, Copy)]
+struct SeqHasher(u64);
+
+impl std::hash::Hasher for SeqHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type SeqBuildHasher = std::hash::BuildHasherDefault<SeqHasher>;
+type SeqMap<V> = HashMap<u64, V, SeqBuildHasher>;
+type SeqSet = std::collections::HashSet<u64, SeqBuildHasher>;
+
 #[derive(Debug, Clone)]
 struct ActiveSeq {
     vol_id: String,
@@ -766,10 +795,11 @@ impl BufferFlusher {
 
     fn try_enqueue_pending_seq(
         seq: u64,
+        shard_idx: usize,
         pool: &WriteBufferPool,
-        in_flight: &HashMap<u64, u32>,
+        in_flight: &SeqMap<u32>,
         in_flight_tracker: &FlusherInFlightTracker,
-        seen: &mut std::collections::HashSet<u64>,
+        seen: &mut SeqSet,
         queued_bytes: &mut usize,
         new_entries: &mut Vec<Arc<crate::buffer::commit_log::PendingEntry>>,
         metrics: &EngineMetrics,
@@ -803,7 +833,7 @@ impl BufferFlusher {
             return EnqueuePendingSeq::Skipped(SkipReason::AlreadySeen);
         }
 
-        let Some(meta) = pool.get_pending_arc(seq) else {
+        let Some(meta) = pool.get_pending_arc_for_shard(shard_idx, seq) else {
             metrics
                 .flush_coalesce_admit_skip_other
                 .fetch_add(1, Ordering::Relaxed);

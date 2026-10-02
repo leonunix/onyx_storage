@@ -161,8 +161,11 @@ pub(in crate::buffer::flush) struct CoalesceParams<'a> {
 pub(in crate::buffer::flush) struct CoalesceLaneState {
     /// How many pipeline units still reference each seq. A multi-LBA entry
     /// split into 2 units means refcount 2; the seq leaves only at 0.
-    in_flight: HashMap<u64, u32>,
-    in_flight_started: HashMap<u64, Instant>,
+    in_flight: SeqMap<u32>,
+    in_flight_started: SeqMap<Instant>,
+    /// The pass's `seen` set, kept between passes so it is cleared rather
+    /// than rebuilt and regrown every pass.
+    admit_seen: SeqSet,
     /// Per-volume compression, cached to avoid repeated `MetaStore` lookups.
     vol_compression_cache: HashMap<String, CompressionAlgo>,
     last_writer_units: u64,
@@ -186,8 +189,9 @@ impl CoalesceLaneState {
     pub(in crate::buffer::flush) fn new(metrics: &EngineMetrics, write_window: Duration) -> Self {
         let now = Instant::now();
         Self {
-            in_flight: HashMap::new(),
-            in_flight_started: HashMap::new(),
+            in_flight: SeqMap::default(),
+            in_flight_started: SeqMap::default(),
+            admit_seen: SeqSet::default(),
             vol_compression_cache: HashMap::new(),
             last_writer_units: metrics.flush_units_written.load(Ordering::Relaxed),
             last_writer_progress: now,
@@ -459,7 +463,8 @@ impl BufferFlusher {
         }
 
         let mut new_entries = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::mem::take(&mut st.admit_seen);
+        seen.clear();
         let mut queued_bytes = 0usize;
         let writer_units = metrics.flush_units_written.load(Ordering::Relaxed);
         if writer_units != st.last_writer_units {
@@ -557,7 +562,7 @@ impl BufferFlusher {
                 .iter()
                 .filter_map(|(seq, started)| {
                     (Self::stalled_lease_ready(started.elapsed(), writer_idle)
-                        && pool.get_pending_arc(*seq).is_some())
+                        && pool.get_pending_arc_for_shard(shard_idx, *seq).is_some())
                     .then_some(*seq)
                 })
                 .collect();
@@ -574,6 +579,7 @@ impl BufferFlusher {
                 );
                 let _ = Self::try_enqueue_pending_seq(
                     seq,
+                    shard_idx,
                     pool,
                     &st.in_flight,
                     in_flight_tracker,
@@ -619,6 +625,7 @@ impl BufferFlusher {
                 }
                 let _ = Self::try_enqueue_pending_seq(
                     entry.seq,
+                    shard_idx,
                     pool,
                     &st.in_flight,
                     in_flight_tracker,
@@ -644,6 +651,7 @@ impl BufferFlusher {
             let diag_snapshot = pool.pending_diag_snapshot_for_shard(shard_idx, seq);
             let enqueue_result = Self::try_enqueue_pending_seq(
                 seq,
+                shard_idx,
                 pool,
                 &st.in_flight,
                 in_flight_tracker,
@@ -711,6 +719,7 @@ impl BufferFlusher {
                         .fetch_add(idle_ns, Ordering::Relaxed);
                     let _ = Self::try_enqueue_pending_seq(
                         seq,
+                        shard_idx,
                         pool,
                         &st.in_flight,
                         in_flight_tracker,
@@ -754,6 +763,7 @@ impl BufferFlusher {
             }
             match Self::try_enqueue_pending_seq(
                 entry.seq,
+                shard_idx,
                 pool,
                 &st.in_flight,
                 in_flight_tracker,
@@ -819,6 +829,7 @@ impl BufferFlusher {
                 if matches!(
                     Self::try_enqueue_pending_seq(
                         seq,
+                        shard_idx,
                         pool,
                         &st.in_flight,
                         in_flight_tracker,
@@ -870,6 +881,7 @@ impl BufferFlusher {
                 }
                 let outcome = Self::try_enqueue_pending_seq(
                     entry.seq,
+                    shard_idx,
                     pool,
                     &st.in_flight,
                     in_flight_tracker,
@@ -891,6 +903,7 @@ impl BufferFlusher {
                 }
             }
         }
+        st.admit_seen = seen;
 
         if new_entries.is_empty() {
             let iter_total = iter_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;

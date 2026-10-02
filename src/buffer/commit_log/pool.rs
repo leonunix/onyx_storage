@@ -1074,6 +1074,17 @@ impl WriteBufferPool {
         self.shards[shard_idx].shard.get_pending_arc(seq)
     }
 
+    /// `get_pending_arc` for a caller that knows the seq's shard: one map
+    /// lookup instead of `shard_for_seq`'s probe of every shard plus the get.
+    /// A seq the shard does not hold falls back to the full search, so a
+    /// wrong hint costs time, never an entry.
+    pub fn get_pending_arc_for_shard(&self, shard_idx: usize, seq: u64) -> Option<Arc<PendingEntry>> {
+        self.shards
+            .get(shard_idx)
+            .and_then(|shard| shard.shard.get_pending_arc(seq))
+            .or_else(|| self.get_pending_arc(seq))
+    }
+
     #[cfg(test)]
     pub(crate) fn note_latest_lba_seq_for_test(
         &self,
