@@ -222,6 +222,14 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip who arms a ublk write's LV2 durability wake: `on` = the io
+    /// worker parks the write on its dispatcher group itself, so a dispatcher
+    /// wakes only when durability advances; `off` = the dispatcher channel.
+    /// Default `on`.
+    DurableSelfArm {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip inline foreground reads: run a host read's LV3 reads on
     /// the ublk / direct-io worker as one chunklet `read_many_at` instead of
     /// handing each extent to a read-pool worker. Default `on`; `off` = the pool.
@@ -1456,6 +1464,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("raw-split {s}"),
                 None => "raw-split".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::DurableSelfArm { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "durable-self-arm talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("durable-self-arm {s}"),
+                None => "durable-self-arm".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

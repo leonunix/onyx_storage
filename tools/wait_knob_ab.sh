@@ -23,6 +23,13 @@
 #                      instead of one read-pool request (and two wakes) per
 #                      extent. Watch class: read-pool-fg (idle under ON). ⚠ Mean
 #                      read latency is THE judge; wakes/s is the mechanism.
+#   durable-self-arm   a ublk write owing LV2 durability is parked on its
+#                      dispatcher group by the io worker, which arms the wake
+#                      itself, instead of being sent down the dispatcher channel
+#                      (one dispatcher wake per write). Watch class: ublk-durable.
+#                      Self-proof is the knob reply's counters (self_parked moves
+#                      only under ON, routed only under OFF). ⚠ The dispatcher
+#                      sits on the write ack path: mean write latency is THE judge.
 #   raw-split          an uncompressed unit no free run can hold whole is split
 #                      into one-block units instead of failing its allocation
 #                      (SpaceExhausted) and retrying. Self-proof is the report's
@@ -63,7 +70,7 @@ JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
 ATTACH=${ATTACH:-0}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -202,6 +209,7 @@ for seg in $SEGMENTS; do
     engine_ticks >"$OUT/ticks.$seg.start"
     machine_snapshot >"$OUT/stat.$seg.start"
     "$B" -c "$CFG" status >"$OUT/status.$seg.start" 2>/dev/null
+    "$B" -c "$CFG" $KNOB 2>/dev/null >"$OUT/knobreply.$seg.start"
     # Both perf runs sit inside the status window. Counting, not recording: at
     # ~1 M events/s a `perf record` of the tracepoint is itself the load.
     perf stat -a -x, -e syscalls:sys_enter_sched_yield,syscalls:sys_enter_futex \
@@ -212,6 +220,7 @@ for seg in $SEGMENTS; do
     THRPID=$!
     wait "$STATPID" "$THRPID" 2>/dev/null
     "$B" -c "$CFG" status >"$OUT/status.$seg.end" 2>/dev/null
+    "$B" -c "$CFG" $KNOB 2>/dev/null >"$OUT/knobreply.$seg.end"
     machine_snapshot >"$OUT/stat.$seg.end"
     engine_ticks >"$OUT/ticks.$seg.end"
     date +%s.%N >"$OUT/t.$seg.end"

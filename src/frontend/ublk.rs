@@ -13,7 +13,7 @@ use libublk::io::{BufDescList, UblkDev, UblkIOCtx, UblkQueue};
 use libublk::{sys, BufDesc, UblkError, UblkFlags, UblkIORes, UblkUringData};
 use onyx_metadb::VolumeOrdinal;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
 use io_uring::{opcode, types};
@@ -22,7 +22,7 @@ use crate::buffer::pool::BufferAppendTicket;
 use crate::config::UblkConfig;
 use crate::error::{OnyxError, OnyxResult};
 use crate::types::{Lba, VolumeConfig, BLOCK_SIZE, SECTOR_SIZE};
-use crate::worker_queue::WorkerQueue;
+use crate::worker_queue::{group_sizes, WorkerQueue};
 use crate::zone::manager::ZoneManager;
 
 /// ublk target that routes IO through the ZoneManager
@@ -63,10 +63,10 @@ struct QueuedIo {
 /// wakes the queue thread so it drains them.
 struct QueueSinks {
     completion_tx: Sender<CompletedIo>,
-    /// Routed through `WorkerQueue` even when this queue owns its single
+    /// Routed through `DurabilityIntake` even when this queue owns its single
     /// private dispatcher, so both paths have one type and the receiver bound
     /// applies no matter which is configured.
-    durability_tx: Arc<WorkerQueue<PendingDurableIo>>,
+    durability_tx: Arc<DurabilityIntake>,
     event_fd: RawFd,
 }
 
@@ -520,20 +520,24 @@ fn spawn_io_workers(
                         let res = match result {
                             IoWorkerResult::Complete(res) => res,
                             IoWorkerResult::AwaitDurability { res, tickets } => {
-                                if durable_tx
-                                    .send(PendingDurableIo {
-                                        tag: req.tag,
-                                        op: req.op,
-                                        res,
-                                        queued_at: req.queued_at,
-                                        queue_wait_ns,
-                                        worker_ns,
-                                        tickets,
-                                        sinks: sinks.clone(),
-                                    })
-                                    .is_err()
-                                {
-                                    break;
+                                let item = PendingDurableIo {
+                                    tag: req.tag,
+                                    op: req.op,
+                                    res,
+                                    queued_at: req.queued_at,
+                                    queue_wait_ns,
+                                    worker_ns,
+                                    tickets,
+                                    sinks: sinks.clone(),
+                                };
+                                match durable_tx.submit(item) {
+                                    Ok(None) => {}
+                                    Ok(Some(item)) => {
+                                        if !complete_durable_io(item) {
+                                            break;
+                                        }
+                                    }
+                                    Err(()) => break,
                                 }
                                 continue;
                             }
@@ -558,8 +562,237 @@ fn spawn_io_workers(
         .collect()
 }
 
-/// Spawn one durability-dispatcher thread that watches `rx` for writes still
-/// owing an LV2 durability ticket and completes each once durable.
+/// Runtime switch `durable-self-arm`: the io worker parks a write that owes
+/// durability on its dispatcher group itself and arms the tickets' wake there,
+/// instead of sending it down the dispatcher channel. The send woke a parked
+/// dispatcher for every write (24k/s on the box, ~1.1 per write — memory
+/// `wake_edge_graph_2026_10_02`) only so the dispatcher could arm a wake it
+/// then slept on; with the switch on a dispatcher wakes only when LV2
+/// durability advances. `off` = the channel, which reaches the same
+/// [`DurableGroup::park`] on the dispatcher's side.
+///
+/// Default on. nvme-box, QD256 randrw 70/30, 6 interleaved 120 s segments in
+/// one process: the io-worker -> ublk-durable wake edge 22-31k/s -> 35-59/s,
+/// futex -19 %, ctx-switches -8 % (both beyond either arm's spread); mean
+/// write latency on/off 2117/2239, 2478/2451, 2408/2442 us (neutral), engine
+/// CPU and MiB/s inside the spread.
+static DURABLE_SELF_ARM: AtomicBool = AtomicBool::new(true);
+/// Writes parked on a group by the io worker (switch on).
+static SELF_ARM_PARKED: AtomicU64 = AtomicU64::new(0);
+/// Writes the io worker found already durable at arm time and completed itself.
+static SELF_ARM_RESOLVED: AtomicU64 = AtomicU64::new(0);
+/// Writes sent down the dispatcher channel (switch off).
+static DURABLE_ROUTED: AtomicU64 = AtomicU64::new(0);
+
+pub fn durable_self_arm_enabled() -> bool {
+    DURABLE_SELF_ARM.load(Ordering::Relaxed)
+}
+
+pub fn set_durable_self_arm_enabled(enabled: bool) {
+    DURABLE_SELF_ARM.store(enabled, Ordering::Relaxed);
+}
+
+/// `(parked, resolved, routed)` since start — the switch's self-proof: the
+/// first two move only under `on`, the third only under `off`.
+pub fn durable_self_arm_stats() -> (u64, u64, u64) {
+    (
+        SELF_ARM_PARKED.load(Ordering::Relaxed),
+        SELF_ARM_RESOLVED.load(Ordering::Relaxed),
+        DURABLE_ROUTED.load(Ordering::Relaxed),
+    )
+}
+
+/// The writes one dispatcher group is watching, and the edge-coalesced wake
+/// their tickets are armed with. Shared by every dispatcher of the group (at
+/// most `MAX_RECEIVERS_PER_CHANNEL`), so a write can be parked by whichever
+/// thread holds it — the io worker or a dispatcher — and completed by
+/// whichever dispatcher the next durability advance wakes.
+struct DurableGroup {
+    pending: parking_lot::Mutex<Vec<PendingDurableIo>>,
+    wake_tx: Sender<()>,
+}
+
+impl DurableGroup {
+    /// Park `item` until its tickets are durable. Returns it back when no
+    /// ticket armed a wake (all already durable, or failed): nothing would
+    /// ever wake for it, so the caller completes it with
+    /// [`complete_durable_io`].
+    fn park(&self, item: PendingDurableIo) -> Option<PendingDurableIo> {
+        let mut pending = self.pending.lock();
+        pending.push(item);
+        // Arm AFTER the push and under the lock: a wake registered here can
+        // only fire once the item is visible to a dispatcher's scan, so it
+        // cannot be lost. Lock order is group -> LV2 shard state; the advance
+        // that fires the wake releases the shard state before it sends.
+        let item = pending.last().expect("just pushed");
+        let mut armed = false;
+        for ticket in &item.tickets {
+            // `Err` = fenced: poll reports it as `Failed` either way.
+            armed |= matches!(ticket.arm_wakeup(&self.wake_tx), Ok(false));
+        }
+        if armed {
+            None
+        } else {
+            pending.pop()
+        }
+    }
+
+    /// Move every parked write that is no longer pending into `ready`.
+    fn take_ready(&self, ready: &mut Vec<(PendingDurableIo, UblkDurabilityAction)>) {
+        let mut pending = self.pending.lock();
+        let mut idx = 0;
+        while idx < pending.len() {
+            let action = ublk_durability_action(
+                pending[idx]
+                    .tickets
+                    .iter()
+                    .map(BufferAppendTicket::poll_durability),
+            );
+            if matches!(action, UblkDurabilityAction::Pending) {
+                idx += 1;
+            } else {
+                ready.push((pending.swap_remove(idx), action));
+            }
+        }
+    }
+}
+
+/// A durability dispatcher pool's intake: the `WorkerQueue` the `off` path
+/// sends on, plus one [`DurableGroup`] per queue group.
+///
+/// ⚠ Shutdown relies on every `PendingDurableIo` holding its `sinks`, and so
+/// this intake's senders: a dispatcher's channel disconnects only once no
+/// write is parked anywhere, so a dispatcher may exit on disconnect without
+/// draining its group.
+struct DurabilityIntake {
+    queue: WorkerQueue<PendingDurableIo>,
+    groups: Vec<Arc<DurableGroup>>,
+    rotor: AtomicUsize,
+}
+
+/// One dispatcher's share of a [`DurabilityIntake`].
+struct DispatcherInput {
+    rx: Receiver<PendingDurableIo>,
+    group: Arc<DurableGroup>,
+    wake_rx: Receiver<()>,
+}
+
+impl DurabilityIntake {
+    fn build(dispatchers: usize) -> (Self, Vec<DispatcherInput>) {
+        let (queue, receivers) = WorkerQueue::build(dispatchers, None);
+        let mut receivers = receivers.into_iter();
+        let mut groups = Vec::new();
+        let mut inputs = Vec::new();
+        // `WorkerQueue::build` hands receivers out in group order, sized by
+        // `group_sizes`, so the same walk pairs each with its group.
+        for size in group_sizes(dispatchers) {
+            let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+            let group = Arc::new(DurableGroup {
+                pending: parking_lot::Mutex::new(Vec::new()),
+                wake_tx,
+            });
+            for rx in receivers.by_ref().take(size) {
+                inputs.push(DispatcherInput {
+                    rx,
+                    group: group.clone(),
+                    wake_rx: wake_rx.clone(),
+                });
+            }
+            groups.push(group);
+        }
+        debug_assert_eq!(groups.len(), queue.groups());
+        (
+            Self {
+                queue,
+                groups,
+                rotor: AtomicUsize::new(0),
+            },
+            inputs,
+        )
+    }
+
+    fn groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// Hand a write that owes durability to the dispatchers. `Ok(Some)` = it
+    /// was already durable (or failed) when armed; the caller completes it.
+    /// `Err` = the dispatchers are gone.
+    fn submit(&self, item: PendingDurableIo) -> Result<Option<PendingDurableIo>, ()> {
+        self.submit_with(item, durable_self_arm_enabled())
+    }
+
+    fn submit_with(
+        &self,
+        item: PendingDurableIo,
+        self_arm: bool,
+    ) -> Result<Option<PendingDurableIo>, ()> {
+        if !self_arm {
+            DURABLE_ROUTED.fetch_add(1, Ordering::Relaxed);
+            return self.queue.send(item).map(|()| None).map_err(|_| ());
+        }
+        let group = self.rotor.fetch_add(1, Ordering::Relaxed) % self.groups.len();
+        let item = self.groups[group].park(item);
+        if item.is_some() {
+            SELF_ARM_RESOLVED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            SELF_ARM_PARKED.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(item)
+    }
+}
+
+/// Complete a write whose durability is decided. `false` = the queue's
+/// completion channel is closed.
+fn complete_durable_io(item: PendingDurableIo) -> bool {
+    let action =
+        ublk_durability_action(item.tickets.iter().map(BufferAppendTicket::poll_durability));
+    complete_durable_io_with(item, action)
+}
+
+fn complete_durable_io_with(item: PendingDurableIo, action: UblkDurabilityAction) -> bool {
+    let res = match action {
+        UblkDurabilityAction::Ready => {
+            let mut res = item.res;
+            for ticket in item.tickets {
+                if let Err(error) = ticket.finish_dispatched() {
+                    tracing::error!(
+                        error = %error,
+                        "ublk durability completion raced a stage fault"
+                    );
+                    res = -libc::EIO;
+                }
+            }
+            res
+        }
+        UblkDurabilityAction::Failed { error, res } => {
+            tracing::error!(error = %error, "ublk durable write failed");
+            res
+        }
+        // Durability is monotone: a write no ticket could arm a wake for is
+        // durable or fenced, never pending again.
+        UblkDurabilityAction::Pending => unreachable!(),
+    };
+    let completed = CompletedIo {
+        tag: item.tag,
+        op: item.op,
+        res,
+        elapsed_ns: item.queued_at.elapsed().as_nanos() as u64,
+        queue_wait_ns: item.queue_wait_ns,
+        worker_ns: item.worker_ns,
+        completed_at: Instant::now(),
+    };
+    let event_fd = item.sinks.event_fd;
+    if item.sinks.completion_tx.send(completed).is_err() {
+        return false;
+    }
+    eventfd_write(event_fd);
+    true
+}
+
+/// Spawn one durability-dispatcher thread: it parks writes arriving on its
+/// channel (switch `off`) on its group, and on every durability wake completes
+/// whatever in the group is no longer pending.
 ///
 /// `rx` is private (one queue's own channel) in private-pool mode, or shared
 /// across every queue in shared-pool mode — the dispatcher doesn't need to
@@ -569,97 +802,43 @@ fn spawn_io_workers(
 fn spawn_durability_dispatcher(
     name: String,
     affinity_idx: usize,
-    rx: Receiver<PendingDurableIo>,
+    input: DispatcherInput,
 ) -> JoinHandle<()> {
-    // Wakes are edge-coalesced: every wake scans all pending durability watermarks.
-    let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
     thread::Builder::new()
         .name(name)
         .spawn(move || {
             crate::affinity::bind_current(crate::affinity::ThreadRole::Ublk, affinity_idx);
-            let mut pending = Vec::<PendingDurableIo>::new();
-            let mut input_open = true;
-            while input_open || !pending.is_empty() {
-                if pending.is_empty() {
-                    match rx.recv() {
-                        Ok(item) => {
-                            for ticket in &item.tickets {
-                                let _ = ticket.arm_wakeup(&wake_tx);
-                            }
-                            pending.push(item);
-                        }
-                        Err(_) => input_open = false,
+            let DispatcherInput { rx, group, wake_rx } = input;
+            let mut ready = Vec::new();
+            let arrived =
+                |item: PendingDurableIo,
+                 ready: &mut Vec<(PendingDurableIo, UblkDurabilityAction)>| {
+                    if let Some(item) = group.park(item) {
+                        let action = ublk_durability_action(
+                            item.tickets.iter().map(BufferAppendTicket::poll_durability),
+                        );
+                        ready.push((item, action));
                     }
-                } else if input_open {
-                    crossbeam_channel::select! {
-                        recv(rx) -> result => match result {
-                            Ok(item) => {
-                                for ticket in &item.tickets {
-                                    let _ = ticket.arm_wakeup(&wake_tx);
-                                }
-                                pending.push(item);
-                            }
-                            Err(_) => input_open = false,
-                        },
-                        recv(wake_rx) -> _ => {},
-                    }
-                } else {
-                    let _ = wake_rx.recv();
+                };
+            loop {
+                crossbeam_channel::select! {
+                    recv(rx) -> result => match result {
+                        Ok(item) => arrived(item, &mut ready),
+                        // See `DurabilityIntake`: nothing is parked anywhere.
+                        Err(_) => return,
+                    },
+                    recv(wake_rx) -> _ => {},
                 }
                 while let Ok(item) = rx.try_recv() {
-                    for ticket in &item.tickets {
-                        let _ = ticket.arm_wakeup(&wake_tx);
-                    }
-                    pending.push(item);
+                    arrived(item, &mut ready);
                 }
+                // Wakes are edge-coalesced: this scan covers every one so far,
+                // and one that lands during it stays queued for the next.
                 while wake_rx.try_recv().is_ok() {}
-
-                let mut idx = 0;
-                while idx < pending.len() {
-                    let durability = ublk_durability_action(
-                        pending[idx]
-                            .tickets
-                            .iter()
-                            .map(BufferAppendTicket::poll_durability),
-                    );
-                    if !matches!(&durability, UblkDurabilityAction::Pending) {
-                        let item = pending.swap_remove(idx);
-                        let res = match durability {
-                            UblkDurabilityAction::Ready => {
-                                let mut res = item.res;
-                                for ticket in item.tickets {
-                                    if let Err(error) = ticket.finish_dispatched() {
-                                        tracing::error!(
-                                            error = %error,
-                                            "ublk durability completion raced a stage fault"
-                                        );
-                                        res = -libc::EIO;
-                                    }
-                                }
-                                res
-                            }
-                            UblkDurabilityAction::Failed { error, res } => {
-                                tracing::error!(error = %error, "ublk durable write failed");
-                                res
-                            }
-                            UblkDurabilityAction::Pending => unreachable!(),
-                        };
-                        let completed = CompletedIo {
-                            tag: item.tag,
-                            op: item.op,
-                            res,
-                            elapsed_ns: item.queued_at.elapsed().as_nanos() as u64,
-                            queue_wait_ns: item.queue_wait_ns,
-                            worker_ns: item.worker_ns,
-                            completed_at: Instant::now(),
-                        };
-                        let event_fd = item.sinks.event_fd;
-                        if item.sinks.completion_tx.send(completed).is_err() {
-                            return;
-                        }
-                        eventfd_write(event_fd);
-                    } else {
-                        idx += 1;
+                group.take_ready(&mut ready);
+                for (item, action) in ready.drain(..) {
+                    if !complete_durable_io_with(item, action) {
+                        return;
                     }
                 }
             }
@@ -818,12 +997,14 @@ impl OnyxUblkTarget {
             } else {
                 8
             };
-            let (queue, receivers) = WorkerQueue::<PendingDurableIo>::build(total, None);
+            let (queue, inputs) = DurabilityIntake::build(total);
             let groups = queue.groups();
-            let handles = receivers
+            let handles = inputs
                 .into_iter()
                 .enumerate()
-                .map(|(i, rx)| spawn_durability_dispatcher(format!("ublk-durable-{i}"), i, rx))
+                .map(|(i, input)| {
+                    spawn_durability_dispatcher(format!("ublk-durable-{i}"), i, input)
+                })
                 .collect::<Vec<_>>();
             tracing::info!(
                 dispatchers = total,
@@ -865,11 +1046,11 @@ impl OnyxUblkTarget {
             let (durability_tx, private_durability_handle) = match shared_durability_tx.as_ref() {
                 Some(tx) => (tx.clone(), None),
                 None => {
-                    let (queue, mut receivers) = WorkerQueue::<PendingDurableIo>::build(1, None);
+                    let (queue, mut inputs) = DurabilityIntake::build(1);
                     let handle = spawn_durability_dispatcher(
                         format!("ublk-q{qid}-durable"),
                         qid as usize,
-                        receivers.remove(0),
+                        inputs.remove(0),
                     );
                     (Arc::new(queue), Some(handle))
                 }
@@ -1109,6 +1290,142 @@ impl OnyxUblkTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::pool::WriteBufferPool;
+    use crate::io::device::RawDevice;
+    use std::time::Duration;
+
+    /// One queue's sinks wired to a fresh dispatcher pool of `dispatchers`.
+    fn durability_rig(
+        dispatchers: usize,
+    ) -> (Arc<QueueSinks>, Receiver<CompletedIo>, Vec<JoinHandle<()>>) {
+        let (intake, inputs) = DurabilityIntake::build(dispatchers);
+        let handles = inputs
+            .into_iter()
+            .enumerate()
+            .map(|(i, input)| spawn_durability_dispatcher(format!("test-durable-{i}"), i, input))
+            .collect();
+        let (completion_tx, completion_rx) = crossbeam_channel::unbounded();
+        let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(event_fd >= 0);
+        let sinks = Arc::new(QueueSinks {
+            completion_tx,
+            durability_tx: Arc::new(intake),
+            event_fd,
+        });
+        (sinks, completion_rx, handles)
+    }
+
+    fn pending_write(
+        tag: u16,
+        tickets: Vec<BufferAppendTicket>,
+        sinks: &Arc<QueueSinks>,
+    ) -> PendingDurableIo {
+        PendingDurableIo {
+            tag,
+            op: sys::UBLK_IO_OP_WRITE,
+            res: 4096,
+            queued_at: Instant::now(),
+            queue_wait_ns: 0,
+            worker_ns: 0,
+            tickets,
+            sinks: sinks.clone(),
+        }
+    }
+
+    fn append(pool: &WriteBufferPool, lba: u64) -> BufferAppendTicket {
+        pool.append_deferred("vol", Lba(lba), 1, &[0x5a; BLOCK_SIZE as usize], 1)
+            .unwrap()
+    }
+
+    /// Both intake paths complete every write once its LV2 durability lands,
+    /// whether the io worker armed the wake (self-arm) or a dispatcher did
+    /// (channel), across more dispatchers than one group holds.
+    #[test]
+    fn durability_dispatch_completes_writes_on_both_paths() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let size = 16 * 1024 * 1024;
+        tmp.as_file().set_len(size).unwrap();
+        let dev = RawDevice::open_or_create(tmp.path(), size).unwrap();
+        // A long group-commit wait keeps the tickets pending at submit time.
+        let pool =
+            WriteBufferPool::open_with_group_commit_wait(dev, Duration::from_millis(30)).unwrap();
+        let (sinks, completion_rx, handles) = durability_rig(MAX_DISPATCHERS_FOR_TEST);
+        assert!(sinks.durability_tx.groups() > 1);
+
+        let mut parked = 0;
+        for tag in 0..64u16 {
+            let tickets = vec![
+                append(&pool, tag as u64 * 2),
+                append(&pool, tag as u64 * 2 + 1),
+            ];
+            let item = pending_write(tag, tickets, &sinks);
+            match sinks.durability_tx.submit_with(item, tag % 2 == 0).unwrap() {
+                None => parked += 1,
+                Some(item) => assert!(complete_durable_io(item)),
+            }
+        }
+        assert!(
+            parked > 0,
+            "the group-commit wait should leave writes pending"
+        );
+        let mut tags = (0..64)
+            .map(|_| {
+                let done = completion_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(done.res, 4096);
+                done.tag
+            })
+            .collect::<Vec<_>>();
+        tags.sort_unstable();
+        assert_eq!(tags, (0..64).collect::<Vec<_>>());
+
+        // Every parked write held a sink; once all are done, dropping the last
+        // one disconnects the dispatchers' channel and they exit.
+        let event_fd = sinks.event_fd;
+        drop(sinks);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        unsafe { libc::close(event_fd) };
+    }
+
+    const MAX_DISPATCHERS_FOR_TEST: usize = crate::worker_queue::MAX_RECEIVERS_PER_CHANNEL + 3;
+
+    /// A write already durable when the io worker arms it would never be
+    /// woken for: `submit` hands it back for the caller to complete, and
+    /// leaves nothing parked.
+    #[test]
+    fn self_arm_hands_back_an_already_durable_write() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let size = 16 * 1024 * 1024;
+        tmp.as_file().set_len(size).unwrap();
+        let dev = RawDevice::open_or_create(tmp.path(), size).unwrap();
+        let pool = WriteBufferPool::open_with_group_commit_wait(dev, Duration::ZERO).unwrap();
+        let (sinks, completion_rx, handles) = durability_rig(1);
+
+        let ticket = append(&pool, 7);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ticket.poll_durability().unwrap() {
+            assert!(Instant::now() < deadline, "append never became durable");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let item = pending_write(9, vec![ticket], &sinks);
+        let item = sinks
+            .durability_tx
+            .submit_with(item, true)
+            .unwrap()
+            .expect("an already-durable write must come back to the caller");
+        assert!(sinks.durability_tx.groups[0].pending.lock().is_empty());
+        assert!(complete_durable_io(item));
+        let done = completion_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!((done.tag, done.res), (9, 4096));
+
+        let event_fd = sinks.event_fd;
+        drop(sinks);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        unsafe { libc::close(event_fd) };
+    }
 
     #[test]
     fn terminal_durability_fault_becomes_failed_io_completion() {

@@ -27,6 +27,7 @@ WATCH_BY_KNOB = {
     "lv2-park-first": "persistent-slot",
     "io-park-first": "ublk-io-worker-",
     "read-inline": "read-pool-fg",
+    "durable-self-arm": "ublk-durable",
     # No thread class follows this knob; see the flush table instead.
     "raw-split": "flusher-writer-",
 }
@@ -191,6 +192,25 @@ def main():
         pct = 100 * r["written_s"] / r["units_s"] if r["units_s"] else 0
         print(f"{r['seg']:>4} {r['knob']:>4} {r['units_s']:>10,.0f} {r['written_s']:>10,.0f} {pct:>7.1f}% "
               f"{r['errors_s']:>9,.0f} {r['split_s']:>9,.0f}")
+
+    # Knobs whose reply carries counters (`k=v` on its first line): their
+    # per-second deltas are a self-proof that does not depend on yields.
+    counter_rows = []
+    for r in rows:
+        def counters(name):
+            path = os.path.join(run, name)
+            if not os.path.exists(path):
+                return {}
+            return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", open(path).read())}
+        c0 = counters(f"knobreply.{r['seg']}.start")
+        c1 = counters(f"knobreply.{r['seg']}.end")
+        if c0 and c1:
+            counter_rows.append((r, {k: (c1[k] - c0.get(k, 0)) / (read_float(os.path.join(run, "measure")) or 1) for k in c1}))
+    if counter_rows:
+        keys = list(counter_rows[0][1])
+        print(f"\n{'seg':>4} {'knob':>4} " + " ".join(f"{k + '/s':>16}" for k in keys))
+        for r, c in counter_rows:
+            print(f"{r['seg']:>4} {r['knob']:>4} " + " ".join(f"{c.get(k, 0):>16,.0f}" for k in keys))
 
     # Self-proof: ON must take coalesce's yields to (near) zero, OFF must not.
     on = [r["coal_s"] for r in rows if r["knob"] == "on" and r["coal_s"] is not None]

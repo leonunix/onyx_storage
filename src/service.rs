@@ -905,6 +905,42 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // ublk writes owing LV2 durability: the io worker parks them on
+                // its dispatcher group and arms the wake itself (`on`), or sends
+                // them down the dispatcher channel, waking a dispatcher per
+                // write (`off`). The reply's counters prove which path ran.
+                "durable-self-arm" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::frontend::ublk::set_durable_self_arm_enabled(true);
+                                tracing::info!("ublk durability: io worker arms the wake");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::frontend::ublk::set_durable_self_arm_enabled(false);
+                                tracing::info!("ublk durability: dispatcher channel");
+                            }
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: durable-self-arm [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (parked, resolved, routed) =
+                        crate::frontend::ublk::durable_self_arm_stats();
+                    let msg = format!(
+                        "self_parked={parked} self_resolved={resolved} routed={routed}\n{}\nok\n",
+                        if crate::frontend::ublk::durable_self_arm_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Foreground LV3 reads on the caller's thread instead of a
                 // read-pool worker (chunklet backend only). The reply carries
                 // the inline call/read counters ahead of the state line, so a
