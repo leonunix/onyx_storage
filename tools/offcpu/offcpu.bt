@@ -1,0 +1,60 @@
+// Off-CPU census of one thread class (@@COMM@@, rendered by census.sh).
+// $1 = engine pid, $2 = seconds.
+// One record per VOLUNTARY sleep (prev_state != 0): sleep = switch-out -> waking,
+// runq = waking -> switch-in; keyed by the sleep's kernel stack and the waker's comm.
+// ⛔ The waker comm is whoever was ON the CPU when the wake fired — for an IRQ
+// completion that is an unrelated thread. Pair with wakerstack.bt before reading
+// a waker as a cause.
+tracepoint:sched:sched_switch
+/pid == $1 && args->prev_state != 0 && strncmp(args->prev_comm, "@@COMM@@", @@COMMLEN@@) == 0/
+{
+  // A new sleep voids any wake left over from a switch-in this script missed
+  // (cross-CPU map race); keeping it would make the next sleep negative.
+  // ⚠ bpftrace >= 0.20 prints a runtime warning per delete of a missing key
+  // (737 MB in 3 s here) — every delete below is guarded by has_key.
+  if (has_key(@wt, args->prev_pid)) { delete(@wt[args->prev_pid]); delete(@wk[args->prev_pid]); }
+  @ts[args->prev_pid] = nsecs;
+  @ks[args->prev_pid] = kstack(7);
+}
+// Involuntary: preempted while runnable; time until it runs again is pure runqueue wait.
+tracepoint:sched:sched_switch
+/pid == $1 && args->prev_state == 0 && strncmp(args->prev_comm, "@@COMM@@", @@COMMLEN@@) == 0/
+{
+  if (has_key(@ts, args->prev_pid)) { delete(@ts[args->prev_pid]); delete(@ks[args->prev_pid]); }
+  if (has_key(@wt, args->prev_pid)) { delete(@wt[args->prev_pid]); delete(@wk[args->prev_pid]); }
+  @pt[args->prev_pid] = nsecs;
+}
+tracepoint:sched:sched_switch
+/@pt[args->next_pid]/
+{
+  @pre_ns = sum(nsecs - @pt[args->next_pid]);
+  @pre_n = count();
+  delete(@pt[args->next_pid]);
+}
+tracepoint:sched:sched_waking
+/@ts[args->pid] && !@wt[args->pid]/
+{
+  @wk[args->pid] = comm;
+  @wt[args->pid] = nsecs;
+}
+tracepoint:sched:sched_switch
+/@ts[args->next_pid] && @wt[args->next_pid]/
+{
+  $t = args->next_pid;
+  // Clocks of two CPUs: a wake stamped before its sleep is a race, not data.
+  if (@wt[$t] >= @ts[$t]) {
+    $sleep = @wt[$t] - @ts[$t];
+    $runq = nsecs - @wt[$t];
+    @sleep_ns[@ks[$t], @wk[$t]] = sum($sleep);
+    @sleeps[@ks[$t], @wk[$t]] = count();
+    @w_sleep_ns[@wk[$t]] = sum($sleep);
+    @w_runq_ns[@wk[$t]] = sum($runq);
+    @w_n[@wk[$t]] = count();
+    @sleep_hist = hist($sleep);
+    @runq_hist = hist($runq);
+  } else {
+    @dropped = count();
+  }
+  delete(@ts[$t]); delete(@ks[$t]); delete(@wk[$t]); delete(@wt[$t]);
+}
+interval:s:$2 { clear(@ts); clear(@ks); clear(@wk); clear(@wt); clear(@pt); exit(); }

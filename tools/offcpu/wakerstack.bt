@@ -1,0 +1,9 @@
+// Who wakes a @@COMM@@ thread, and from what KERNEL context (rendered by census.sh).
+// $1 = seconds. Keyed by the waker's comm and its kernel stack: an `nvme_irq`
+// frame means a device completion, `futex_wake` a user-space handoff.
+tracepoint:sched:sched_waking
+/strncmp(args->comm, "@@COMM@@", @@COMMLEN@@) == 0/
+{
+  @ctx[comm, kstack(12)] = count();
+}
+interval:s:$1 { exit(); }
