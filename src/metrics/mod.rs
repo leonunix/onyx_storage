@@ -1617,8 +1617,9 @@ mod status;
 pub use meta_memory::{BufferShardSnapshot, MetaMemorySnapshot};
 pub use snapshot::EngineMetricsSnapshot;
 pub use status::{
-    ChunkletIoExecutionClassSnapshot, ChunkletIoExecutionSnapshot, ChunkletPdIoClassSnapshot,
-    ChunkletPdIoPdSnapshot, ChunkletPdIoSchedulerSnapshot, EngineStatusSnapshot,
+    ChunkletIoExecutionClassSnapshot, ChunkletIoExecutionSnapshot, ChunkletLockContentionSnapshot,
+    ChunkletPdIoClassSnapshot, ChunkletPdIoPdSnapshot, ChunkletPdIoSchedulerSnapshot,
+    EngineStatusSnapshot,
 };
 
 #[cfg(test)]

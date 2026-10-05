@@ -156,6 +156,48 @@ pub struct ChunkletWritePathSnapshot {
     pub submit: Vec<ChunkletSubmitClassSnapshot>,
 }
 
+/// One LD lock table's contention census (chunklet `LockContentionStats`).
+///
+/// Box-measured 2026-10-05 (QD256 randrw 70/30, aged pool): an LV3 batch write
+/// spent ~62 of 101 ms per call in the OUTER `range_locks.write_keys` waiting on
+/// other LV3 batches, after reads had stopped taking that lock. `same_group` vs
+/// `alias` tells whether that is grouping granularity (neighbouring keys of two
+/// batches share a 4 MiB group) or hash aliasing (different groups, one bucket):
+/// they want opposite fixes, finer groups vs more buckets.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ChunkletLockContentionSnapshot {
+    /// `lv3` / `lv2` / `meta`.
+    pub role: String,
+    /// `range` = the runtime wrapper's outer table; `stripe` = the inner table
+    /// the RAID write paths and rebuild share.
+    pub table: String,
+    pub write_calls: u64,
+    pub write_buckets: u64,
+    pub same_group: u64,
+    pub same_group_ns: u64,
+    pub alias: u64,
+    pub alias_ns: u64,
+    pub reader: u64,
+    pub reader_ns: u64,
+}
+
+impl ChunkletLockContentionSnapshot {
+    pub fn new(role: &str, table: &str, s: onyx_chunklet::LockContentionStats) -> Self {
+        Self {
+            role: role.to_string(),
+            table: table.to_string(),
+            write_calls: s.write_calls,
+            write_buckets: s.write_buckets,
+            same_group: s.same_group,
+            same_group_ns: s.same_group_ns,
+            alias: s.alias,
+            alias_ns: s.alias_ns,
+            reader: s.reader,
+            reader_ns: s.reader_ns,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ChunkletSubmitClassSnapshot {
     pub class: String,
@@ -293,6 +335,8 @@ pub struct EngineStatusSnapshot {
     pub chunklet_io_execution: Option<ChunkletIoExecutionSnapshot>,
     /// Phase split inside chunklet's batched RAID6 write + its submit waves.
     pub chunklet_write_path: Option<ChunkletWritePathSnapshot>,
+    /// Why batched exclusive lock acquisitions waited, per LD role and table.
+    pub chunklet_lock_contention: Vec<ChunkletLockContentionSnapshot>,
     pub metadb_memory: Option<MetaMemorySnapshot>,
     pub buffer_shards: Vec<BufferShardSnapshot>,
     pub allocator_free_blocks: Option<u64>,
@@ -489,6 +533,25 @@ impl EngineStatusSnapshot {
                 wp.r6_total_ns,
                 wp.r6_total_ns_max,
             );
+            // `buckets/calls` is the footprint; each contended bucket is counted
+            // once by who held it (same group / other group / readers), with the
+            // wait for that bucket alone.
+            for c in &self.chunklet_lock_contention {
+                let _ = writeln!(
+                    out,
+                    "chunklet_lock_contention: role={} table={} calls={} buckets={} same_group={} same_group_ns={} alias={} alias_ns={} reader={} reader_ns={}",
+                    c.role,
+                    c.table,
+                    c.write_calls,
+                    c.write_buckets,
+                    c.same_group,
+                    c.same_group_ns,
+                    c.alias,
+                    c.alias_ns,
+                    c.reader,
+                    c.reader_ns,
+                );
+            }
             // `waves/calls` = stop-and-wait barriers per batch
             // (`uring_write_chunk_ops`); `ops/sqes` = adjacency merge factor;
             // `enters/waves` = wakes per barrier, i.e. the direct read on
@@ -2040,6 +2103,31 @@ impl EngineStatusSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_contention_reaches_status_text() {
+        let stats = onyx_chunklet::LockContentionStats {
+            write_calls: 7,
+            write_buckets: 70,
+            same_group: 3,
+            same_group_ns: 300,
+            alias: 2,
+            alias_ns: 200,
+            reader: 1,
+            reader_ns: 100,
+        };
+        let status = EngineStatusSnapshot {
+            chunklet_write_path: Some(ChunkletWritePathSnapshot::default()),
+            chunklet_lock_contention: vec![ChunkletLockContentionSnapshot::new(
+                "lv3", "range", stats,
+            )],
+            ..EngineStatusSnapshot::default()
+        };
+        assert!(status.render_text().contains(
+            "chunklet_lock_contention: role=lv3 table=range calls=7 buckets=70 same_group=3 \
+             same_group_ns=300 alias=2 alias_ns=200 reader=1 reader_ns=100"
+        ));
+    }
 
     #[test]
     fn durability_frontiers_reach_status_json_and_text() {

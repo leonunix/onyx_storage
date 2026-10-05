@@ -18,7 +18,9 @@ use crate::io::superblock::{self, HeartbeatWriter};
 use crate::io::uring::IoUringSession;
 use crate::lifecycle::VolumeLifecycleManager;
 use crate::meta::store::{MetaStore, SnapshotInfo};
-use crate::metrics::{EngineMetrics, EngineMetricsSnapshot, EngineStatusSnapshot};
+use crate::metrics::{
+    ChunkletLockContentionSnapshot, EngineMetrics, EngineMetricsSnapshot, EngineStatusSnapshot,
+};
 use crate::space::allocator::SpaceAllocator;
 use crate::types::{CompressionAlgo, Pba, VolumeConfig, VolumeId};
 use crate::volume::OnyxVolume;
@@ -2489,6 +2491,30 @@ impl OnyxEngine {
         let chunklet_write_path = chunklet_pool
             .as_ref()
             .map(|_| onyx_chunklet::write_path_stats().into());
+        let mut chunklet_lock_contention = Vec::new();
+        if let Some(pool) = chunklet_pool.as_ref() {
+            let roles = [
+                ("lv3", &self.config.chunklet.lv3_ld_id),
+                ("lv2", &self.config.chunklet.lv2_ld_id),
+                ("meta", &self.config.chunklet.meta_ld_id),
+            ];
+            for (role, id) in roles {
+                let Some(ld_id) = id
+                    .as_deref()
+                    .and_then(|id| onyx_chunklet::ops::parse_ld_id(id).ok())
+                else {
+                    continue;
+                };
+                if let Some((range, stripe)) = pool.lock_contention_of(ld_id) {
+                    chunklet_lock_contention.push(ChunkletLockContentionSnapshot::new(
+                        role, "range", range,
+                    ));
+                    chunklet_lock_contention.push(ChunkletLockContentionSnapshot::new(
+                        role, "stripe", stripe,
+                    ));
+                }
+            }
+        }
         Ok(EngineStatusSnapshot {
             mode: if self.zone_manager.is_some() {
                 "active".to_string()
@@ -2535,6 +2561,7 @@ impl OnyxEngine {
             chunklet_pd_io_scheduler,
             chunklet_io_execution,
             chunklet_write_path,
+            chunklet_lock_contention,
             metadb_memory: self.meta.memory_stats().ok(),
             buffer_shards: self
                 .buffer_pool

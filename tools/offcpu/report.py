@@ -9,6 +9,8 @@
           box swings with the checkpoint cycle (2026-10-05: the untraced window
           ran at 660 MiB/s, the next two traced ones at 1260 and 1039). Price
           an instrument only over repeated runs.
+  contention  chunklet batch lock waits by holder (same group / alias / reader),
+          per LD role and table, over the untraced window.
   sched   on-CPU and runqueue wait by thread class (schedstat delta). Runqueue
           wait is time RUNNABLE but not running — CPU oversubscription.
   offcpu  the census class's voluntary sleeps by waker comm and by kernel sleep
@@ -368,12 +370,51 @@ def locks(d, top):
         print()
 
 
+# ----------------------------------------------------------------- contention
+def read_contention(path):
+    """`chunklet_lock_contention: role=.. table=.. k=v ..` -> {(role, table): {k: v}}."""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    for line in ANSI.sub("", open(path, errors="replace").read()).splitlines():
+        if line.startswith("chunklet_lock_contention:"):
+            kv = dict(re.findall(r"(\w+)=(\S+)", line))
+            key = (kv.pop("role"), kv.pop("table"))  # before the RHS reads kv
+            out[key] = {k: int(v) for k, v in kv.items()}
+    return out
+
+
+def contention(d, phase="sched"):
+    """Why chunklet batch lock acquisitions waited, over one untraced window:
+    `same_group` = the holder is in our group (grouping granularity / overlap),
+    `alias` = another group hashed to our bucket, `reader` = readers held it."""
+    a = read_contention(f"{d}/status.{phase}.start")
+    b = read_contention(f"{d}/status.{phase}.end")
+    if not b:
+        return
+    w = read_float(f"{d}/t.{phase}.end") - read_float(f"{d}/t.{phase}.start")
+    print(f"== chunklet lock contention over the {phase} window ({w:.0f}s): per contended bucket, by holder")
+    print(f"{'ld':5s} {'table':6s} {'calls/s':>9s} {'bkt/call':>8s}"
+          + "".join(f" {c + '/s':>12s} {'thr':>5s} {'us':>7s}" for c in ("same_group", "alias", "reader")))
+    for key in sorted(b):
+        x, y = a.get(key, {}), b[key]
+        dd = {k: y[k] - x.get(k, 0) for k in y}
+        calls = dd["calls"]
+        row = f"{key[0]:5s} {key[1]:6s} {calls / w:9,.0f} {dd["buckets"] / calls if calls else 0:8.1f}"
+        for c in ("same_group", "alias", "reader"):
+            n, ns = dd[c], dd[f"{c}_ns"]
+            row += f" {n / w:12,.0f} {ns / 1e9 / w:5.2f} {ns / n / 1e3 if n else 0:7.0f}"
+        print(row)
+    print()
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     d = sys.argv[1]
     top = int(sys.argv[sys.argv.index("--top") + 1]) if "--top" in sys.argv else 15
     phases(d)
+    contention(d)
     sched(d, top)
     offcpu(d, top)
     waker(d, top)
