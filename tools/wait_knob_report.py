@@ -28,6 +28,8 @@ WATCH_BY_KNOB = {
     "io-park-first": "ublk-io-worker-",
     "read-inline": "read-pool-fg",
     "durable-self-arm": "ublk-durable",
+    # Self-proof is the knob reply's counters (unlocked/s, range_lock_ns/s).
+    "lv3-unlocked-reads": "ublk-io-worker-",
     # No thread class follows this knob; see the flush table instead.
     "raw-split": "flusher-writer-",
 }

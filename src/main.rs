@@ -222,6 +222,13 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip unlocked healthy reads on parity LDs (LV3): `on` = a read
+    /// that needs no reconstruct skips chunklet's range lock; `off` = every read
+    /// takes it.
+    Lv3UnlockedReads {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip who arms a ublk write's LV2 durability wake: `on` = the io
     /// worker parks the write on its dispatcher group itself, so a dispatcher
     /// wakes only when durability advances; `off` = the dispatcher channel.
@@ -1464,6 +1471,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("raw-split {s}"),
                 None => "raw-split".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::Lv3UnlockedReads { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "lv3-unlocked-reads talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("lv3-unlocked-reads {s}"),
+                None => "lv3-unlocked-reads".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

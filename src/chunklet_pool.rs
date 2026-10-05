@@ -111,6 +111,7 @@ fn validate_uring_execution_cpu_sets(
 }
 
 fn configure_pool_io_backend(pool: &Pool, cfg: &ChunkletConfig) -> OnyxResult<()> {
+    read_lock::set_unlocked(cfg.unlocked_healthy_reads);
     let uring = uring_pool_config(cfg);
     if validate_uring_execution_cpu_sets(cfg, &uring, crate::affinity::is_confine_layout())? {
         tracing::warn!(
@@ -205,6 +206,31 @@ fn lock_group_overrides(cfg: &ChunkletConfig) -> OnyxResult<LockGroupOverrides> 
     };
     overrides.insert(ops::parse_ld_id(id)?, shift);
     Ok(overrides)
+}
+
+/// Runtime access to chunklet's unlocked healthy-read switch
+/// (`ChunkletConfig::unlocked_healthy_reads`), plus the read-side counters that
+/// prove which path ran: `unlocked` moves only when on, `range_lock_ns` (time
+/// reads waited on the range lock) is what it removes.
+pub mod read_lock {
+    pub fn unlocked() -> bool {
+        onyx_chunklet::pool::unlocked_healthy_reads_enabled()
+    }
+
+    pub fn set_unlocked(enabled: bool) {
+        onyx_chunklet::pool::set_unlocked_healthy_reads(enabled);
+    }
+
+    /// `(calls, unlocked, fallbacks, range_lock_ns)` since start.
+    pub fn stats() -> (u64, u64, u64, u64) {
+        let s = onyx_chunklet::write_path::stats();
+        (
+            s.rt_read_calls,
+            s.rt_read_unlocked,
+            s.rt_read_unlocked_fallbacks,
+            s.rt_read_range_lock_ns,
+        )
+    }
 }
 
 /// Runtime access to chunklet's two batched-submit knobs

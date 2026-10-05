@@ -1602,6 +1602,25 @@ pub struct ChunkletConfig {
     /// per-arrival wake. Default off pending the box A/B.
     #[serde(default)]
     pub uring_coalesced_wait: bool,
+    /// Healthy reads on parity LDs (LV3 is onyx's only one) skip chunklet's
+    /// outer range lock and take it only when a segment needs a reconstruct
+    /// (`onyx_chunklet::pool::set_unlocked_healthy_reads`).
+    ///
+    /// The range lock is keyed per 4 KiB strip and grouped 1024 to a bucket, and
+    /// an LV3 batch write holds its buckets for the whole call. On an aged,
+    /// fragmented pool a batch writes FREE blocks interleaved with live ones, so
+    /// a foreground read of a live block waited out the whole batch: box
+    /// 2026-10-05, 384 waits/s on the ublk io workers at a 14.6 ms mean, 5.6 of
+    /// 32 workers. Onyx reads only committed PBAs and the allocator never hands a
+    /// live PBA to a writer, so no read overlaps a concurrent write's bytes.
+    ///
+    /// Default on. Box, QD256 randrw 70/30, 6 interleaved 120 s segments in one
+    /// process (runtime switch `lv3-unlocked-reads`): mean read latency on/off
+    /// 1652/2649, 1589/2416, 1193/2536 us, MiB/s 1056/966, 1039/973, 995/929,
+    /// write MiB/s +7.7 %, ctx-switches -24 %; reads waiting on the range lock
+    /// 10.4-12.0 s/s -> under 2 ms/s, zero fallbacks.
+    #[serde(default = "default_true")]
+    pub unlocked_healthy_reads: bool,
     /// SQEs per stop-and-wait wave inside chunklet's batched submit paths. A
     /// many-strip write must fully drain each wave before the next is pushed, so
     /// a small wave leaves the disks idle at every barrier (box-measured: an
@@ -1812,6 +1831,7 @@ impl Default for ChunkletConfig {
             devices: Vec::new(),
             io_backend: ChunkletIoBackend::default(),
             uring_coalesced_wait: false,
+            unlocked_healthy_reads: true,
             uring_write_chunk_ops: 0,
             uring_writev_coalesce: default_uring_writev_coalesce(),
             pd_write_foreground_workers: 0,

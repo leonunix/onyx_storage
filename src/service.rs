@@ -905,6 +905,38 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Healthy parity-LD (LV3) reads without chunklet's outer range
+                // lock. The reply's counters prove the path: `unlocked` moves only
+                // under `on`; `range_lock_ns` is the wait it removes.
+                "lv3-unlocked-reads" => {
+                    use crate::chunklet_pool::read_lock;
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                read_lock::set_unlocked(true);
+                                tracing::info!("parity-LD healthy reads: no range lock");
+                            }
+                            "off" | "false" | "0" => {
+                                read_lock::set_unlocked(false);
+                                tracing::info!("parity-LD reads: range lock");
+                            }
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: lv3-unlocked-reads [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (calls, unlocked, fallbacks, range_lock_ns) = read_lock::stats();
+                    let msg = format!(
+                        "read_calls={calls} unlocked={unlocked} fallbacks={fallbacks} \
+                         range_lock_ns={range_lock_ns}\n{}\nok\n",
+                        if read_lock::unlocked() { "on" } else { "off" }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // ublk writes owing LV2 durability: the io worker parks them on
                 // its dispatcher group and arms the wake itself (`on`), or sends
                 // them down the dispatcher channel, waking a dispatcher per

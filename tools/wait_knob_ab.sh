@@ -30,6 +30,13 @@
 #                      Self-proof is the knob reply's counters (self_parked moves
 #                      only under ON, routed only under OFF). ⚠ The dispatcher
 #                      sits on the write ack path: mean write latency is THE judge.
+#   lv3-unlocked-reads a healthy LV3 read (nothing to reconstruct) skips
+#                      chunklet's outer range lock, which an LV3 batch write holds
+#                      for the whole call over 4 MiB lock groups. Self-proof is the
+#                      knob reply: unlocked/s > 0 only under ON, range_lock_ns/s
+#                      collapses under ON. ⚠ The wait sat on the foreground read
+#                      path: mean read latency is THE judge, then write MiB/s (the
+#                      LV3 writers also queued behind readers).
 #   raw-split          an uncompressed unit no free run can hold whole is split
 #                      into one-block units instead of failing its allocation
 #                      (SpaceExhausted) and retrying. Self-proof is the report's
@@ -70,7 +77,7 @@ JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
 ATTACH=${ATTACH:-0}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -156,7 +163,7 @@ echo "self-proof ok: $KNOB moves both ways" >>"$OUT/plan"
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)
