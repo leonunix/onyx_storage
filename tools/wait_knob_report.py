@@ -32,6 +32,9 @@ WATCH_BY_KNOB = {
     "lv3-unlocked-reads": "ublk-io-worker-",
     # No thread class follows this knob; see the flush table instead.
     "raw-split": "flusher-writer-",
+    # Self-proof is the knob reply (unaligned_out_of_slice/s collapses under ON);
+    # the judge is the LV3 table (grp thr, lv3 ms vs r6 ms), then write latency.
+    "lane-affine-regions": "lv3-batch-exec-",
 }
 
 
@@ -62,6 +65,22 @@ def read_status(path):
             m = re.search(r"\braw_split_pieces=(\d+)", line)
             if m:
                 out["raw_split_pieces"] = int(m.group(1))
+        elif line.startswith("lv3_io:"):
+            for key in ("write_batch_calls", "write_batch_ns"):
+                m = re.search(rf"\b{key}=(\d+)", line)
+                if m:
+                    out[f"lv3_{key}"] = int(m.group(1))
+        elif line.startswith("chunklet_r6_batch:"):
+            for key in ("calls", "ops", "total_ns"):
+                m = re.search(rf"\b{key}=(\d+)", line)
+                if m:
+                    out[f"r6_{key}"] = int(m.group(1))
+        elif line.startswith("chunklet_lock_contention:"):
+            kv = dict(re.findall(r"(\w+)=(\S+)", line))
+            tag = f"lc_{kv.get('role')}_{kv.get('table')}"
+            for key in ("same_group_ns", "alias_ns"):
+                if key in kv:
+                    out[f"{tag}_{key}"] = int(kv[key])
     return out
 
 
@@ -162,6 +181,13 @@ def main():
             "written_s": delta("flush_written_units") / wall,
             "errors_s": delta("flush_errors") / wall,
             "split_s": delta("raw_split_pieces") / wall,
+            "lv3_calls_s": delta("lv3_write_batch_calls") / wall,
+            "lv3_ops_call": delta("r6_ops") / delta("r6_calls") if delta("r6_calls") else None,
+            "lv3_ms": delta("lv3_write_batch_ns") / delta("lv3_write_batch_calls") / 1e6
+            if delta("lv3_write_batch_calls") else None,
+            "r6_ms": delta("r6_total_ns") / delta("r6_calls") / 1e6 if delta("r6_calls") else None,
+            "lv3_grp_thr": delta("lc_lv3_range_same_group_ns") / 1e9 / wall,
+            "meta_alias_thr": (delta("lc_meta_range_alias_ns") + delta("lc_meta_stripe_alias_ns")) / 1e9 / wall,
         })
 
     if not rows:
@@ -194,6 +220,15 @@ def main():
         pct = 100 * r["written_s"] / r["units_s"] if r["units_s"] else 0
         print(f"{r['seg']:>4} {r['knob']:>4} {r['units_s']:>10,.0f} {r['written_s']:>10,.0f} {pct:>7.1f}% "
               f"{r['errors_s']:>9,.0f} {r['split_s']:>9,.0f}")
+
+    # LV3 batch writes and chunklet's lock census. `lv3 ms - r6 ms` is the
+    # runtime wrapper around the RAID6 work, mostly the outer range lock;
+    # `grp thr` is that lock's wait on SAME-GROUP holders (`lane-affine-regions`
+    # targets it), `metaAl` the meta LD's hash-alias wait (it should not move).
+    print(f"\n{'seg':>4} {'knob':>4} {'lv3 c/s':>8} {'ops/c':>6} {'lv3 ms':>7} {'r6 ms':>6} {'grp thr':>8} {'metaAl':>7}")
+    for r in rows:
+        print(f"{r['seg']:>4} {r['knob']:>4} {r['lv3_calls_s']:>8,.0f} {fmt(r['lv3_ops_call'], '6.0f')} "
+              f"{fmt(r['lv3_ms'], '7.1f')} {fmt(r['r6_ms'], '6.1f')} {r['lv3_grp_thr']:>8.2f} {r['meta_alias_thr']:>7.2f}")
 
     # Knobs whose reply carries counters (`k=v` on its first line): their
     # per-second deltas are a self-proof that does not depend on yields.
@@ -243,6 +278,8 @@ def main():
         ("wr_us", "write lat us", "lower"),
         ("mibs", "MiB/s", "higher"),
         ("write_mibs", "write MiB/s", "higher"),
+        ("lv3_grp_thr", "LV3 grp thr", "lower"),
+        ("lv3_ms", "LV3 ms/call", "lower"),
     ):
         a, b = arm("A", key), arm("B", key)
         if not a or not b:

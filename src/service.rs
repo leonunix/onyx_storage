@@ -905,6 +905,53 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Lane-affine region walks. The reply's census is the self-proof
+                // AND the mechanism: lane refills inside vs outside each lane's
+                // slice, counted under both arms.
+                "lane-affine-regions" => {
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let Some(allocator) = opt.as_ref().and_then(|e| e.allocator()) else {
+                        let _ = stream.write_all(
+                            b"error: lane-affine-regions needs a started engine\n",
+                        );
+                        let _ = stream.flush();
+                        continue;
+                    };
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                allocator.set_lane_affine_regions(true);
+                                tracing::info!("lane region walks: from each lane's slice");
+                            }
+                            "off" | "false" | "0" => {
+                                allocator.set_lane_affine_regions(false);
+                                tracing::info!("lane region walks: ascending from region 0");
+                            }
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: lane-affine-regions [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let st = allocator.lane_affine_stats();
+                    let msg = format!(
+                        "unaligned_in_slice={} unaligned_out_of_slice={} aligned_switch_in_slice={} aligned_switch_out_of_slice={}\n{}\nok\n",
+                        st.unaligned_in_slice,
+                        st.unaligned_out_of_slice,
+                        st.aligned_switch_in_slice,
+                        st.aligned_switch_out_of_slice,
+                        if allocator.lane_affine_regions() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Healthy parity-LD (LV3) reads without chunklet's outer range
                 // lock. The reply's counters prove the path: `unlocked` moves only
                 // under `on`; `range_lock_ns` is the wait it removes.

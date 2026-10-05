@@ -37,6 +37,16 @@
 #                      collapses under ON. ⚠ The wait sat on the foreground read
 #                      path: mean read latency is THE judge, then write MiB/s (the
 #                      LV3 writers also queued behind readers).
+#   lane-affine-regions  every region walk a flush lane makes (unaligned exact
+#                      and one-block refills, the short-extent fallback, the
+#                      aligned region claim) starts at the lane's own slice of
+#                      regions instead of region 0, so writers stop interleaving
+#                      their blocks in the same low regions and concurrent LV3
+#                      batches stop meeting in one 4 MiB group of chunklet's
+#                      outer range lock. Default OFF. Self-proof is the knob
+#                      reply: unaligned_out_of_slice share collapses under ON.
+#                      Judge: the report's LV3 table (grp thr, lv3 ms vs r6 ms),
+#                      then write latency, then MiB/s.
 #   raw-split          an uncompressed unit no free run can hold whole is split
 #                      into one-block units instead of failing its allocation
 #                      (SpaceExhausted) and retrying. Self-proof is the report's
@@ -77,7 +87,7 @@ JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
 ATTACH=${ATTACH:-0}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -163,7 +173,7 @@ echo "self-proof ok: $KNOB moves both ways" >>"$OUT/plan"
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)

@@ -268,6 +268,32 @@ pub struct SpaceAllocator {
     /// every ENOSPC fallback stay address-ordered. Runtime-settable for the same
     /// reason as `stripe_refill_run_stripes`.
     stripe_refill_width_bias: AtomicBool,
+    /// Lane-affine region walks (`storage.lane_affine_regions`): every region
+    /// walk a lane makes — unaligned exact and one-block refills, the lane's
+    /// global fallback, and the aligned path's region claim — starts at the
+    /// lane's own slice (`lane * regions / lanes`) and wraps, instead of every
+    /// lane walking up from region 0.
+    ///
+    /// Box 2026-10-05 (aged pool, QD256 randrw 70/30): chunklet's outer range
+    /// lock groups LV3 keys by 4 MiB (`STRIPE_LOCK_GROUP_SHIFT_BATCHED`), on
+    /// the stated premise that writers served from different regions land in
+    /// different groups. Only the aligned path keeps lanes apart (region
+    /// claims); every unaligned path walks from region 0 for every lane, so all
+    /// writers' unaligned blocks interleaved in the same few low regions, and
+    /// since nearly every LV3 batch carries some, concurrent batches met in one
+    /// group: ~62 of 101 ms per LV3 call waiting, 100 % `same_group`, 0 alias.
+    /// Rotation restores the premise for every path at once. The walks still
+    /// cover every region (same ENOSPC verdicts); only the start moves, and
+    /// selection inside a region is still lowest-address first-fit. Leaf v5
+    /// needs only that ONE leaf's PBAs stay close, and a leaf ⊂ one lane.
+    /// Runtime-settable (IPC `lane-affine-regions`) for an in-process A/B.
+    lane_affine_regions: AtomicBool,
+    /// Unaligned lane refills served inside / outside the lane's slice, and the
+    /// same for the aligned path's region claims. Counted under BOTH arms.
+    unaligned_refills_in_slice: AtomicU64,
+    unaligned_refills_out_of_slice: AtomicU64,
+    aligned_switches_in_slice: AtomicU64,
+    aligned_switches_out_of_slice: AtomicU64,
     /// [`Self::allocate_stripe_run_for_lane`] calls that returned an extent.
     stripe_run_allocs: AtomicU64,
     /// Whole stripes those calls returned. `stripes / allocs` is the mean bundle

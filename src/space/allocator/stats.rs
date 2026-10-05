@@ -46,6 +46,18 @@ pub struct ContiguityStats {
 /// one-stripe floor. Both zero = knob off. A miss-dominated pool is the signal
 /// that the reserve has no intact material left and the lever moves to defrag,
 /// not to the refill.
+/// Where lane refills landed relative to each lane's slice
+/// (`storage.lane_affine_regions`). Cumulative since open, counted under both
+/// arms: under `off` the out-of-slice share measures how much lanes share
+/// regions; under `on` it is the fallback rate once a lane's slice runs dry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LaneAffineStats {
+    pub unaligned_in_slice: u64,
+    pub unaligned_out_of_slice: u64,
+    pub aligned_switch_in_slice: u64,
+    pub aligned_switch_out_of_slice: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct AllocSupplyStats {
     pub aligned_allocs: u64,

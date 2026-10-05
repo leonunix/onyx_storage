@@ -127,6 +127,7 @@ fn setup_with_all_options(
             allocator_regions: 0,
             stripe_refill_run_stripes: 0,
             stripe_refill_width_bias: false,
+            lane_affine_regions: false,
         },
         buffer: BufferConfig {
             device: Some(buf_file.path().to_path_buf()),

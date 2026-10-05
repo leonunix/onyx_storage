@@ -82,6 +82,7 @@ fn write_and_abort(
             allocator_regions: 1,
             stripe_refill_run_stripes: 0,
             stripe_refill_width_bias: false,
+            lane_affine_regions: false,
         },
         buffer: BufferConfig {
             device: Some(buffer),

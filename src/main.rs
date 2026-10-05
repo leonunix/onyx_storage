@@ -251,6 +251,13 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip lane-affine region walks: each flush lane's region walks
+    /// start at its own slice of regions instead of region 0
+    /// (`storage.lane_affine_regions`). Default `off`.
+    LaneAffineRegions {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or set the LV3 write-bundle width (`flush.stripe_run_max_stripes`).
     ///
     /// How many consecutive exactly-full stripe groups share one contiguous extent
@@ -1471,6 +1478,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("raw-split {s}"),
                 None => "raw-split".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::LaneAffineRegions { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "lane-affine-regions talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("lane-affine-regions {s}"),
+                None => "lane-affine-regions".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

@@ -1517,6 +1517,20 @@ pub struct StorageConfig {
     /// `stripe_run_max_stripes` for the arithmetic that closes the whole axis.
     #[serde(default)]
     pub stripe_refill_width_bias: bool,
+    /// Lane-affine region walks: every region walk a flush lane makes starts at
+    /// the lane's own slice of regions (`lane * regions / lanes`) and wraps,
+    /// instead of every lane walking up from region 0. `false` = the shipped
+    /// ascending walk.
+    ///
+    /// Box 2026-10-05 (aged pool, QD256 randrw 70/30): only aligned refills
+    /// kept lanes apart, so every lane's unaligned blocks interleaved in the
+    /// same low regions and concurrent LV3 batches met in one 4 MiB group of
+    /// chunklet's outer range lock — ~62 of 101 ms per LV3 call waiting, all
+    /// `same_group` in `chunklet_lock_contention`. Judge on that census first,
+    /// then LV3 ms/call, then write latency and the drain. Runtime-settable
+    /// over IPC (`lane-affine-regions on|off`).
+    #[serde(default)]
+    pub lane_affine_regions: bool,
 }
 
 impl Default for StorageConfig {
@@ -1540,6 +1554,7 @@ impl Default for StorageConfig {
             allocator_regions: default_allocator_regions(),
             stripe_refill_run_stripes: default_stripe_refill_run_stripes(),
             stripe_refill_width_bias: false,
+            lane_affine_regions: false,
         }
     }
 }
@@ -3449,6 +3464,7 @@ mod service_config_tests {
         let default_config: OnyxConfig = toml::from_str("").unwrap();
         assert_eq!(default_config.flush.stripe_run_max_stripes, 1);
         assert!(!default_config.storage.stripe_refill_width_bias);
+        assert!(!default_config.storage.lane_affine_regions);
 
         let configured: OnyxConfig = toml::from_str(
             r#"

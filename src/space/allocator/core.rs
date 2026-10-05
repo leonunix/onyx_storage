@@ -155,6 +155,11 @@ impl SpaceAllocator {
             refill_wide_misses: AtomicU64::new(0),
             geometry_cache: AtomicU64::new(0),
             stripe_refill_width_bias: AtomicBool::new(false),
+            lane_affine_regions: AtomicBool::new(false),
+            unaligned_refills_in_slice: AtomicU64::new(0),
+            unaligned_refills_out_of_slice: AtomicU64::new(0),
+            aligned_switches_in_slice: AtomicU64::new(0),
+            aligned_switches_out_of_slice: AtomicU64::new(0),
             stripe_run_allocs: AtomicU64::new(0),
             stripe_run_stripes: AtomicU64::new(0),
             stripe_run_width_hist: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -173,6 +178,32 @@ impl SpaceAllocator {
     /// Whether the reserve refill is currently width-biased.
     pub fn stripe_refill_width_bias(&self) -> bool {
         self.stripe_refill_width_bias.load(Ordering::Relaxed)
+    }
+
+    /// Lane-affine region walks. See
+    /// [`crate::config::StorageConfig::lane_affine_regions`]; the engine sets
+    /// this once at open.
+    pub fn set_lane_affine_regions(&self, enabled: bool) {
+        self.lane_affine_regions.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether lane walks currently start at the lane's own slice.
+    pub fn lane_affine_regions(&self) -> bool {
+        self.lane_affine_regions.load(Ordering::Relaxed)
+    }
+
+    /// Where lane refills landed since open, relative to each lane's slice —
+    /// the knob's self-proof AND the mechanism read: under `off` the
+    /// out-of-slice share is how much every lane's material comes from regions
+    /// a different lane's slice owns.
+    pub fn lane_affine_stats(&self) -> LaneAffineStats {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        LaneAffineStats {
+            unaligned_in_slice: g(&self.unaligned_refills_in_slice),
+            unaligned_out_of_slice: g(&self.unaligned_refills_out_of_slice),
+            aligned_switch_in_slice: g(&self.aligned_switches_in_slice),
+            aligned_switch_out_of_slice: g(&self.aligned_switches_out_of_slice),
+        }
     }
 
     /// Set the aligned refill's preferred run width in whole stripes (`0` = off).
@@ -331,15 +362,59 @@ impl SpaceAllocator {
         need_stripe: bool,
         min_hint: u64,
     ) -> impl Iterator<Item = usize> + '_ {
+        self.walk_regions_from(0, need_stripe, min_hint)
+    }
+
+    /// [`Self::walk_regions`] rotated to begin at region `start` and wrap: the
+    /// SAME regions, so the same ENOSPC coverage, in a different order. `0` is
+    /// the plain ascending walk.
+    pub(super) fn walk_regions_from(
+        &self,
+        start: usize,
+        need_stripe: bool,
+        min_hint: u64,
+    ) -> impl Iterator<Item = usize> + '_ {
         let hints = if need_stripe {
             &self.regions.stripe_hint
         } else {
             &self.regions.free_hint
         };
         let count = self.regions.count();
-        (0..count).filter(move |&idx| {
+        rotated(count, start).filter(move |&idx| {
             min_hint == 0 || count == 1 || hints[idx].load(Ordering::Relaxed) >= min_hint
         })
+    }
+
+    /// Where `lane`'s region walks begin: the first region of its slice
+    /// (`lane * regions / lanes`) while [`Self::lane_affine_regions`] is set,
+    /// else `0` — the ascending walk every lane shares.
+    pub(super) fn lane_walk_start(&self, lane: usize) -> usize {
+        if !self.lane_affine_regions() {
+            return 0;
+        }
+        self.lane_slice(lane).start
+    }
+
+    /// The regions `lane` walks first under [`Self::lane_affine_regions`]:
+    /// `[lane * regions / lanes, (lane + 1) * regions / lanes)`. Computed
+    /// whether or not the knob is set, so the in/out-of-slice census reads the
+    /// same yardstick under both arms.
+    pub(super) fn lane_slice(&self, lane: usize) -> std::ops::Range<usize> {
+        let count = self.regions.count();
+        let lanes = self.lane_caches.len().max(1);
+        let lane = lane.min(lanes - 1);
+        (lane * count / lanes)..((lane + 1) * count / lanes).max(lane * count / lanes + 1)
+    }
+
+    /// Census for [`Self::lane_affine_regions`]: an unaligned lane refill
+    /// served from region `idx`, inside or outside the lane's slice.
+    pub(super) fn count_unaligned_refill(&self, lane: usize, idx: usize) {
+        let counter = if self.lane_slice(lane).contains(&idx) {
+            &self.unaligned_refills_in_slice
+        } else {
+            &self.unaligned_refills_out_of_slice
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Regions that could hold a CONTIGUOUS run of `min_width` blocks, ascending.
@@ -363,10 +438,21 @@ impl SpaceAllocator {
         min_width: u32,
         filtered: bool,
     ) -> impl Iterator<Item = usize> + '_ {
+        self.walk_regions_wide_from(0, min_width, filtered)
+    }
+
+    /// [`Self::walk_regions_wide`] rotated to begin at `start` — see
+    /// [`Self::walk_regions_from`].
+    pub(super) fn walk_regions_wide_from(
+        &self,
+        start: usize,
+        min_width: u32,
+        filtered: bool,
+    ) -> impl Iterator<Item = usize> + '_ {
         let hints = &self.regions.largest_hint;
         let count = self.regions.count();
         let need = u64::from(min_width);
-        (0..count).filter(move |&idx| {
+        rotated(count, start).filter(move |&idx| {
             !filtered || count == 1 || hints[idx].load(Ordering::Relaxed) >= need
         })
     }
@@ -599,4 +685,10 @@ impl SpaceAllocator {
     pub fn hazards(&self) -> PbaHazards {
         self.hazards.clone()
     }
+}
+
+/// `0..count` starting at `start` and wrapping — every index exactly once.
+fn rotated(count: usize, start: usize) -> impl Iterator<Item = usize> {
+    let start = if count == 0 { 0 } else { start % count };
+    (start..count).chain(0..start)
 }

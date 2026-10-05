@@ -580,8 +580,21 @@ fn plain_len(extents: &[Extent], cap: usize) -> usize {
 /// same block out twice.
 #[test]
 fn region_sharded_traffic_preserves_block_ownership() {
+    sharded_traffic_preserves_block_ownership(false);
+}
+
+/// The same traffic with every lane walk rotated to the lane's own slice:
+/// rotation changes WHERE a lane allocates, never whether a block can be
+/// handed out twice or lost.
+#[test]
+fn lane_affine_traffic_preserves_block_ownership() {
+    sharded_traffic_preserves_block_ownership(true);
+}
+
+fn sharded_traffic_preserves_block_ownership(lane_affine: bool) {
     const LANES: usize = 4;
     let allocator = sharded(LANES, 4);
+    allocator.set_lane_affine_regions(lane_affine);
     let mut rng = StdRng::seed_from_u64(0x5eed_7e91_a110_c8);
     let mut live: Vec<Extent> = Vec::new();
     let mut retired: Vec<Extent> = Vec::new();
@@ -985,6 +998,127 @@ fn region_walk_picks_the_lowest_address_run_that_fits() {
         }
     }
     assert_region_containment(&allocator);
+}
+
+/// `lane_affine_regions`: every lane walk starts at the lane's own slice, so
+/// a lane's one-block, exact and aligned allocations all land there instead of
+/// in the lowest region every lane shares; the census counts the same
+/// yardstick under both arms.
+#[test]
+fn lane_affine_walks_start_in_the_lanes_slice() {
+    const LANES: usize = 4;
+    // One lane per path: a lane's refill parks the rest of its run in the
+    // lane's cache, and the next allocation is then served from the cache
+    // without walking at all.
+    const ONE: usize = 1;
+    const EXACT: usize = 2;
+    const ALIGNED: usize = 3;
+    let run = |affine: bool| {
+        let allocator = sharded(LANES, LANES);
+        allocator.set_lane_affine_regions(affine);
+        let layout = layout_of(&allocator);
+        let one = allocator.allocate_one_for_lane(ONE).unwrap();
+        let exact = allocator.allocate_exact_extent_for_lane(EXACT, 3).unwrap();
+        let aligned = allocator
+            .allocate_stripe_extent_for_lane(ALIGNED, STRIPE, STRIPE, PHASE)
+            .unwrap();
+        let regions = [one.0, exact.start.0, aligned.start.0].map(|pba| layout.of(pba));
+        let starts = [ONE, EXACT, ALIGNED].map(|lane| allocator.lane_slice(lane).start);
+        (regions, starts, allocator.lane_affine_stats())
+    };
+
+    let (regions, starts, st) = run(false);
+    assert!(starts.iter().all(|&start| start > 0), "{starts:?}");
+    // Off: every path takes the lowest region that can serve it. The exact
+    // refill parks region 0's whole run in its lane cache, so the aligned
+    // claim lands one region up — still nowhere near its own slice.
+    assert_eq!(
+        regions[..2],
+        [0, 0],
+        "off: the unaligned paths walk up from region 0"
+    );
+    assert!(
+        regions[2] < starts[2],
+        "off: the aligned claim takes the lowest free region"
+    );
+    assert_eq!((st.unaligned_in_slice, st.unaligned_out_of_slice), (0, 2));
+    assert_eq!(
+        (st.aligned_switch_in_slice, st.aligned_switch_out_of_slice),
+        (0, 1)
+    );
+
+    let (regions, starts, st) = run(true);
+    assert_eq!(regions, starts, "on: every path starts in its lane's slice");
+    assert_eq!((st.unaligned_in_slice, st.unaligned_out_of_slice), (2, 0));
+    assert_eq!(
+        (st.aligned_switch_in_slice, st.aligned_switch_out_of_slice),
+        (1, 0)
+    );
+}
+
+/// A slice that runs dry wraps into the next regions instead of failing: the
+/// rotated walk covers every region, so the ENOSPC verdict cannot change.
+#[test]
+fn lane_affine_walk_wraps_when_the_slice_is_empty() {
+    const LANE: usize = 2;
+    let allocator = sharded(4, 4);
+    allocator.set_lane_affine_regions(true);
+    let layout = layout_of(&allocator);
+    let mut held = Vec::new();
+    while let Ok(extent) = allocator.allocate_extent(u32::MAX) {
+        held.push(extent);
+    }
+    // Only region 1 (another lane's slice, past the walk's wrap point) has
+    // anything left. Not region 0: its head is the reserved prefix.
+    assert!(!allocator.lane_slice(LANE).contains(&1));
+    assert!(allocator.lane_slice(LANE).start > 1);
+    let elsewhere = Extent::new(Pba(layout.start(1) + 1), 4);
+    allocator.free_extent(elsewhere).unwrap();
+    let got = allocator.allocate_exact_extent_for_lane(LANE, 4).unwrap();
+    assert_eq!(got, elsewhere, "the wrapped walk must still find region 1");
+    let st = allocator.lane_affine_stats();
+    assert_eq!((st.unaligned_in_slice, st.unaligned_out_of_slice), (0, 1));
+    assert!(matches!(
+        allocator.allocate_exact_extent_for_lane(LANE, 1),
+        Err(OnyxError::SpaceExhausted)
+    ));
+    assert_region_containment(&allocator);
+    drop(held);
+}
+
+/// The short-extent fallback (`allocate_extent_for_lane` when no run is as
+/// wide as the request — raw-split's case on an aged pool) takes the widest
+/// run in the lane's OWN slice, not the global widest every lane converges on.
+#[test]
+fn lane_affine_short_fallback_stays_in_the_slice() {
+    const LANE: usize = 2;
+    let short = |affine: bool| {
+        let allocator = sharded(4, 4);
+        allocator.set_lane_affine_regions(affine);
+        let layout = layout_of(&allocator);
+        let own = allocator.lane_slice(LANE).start;
+        assert!(own > 1);
+        let mut held = Vec::new();
+        while let Ok(extent) = allocator.allocate_extent(u32::MAX) {
+            held.push(extent);
+        }
+        // Region 1, not 0: region 0's head is the reserved prefix.
+        let wide_low = Extent::new(Pba(layout.start(1) + 1), 4);
+        let narrow_own = Extent::new(Pba(layout.start(own) + 1), 2);
+        allocator.free_extent(wide_low).unwrap();
+        allocator.free_extent(narrow_own).unwrap();
+        let got = allocator.allocate_extent_for_lane(LANE, STRIPE).unwrap();
+        assert_region_containment(&allocator);
+        drop(held);
+        (got, wide_low, narrow_own)
+    };
+    let (got, wide_low, _) = short(false);
+    assert_eq!(got, wide_low, "off: the global widest run");
+    let (got, _, narrow_own) = short(true);
+    assert_eq!(
+        got, narrow_own,
+        "on: the widest run of the lane's own slice"
+    );
 }
 
 /// Growth lands in the top region without a re-layout, because the last

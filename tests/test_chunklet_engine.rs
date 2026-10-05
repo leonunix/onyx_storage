@@ -167,6 +167,7 @@ fn full_stripe_aligned_write_round_trips_after_reopen() {
             allocator_regions: 0,
             stripe_refill_run_stripes: 0,
             stripe_refill_width_bias: false,
+            lane_affine_regions: false,
             ..StorageConfig::default()
         },
         buffer: BufferConfig {

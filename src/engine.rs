@@ -1072,6 +1072,7 @@ impl OnyxEngine {
         allocator.set_stripe_geometry(io_engine.stripe_blocks(), io_engine.stripe_phase());
         allocator.set_stripe_refill_run_stripes(config.storage.stripe_refill_run_stripes);
         allocator.set_stripe_refill_width_bias(config.storage.stripe_refill_width_bias);
+        allocator.set_lane_affine_regions(config.storage.lane_affine_regions);
         Self::apply_stripe_run_tuning(config, io_engine.stripe_blocks());
         allocator.rebuild_from_metadata(&meta)?;
 
@@ -2165,6 +2166,7 @@ impl OnyxEngine {
         allocator.set_stripe_geometry(io_engine.stripe_blocks(), io_engine.stripe_phase());
         allocator.set_stripe_refill_run_stripes(config.storage.stripe_refill_run_stripes);
         allocator.set_stripe_refill_width_bias(config.storage.stripe_refill_width_bias);
+        allocator.set_lane_affine_regions(config.storage.lane_affine_regions);
         Self::apply_stripe_run_tuning(config, io_engine.stripe_blocks());
         allocator.rebuild_from_metadata(&meta)?;
 

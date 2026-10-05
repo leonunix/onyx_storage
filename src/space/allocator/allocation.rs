@@ -408,9 +408,49 @@ impl SpaceAllocator {
     pub fn allocate_extent_for_lane(&self, lane: usize, count: u32) -> OnyxResult<Extent> {
         match self.allocate_exact_extent_for_lane(lane, count) {
             Ok(extent) => Ok(extent),
-            Err(OnyxError::SpaceExhausted) => self.allocate_extent(count),
+            Err(OnyxError::SpaceExhausted) => {
+                // Short-extent fallback. Under `lane_affine_regions` it first
+                // takes the widest run inside the lane's OWN slice: on an aged
+                // pool this is where raw-split units land (no run is as wide as
+                // the request), and the global argmax below is ONE region every
+                // lane converges on.
+                if lane < self.lane_extent_caches.len() && self.lane_affine_regions() {
+                    if let Some(extent) = self.take_largest_in_slice(lane) {
+                        self.track_alloc(extent, "allocate_extent_for_lane_slice")?;
+                        self.allocated_blocks
+                            .fetch_add(extent.count as u64, Ordering::Relaxed);
+                        self.free_blocks
+                            .fetch_sub(extent.count as u64, Ordering::Relaxed);
+                        return Ok(extent);
+                    }
+                }
+                self.allocate_extent(count)
+            }
             Err(error) => Err(error),
         }
+    }
+
+    /// The widest free run among `lane`'s slice of regions (argmax over the
+    /// exact `largest_hint`, as [`Self::take_largest_regionwise`] does over all
+    /// regions). `None` when the slice holds nothing; the caller then falls back
+    /// to the global paths, so this never decides an ENOSPC.
+    fn take_largest_in_slice(&self, lane: usize) -> Option<Extent> {
+        let slice = self.lane_slice(lane);
+        for _ in 0..=slice.len() {
+            let (_, idx) = slice
+                .clone()
+                .map(|idx| (self.regions.largest_hint[idx].load(Ordering::Relaxed), idx))
+                .filter(|&(width, _)| width > 0)
+                .max_by_key(|&(width, idx)| (width, std::cmp::Reverse(idx)))?;
+            let mut guard = self.lock_region(FreeLockSite::WriterUnaligned, idx);
+            if let Some(extent) = Self::take_largest_from_pools(guard.region_mut(idx)) {
+                self.count_unaligned_refill(lane, idx);
+                return Some(extent);
+            }
+            // Stale-high hint (see `take_largest_regionwise`): republish, retry.
+            guard.mark_hints_stale();
+        }
+        None
     }
 
     /// Exact-width lane allocation. Unlike [`Self::allocate_extent`], this API
@@ -992,11 +1032,15 @@ impl SpaceAllocator {
         // critical section so a defrag quarantine cannot miss an in-flight
         // refill. Sharded, that section is the region the refill came from —
         // which is also the only region whose blocks are being published.
-        for idx in self.walk_regions(false, 1) {
+        //
+        // Lane-affine when `lane_affine_regions` is set: the walk starts at the
+        // lane's own slice, so lanes stop interleaving in the lowest regions.
+        for idx in self.walk_regions_from(self.lane_walk_start(lane), false, 1) {
             let mut guard = self.lock_region(FreeLockSite::SmallAlloc, idx);
             let Some(refill) = Self::take_first_from_pools(guard.region_mut(idx), max_count) else {
                 continue;
             };
+            self.count_unaligned_refill(lane, idx);
             if refill.count > 1 {
                 let mut cache = self.lane_caches[lane].lock().unwrap();
                 for i in 1..refill.count {
@@ -1024,12 +1068,15 @@ impl SpaceAllocator {
         max_count: u32,
         filtered: bool,
     ) -> Option<Extent> {
-        for idx in self.walk_regions_wide(count, filtered) {
+        // Lane-affine when `lane_affine_regions` is set — see
+        // `SpaceAllocator::lane_affine_regions`.
+        for idx in self.walk_regions_wide_from(self.lane_walk_start(lane), count, filtered) {
             let mut guard = self.lock_region(FreeLockSite::WriterUnaligned, idx);
             let Some(refill) = Self::take_exact_from_pools(guard.region_mut(idx), count, max_count)
             else {
                 continue;
             };
+            self.count_unaligned_refill(lane, idx);
             let result = Extent::new(refill.start, count);
             if refill.count > count {
                 let mut cache = self.lane_extent_caches[lane].lock().unwrap();
@@ -1216,7 +1263,10 @@ impl SpaceAllocator {
         let mine = lane + 1;
         let mut shared = None;
         let mut exclusive = None;
-        for idx in 0..layout.count {
+        // Ascending from region 0, or from the lane's own slice under
+        // `lane_affine_regions` (same candidates, so the same `None` verdict).
+        let start = self.lane_walk_start(lane) % layout.count.max(1);
+        for idx in (start..layout.count).chain(0..start) {
             if idx == from || self.regions.stripe_hint[idx].load(Ordering::Relaxed) < need.max(1) {
                 continue;
             }
@@ -1241,6 +1291,12 @@ impl SpaceAllocator {
         }
         self.lane_regions[lane].store(next, Ordering::Relaxed);
         self.region_switches.fetch_add(1, Ordering::Relaxed);
+        let counter = if self.lane_slice(lane).contains(&next) {
+            &self.aligned_switches_in_slice
+        } else {
+            &self.aligned_switches_out_of_slice
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
         Some(next)
     }
 
