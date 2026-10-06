@@ -47,6 +47,14 @@
 #                      reply: unaligned_out_of_slice share collapses under ON.
 #                      Judge: the report's LV3 table (grp thr, lv3 ms vs r6 ms),
 #                      then write latency, then MiB/s.
+#   lv3-exact-locks    LV3's chunklet key lock tables (outer range + inner
+#                      stripe) use exact ranges instead of hashed buckets grouped
+#                      1024 stripes to a bucket, so two LV3 batches exclude each
+#                      other only when they share a stripe. Each flip quiesces
+#                      LV3 for an instant. Default OFF. Self-proof is the knob
+#                      reply: under ON the hashed range/stripe waits stop moving
+#                      and only exact waits move. Judge: the report's LV3 table
+#                      (lockthr, lv3 ms vs r6 ms), then write latency, MiB/s.
 #   raw-split          an uncompressed unit no free run can hold whole is split
 #                      into one-block units instead of failing its allocation
 #                      (SpaceExhausted) and retrying. Self-proof is the report's
@@ -87,7 +95,7 @@ JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
 ATTACH=${ATTACH:-0}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"

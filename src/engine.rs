@@ -2414,6 +2414,30 @@ impl OnyxEngine {
     /// Returns the new LD capacity in bytes. `extend_ld` holds only the LD read
     /// lock, so live IO continues; the extra rows are additive (old rows/parity
     /// untouched).
+    /// Switch LV3's chunklet key locks between exact ranges and hashed buckets
+    /// (`chunklet.lv3_exact_locks`). Returns the previous mode. Quiesces LV3 for
+    /// the instant of the switch (chunklet takes the LD's `io_lock` for write).
+    pub fn set_lv3_exact_locks(&self, exact: bool) -> OnyxResult<bool> {
+        let pool = self
+            .chunklet_pool()
+            .ok_or_else(|| OnyxError::Config("chunklet backend not enabled".into()))?;
+        let id = self.config.chunklet.lv3_ld_id.as_deref().ok_or_else(|| {
+            OnyxError::Config("[chunklet] lv3_ld_id is not configured".into())
+        })?;
+        let ld_id = onyx_chunklet::ops::parse_ld_id(id)?;
+        pool.set_exact_key_locks(ld_id, exact)
+            .ok_or_else(|| OnyxError::Config(format!("chunklet pool has no LD {ld_id}")))
+    }
+
+    /// LV3's `(range, stripe)` lock census, `None` without a chunklet LV3.
+    pub fn lv3_lock_contention(
+        &self,
+    ) -> Option<(onyx_chunklet::LockContentionStats, onyx_chunklet::LockContentionStats)> {
+        let pool = self.chunklet_pool()?;
+        let id = self.config.chunklet.lv3_ld_id.as_deref()?;
+        pool.lock_contention_of(onyx_chunklet::ops::parse_ld_id(id).ok()?)
+    }
+
     pub fn chunklet_extend(&self, role: &str, additional_rows: u16) -> OnyxResult<u64> {
         let pool = self
             .chunklet_pool()

@@ -251,6 +251,13 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip exact key locks on LV3 (`chunklet.lv3_exact_locks`): two LV3
+    /// batch writes exclude each other only when they share a stripe. Default
+    /// `off` (hashed, grouped buckets).
+    Lv3ExactLocks {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip lane-affine region walks: each flush lane's region walks
     /// start at its own slice of regions instead of region 0
     /// (`storage.lane_affine_regions`). Default `off`.
@@ -1478,6 +1485,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("raw-split {s}"),
                 None => "raw-split".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::Lv3ExactLocks { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "lv3-exact-locks talks to a running engine (socket {:?} not found) — \
+                     start it first, or set [chunklet].lv3_exact_locks in its config",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("lv3-exact-locks {s}"),
+                None => "lv3-exact-locks".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

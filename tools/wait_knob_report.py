@@ -35,6 +35,10 @@ WATCH_BY_KNOB = {
     # Self-proof is the knob reply (unaligned_out_of_slice/s collapses under ON);
     # the judge is the LV3 table (grp thr, lv3 ms vs r6 ms), then write latency.
     "lane-affine-regions": "lv3-batch-exec-",
+    # Self-proof is the knob reply: under ON the hashed range/stripe waits
+    # (same_group_ns, alias_ns) stop moving and only exact_wait_ns moves. Judge:
+    # LV3 lockthr, lv3 ms vs r6 ms, then write latency and MiB/s.
+    "lv3-exact-locks": "lv3-batch-exec-",
 }
 
 
@@ -78,7 +82,7 @@ def read_status(path):
         elif line.startswith("chunklet_lock_contention:"):
             kv = dict(re.findall(r"(\w+)=(\S+)", line))
             tag = f"lc_{kv.get('role')}_{kv.get('table')}"
-            for key in ("same_group_ns", "alias_ns"):
+            for key in ("same_group_ns", "alias_ns", "reader_ns", "exact_wait_ns"):
                 if key in kv:
                     out[f"{tag}_{key}"] = int(kv[key])
     return out
@@ -187,6 +191,14 @@ def main():
             if delta("lv3_write_batch_calls") else None,
             "r6_ms": delta("r6_total_ns") / delta("r6_calls") / 1e6 if delta("r6_calls") else None,
             "lv3_grp_thr": delta("lc_lv3_range_same_group_ns") / 1e9 / wall,
+            "lv3_exact_thr": (delta("lc_lv3_range_exact_wait_ns") + delta("lc_lv3_stripe_exact_wait_ns")) / 1e9 / wall,
+            # Every LV3 key-lock wait, both tables, every class: the judge for
+            # `lv3-exact-locks`, which trades hashed waits for exact ones.
+            "lv3_lock_thr": sum(
+                delta(f"lc_lv3_{table}_{key}")
+                for table in ("range", "stripe")
+                for key in ("same_group_ns", "alias_ns", "reader_ns", "exact_wait_ns")
+            ) / 1e9 / wall,
             "meta_alias_thr": (delta("lc_meta_range_alias_ns") + delta("lc_meta_stripe_alias_ns")) / 1e9 / wall,
         })
 
@@ -225,10 +237,11 @@ def main():
     # runtime wrapper around the RAID6 work, mostly the outer range lock;
     # `grp thr` is that lock's wait on SAME-GROUP holders (`lane-affine-regions`
     # targets it), `metaAl` the meta LD's hash-alias wait (it should not move).
-    print(f"\n{'seg':>4} {'knob':>4} {'lv3 c/s':>8} {'ops/c':>6} {'lv3 ms':>7} {'r6 ms':>6} {'grp thr':>8} {'metaAl':>7}")
+    print(f"\n{'seg':>4} {'knob':>4} {'lv3 c/s':>8} {'ops/c':>6} {'lv3 ms':>7} {'r6 ms':>6} {'grp thr':>8} {'exact':>6} {'lockthr':>8} {'metaAl':>7}")
     for r in rows:
         print(f"{r['seg']:>4} {r['knob']:>4} {r['lv3_calls_s']:>8,.0f} {fmt(r['lv3_ops_call'], '6.0f')} "
-              f"{fmt(r['lv3_ms'], '7.1f')} {fmt(r['r6_ms'], '6.1f')} {r['lv3_grp_thr']:>8.2f} {r['meta_alias_thr']:>7.2f}")
+              f"{fmt(r['lv3_ms'], '7.1f')} {fmt(r['r6_ms'], '6.1f')} {r['lv3_grp_thr']:>8.2f} "
+              f"{r['lv3_exact_thr']:>6.2f} {r['lv3_lock_thr']:>8.2f} {r['meta_alias_thr']:>7.2f}")
 
     # Knobs whose reply carries counters (`k=v` on its first line): their
     # per-second deltas are a self-proof that does not depend on yields.
@@ -279,6 +292,7 @@ def main():
         ("mibs", "MiB/s", "higher"),
         ("write_mibs", "write MiB/s", "higher"),
         ("lv3_grp_thr", "LV3 grp thr", "lower"),
+        ("lv3_lock_thr", "LV3 lock thr", "lower"),
         ("lv3_ms", "LV3 ms/call", "lower"),
     ):
         a, b = arm("A", key), arm("B", key)

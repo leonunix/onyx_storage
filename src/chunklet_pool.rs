@@ -170,6 +170,20 @@ pub fn open_pool(cfg: &ChunkletConfig) -> OnyxResult<Arc<Pool>> {
         }
     }
     configure_pool_io_backend(&pool, cfg)?;
+    if cfg.lv3_exact_locks {
+        let Some(id) = cfg.lv3_ld_id.as_deref() else {
+            return Err(OnyxError::Config(
+                "chunklet.lv3_exact_locks is set but chunklet.lv3_ld_id is not".into(),
+            ));
+        };
+        let ld_id = ops::parse_ld_id(id)?;
+        if pool.set_exact_key_locks(ld_id, true).is_none() {
+            return Err(OnyxError::Config(format!(
+                "chunklet.lv3_exact_locks names LD {ld_id}, which this pool does not contain"
+            )));
+        }
+        tracing::info!(ld = %ld_id, "chunklet LV3 key locks: exact");
+    }
     Ok(pool)
 }
 

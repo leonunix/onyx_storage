@@ -1636,6 +1636,29 @@ pub struct ChunkletConfig {
     /// 10.4-12.0 s/s -> under 2 ms/s, zero fallbacks.
     #[serde(default = "default_true")]
     pub unlocked_healthy_reads: bool,
+    /// LV3's two key lock tables (chunklet's outer range table and the inner
+    /// stripe table) use EXACT range locks instead of hashed, grouped buckets
+    /// (`onyx_chunklet::Pool::set_exact_key_locks`): two LV3 batches exclude
+    /// each other only when they share a stripe, not a 1024-stripe lock group.
+    ///
+    /// Box 2026-10-05 (aged pool, QD256 randrw 70/30, ring 71-100 %): ~62 of
+    /// 101 ms per LV3 batch call waited in the outer table, 3.45-3.86 thread
+    /// equivalents, every wait on a SAME-GROUP holder (`chunklet_lock_contention`
+    /// census): neighbouring blocks of different writers, not the same blocks.
+    /// Applied at pool open from `lv3_ld_id`; runtime switch `lv3-exact-locks`
+    /// (quiesces LV3 for the instant of the switch).
+    ///
+    /// ⛔ Default OFF — the convoy was THROTTLING the drain, and the box is CPU
+    /// bound. Box 2026-10-06, steady-state A/B (one process, 120 s settle + 300 s
+    /// per segment, 3 pairs ON/OFF): LV3 lock wait 2.01-2.37 vs 3.65-3.80 thr
+    /// (what is left is true stripe sharing), LV3 ms/call -23 %, but MiB/s only
+    /// +4.3 % (inside the spread), read latency +5.6 %, write latency +9.5 %,
+    /// engine CPU +16.5 %, and reclaim fell behind (retired depth +6.6-9.9 k
+    /// blocks/s vs shrinking under OFF). Short 120 s segments looked far better
+    /// (+5..+13 % MiB/s) only because each ON segment drained the backlog the
+    /// OFF segment before it left in the ring.
+    #[serde(default)]
+    pub lv3_exact_locks: bool,
     /// SQEs per stop-and-wait wave inside chunklet's batched submit paths. A
     /// many-strip write must fully drain each wave before the next is pushed, so
     /// a small wave leaves the disks idle at every barrier (box-measured: an
@@ -1847,6 +1870,7 @@ impl Default for ChunkletConfig {
             io_backend: ChunkletIoBackend::default(),
             uring_coalesced_wait: false,
             unlocked_healthy_reads: true,
+            lv3_exact_locks: false,
             uring_write_chunk_ops: 0,
             uring_writev_coalesce: default_uring_writev_coalesce(),
             pd_write_foreground_workers: 0,

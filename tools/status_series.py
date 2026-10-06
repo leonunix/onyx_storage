@@ -20,6 +20,7 @@ Columns:
   lv3 ms     lv3_io write_batch_ns per call; r6 ms = the RAID6 work inside it —
              the difference is the runtime wrapper (mostly the outer range lock)
   grp thr    LV3 outer range lock wait on SAME-GROUP holders (chunklet census)
+  ex thr     LV3 exact-lock waits, both tables (`lv3_exact_locks`)
   mAl thr    meta LD alias wait, range + stripe tables
   ckpt/s     metadb flush (checkpoint) calls/s; ck ms = mean duration
 """
@@ -63,7 +64,7 @@ def main():
         sys.exit("need >= 2 snapshots")
     t_first = snaps[0][0]
     hdr = (f"{'t s':>5s} {'ring%':>5s} {'rd MiB/s':>8s} {'wr MiB/s':>8s} {'rd ms':>6s} {'wr ms':>6s} {'bp_us':>6s}"
-           f" {'lv3 c/s':>7s} {'ops/c':>6s} {'lv3 ms':>7s} {'r6 ms':>6s} {'grp thr':>7s} {'mAl thr':>7s}"
+           f" {'lv3 c/s':>7s} {'ops/c':>6s} {'lv3 ms':>7s} {'r6 ms':>6s} {'grp thr':>7s} {'ex thr':>6s} {'mAl thr':>7s}"
            f" {'ckpt/s':>6s} {'ck ms':>7s}")
     print(hdr)
     for (t0, a), (t1, b) in zip(snaps, snaps[1:]):
@@ -87,7 +88,9 @@ def main():
               f" {per('front_write_ns.append_backpressure_wait', appends, 1e-3):6.0f}"
               f" {lv3c / w:7.0f} {per('chunklet_r6_batch.ops', r6c):6.0f}"
               f" {per('lv3_io.write_batch_ns', lv3c, 1e-6):7.1f} {per('chunklet_r6_batch.total_ns', r6c, 1e-6):6.1f}"
-              f" {dl('lc.lv3.range.same_group_ns') / 1e9 / w:7.2f} {meta_alias / 1e9 / w:7.2f}"
+              f" {dl('lc.lv3.range.same_group_ns') / 1e9 / w:7.2f}"
+              f" {(dl('lc.lv3.range.exact_wait_ns') + dl('lc.lv3.stripe.exact_wait_ns')) / 1e9 / w:6.2f}"
+              f" {meta_alias / 1e9 / w:7.2f}"
               f" {flushes / w:6.2f} {per('metadb_flush.total_us', flushes, 1e-3):7.0f}")
 
 

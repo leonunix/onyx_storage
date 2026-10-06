@@ -179,6 +179,10 @@ pub struct ChunkletLockContentionSnapshot {
     pub alias_ns: u64,
     pub reader: u64,
     pub reader_ns: u64,
+    /// Exact mode: batched exclusive acquisitions that waited, and that wait.
+    pub exact_waits: u64,
+    pub exact_wait_ns: u64,
+    pub exact_mode: bool,
 }
 
 impl ChunkletLockContentionSnapshot {
@@ -194,6 +198,9 @@ impl ChunkletLockContentionSnapshot {
             alias_ns: s.alias_ns,
             reader: s.reader,
             reader_ns: s.reader_ns,
+            exact_waits: s.exact_waits,
+            exact_wait_ns: s.exact_wait_ns,
+            exact_mode: s.exact_mode,
         }
     }
 }
@@ -539,7 +546,7 @@ impl EngineStatusSnapshot {
             for c in &self.chunklet_lock_contention {
                 let _ = writeln!(
                     out,
-                    "chunklet_lock_contention: role={} table={} calls={} buckets={} same_group={} same_group_ns={} alias={} alias_ns={} reader={} reader_ns={}",
+                    "chunklet_lock_contention: role={} table={} calls={} buckets={} same_group={} same_group_ns={} alias={} alias_ns={} reader={} reader_ns={} exact_waits={} exact_wait_ns={} exact_mode={}",
                     c.role,
                     c.table,
                     c.write_calls,
@@ -550,6 +557,9 @@ impl EngineStatusSnapshot {
                     c.alias_ns,
                     c.reader,
                     c.reader_ns,
+                    c.exact_waits,
+                    c.exact_wait_ns,
+                    u8::from(c.exact_mode),
                 );
             }
             // `waves/calls` = stop-and-wait barriers per batch
@@ -2115,6 +2125,9 @@ mod tests {
             alias_ns: 200,
             reader: 1,
             reader_ns: 100,
+            exact_waits: 4,
+            exact_wait_ns: 400,
+            exact_mode: true,
         };
         let status = EngineStatusSnapshot {
             chunklet_write_path: Some(ChunkletWritePathSnapshot::default()),
@@ -2125,7 +2138,8 @@ mod tests {
         };
         assert!(status.render_text().contains(
             "chunklet_lock_contention: role=lv3 table=range calls=7 buckets=70 same_group=3 \
-             same_group_ns=300 alias=2 alias_ns=200 reader=1 reader_ns=100"
+             same_group_ns=300 alias=2 alias_ns=200 reader=1 reader_ns=100 exact_waits=4 \
+             exact_wait_ns=400 exact_mode=1"
         ));
     }
 

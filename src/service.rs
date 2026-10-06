@@ -905,6 +905,59 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // LV3 key locks: exact ranges vs hashed buckets. The reply's census
+                // is the self-proof: under `on` the hashed same-group/alias waits
+                // stop moving and only exact waits (true stripe overlaps) remain.
+                "lv3-exact-locks" => {
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let Some(engine) = opt.as_ref() else {
+                        let _ = stream.write_all(b"error: lv3-exact-locks needs a started engine\n");
+                        let _ = stream.flush();
+                        continue;
+                    };
+                    if let Some(arg) = parts.get(1) {
+                        let want = match *arg {
+                            "on" | "true" | "1" => true,
+                            "off" | "false" | "0" => false,
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: lv3-exact-locks [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        };
+                        if let Err(e) = engine.set_lv3_exact_locks(want) {
+                            let _ = stream.write_all(format!("error: {e}\n").as_bytes());
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        tracing::info!(exact = want, "LV3 key locks switched");
+                    }
+                    let Some((range, stripe)) = engine.lv3_lock_contention() else {
+                        let _ = stream.write_all(b"error: no chunklet LV3\n");
+                        let _ = stream.flush();
+                        continue;
+                    };
+                    let msg = format!(
+                        "range_same_group_ns={} range_alias_ns={} range_exact_waits={} range_exact_wait_ns={} stripe_same_group_ns={} stripe_alias_ns={} stripe_exact_waits={} stripe_exact_wait_ns={}\n{}\nok\n",
+                        range.same_group_ns,
+                        range.alias_ns,
+                        range.exact_waits,
+                        range.exact_wait_ns,
+                        stripe.same_group_ns,
+                        stripe.alias_ns,
+                        stripe.exact_waits,
+                        stripe.exact_wait_ns,
+                        if range.exact_mode && stripe.exact_mode {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Lane-affine region walks. The reply's census is the self-proof
                 // AND the mechanism: lane refills inside vs outside each lane's
                 // slice, counted under both arms.
