@@ -4136,3 +4136,43 @@ fn amortised_checkpoint_writes_fewer_pages_and_still_recovers_every_entry() {
         );
     }
 }
+
+/// The order queue's bound holds with a recount only when the queue outgrows
+/// the bound of the previous count (not one `DashMap::len` per append), and a
+/// compaction keeps every live entry's seq in eviction order.
+#[test]
+fn payload_order_compaction_bounds_queue_and_keeps_live_seqs() {
+    let (pool, _tmp) = create_pool(4096 + 4096 + 16 * 8192, Duration::from_millis(1));
+    let shard = &pool.shards[0].shard;
+    let mut live = Vec::new();
+    for lba in 0..4u64 {
+        let seq = pool
+            .append("test-vol", Lba(lba), 1, &vec![0x5A; BLOCK_SIZE as usize], 0)
+            .unwrap();
+        assert_eq!(
+            pool.recv_ready_timeout(Duration::from_secs(2)).unwrap(),
+            seq
+        );
+        live.push(seq);
+    }
+    let order_of = |shard: &BufferShard| shard.cached_payload_order.lock().clone();
+    assert_eq!(order_of(shard).iter().copied().collect::<Vec<_>>(), live);
+
+    // Seqs of entries that already left the buffer, as flushed appends leave them.
+    let mut stale = 1u64 << 40;
+    for _ in 0..3 * PAYLOAD_ORDER_MIN_LEN {
+        shard.cached_payload_order.lock().push_back(stale);
+        stale += 1;
+        shard.compact_payload_cache_order_if_needed();
+        let len = shard.cached_payload_order.lock().len();
+        assert!(len <= PAYLOAD_ORDER_MIN_LEN, "order queue grew to {len}");
+    }
+    // Under the bound, no recount: the threshold is still the floor.
+    assert_eq!(
+        shard.payload_order_recount_at.load(Ordering::Relaxed),
+        PAYLOAD_ORDER_MIN_LEN
+    );
+    let order = order_of(shard);
+    let kept: Vec<u64> = order.iter().copied().filter(|s| live.contains(s)).collect();
+    assert_eq!(kept, live, "live seqs must survive compaction in order");
+}

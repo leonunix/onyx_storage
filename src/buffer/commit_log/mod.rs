@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,6 +34,8 @@ const COMMIT_LOG_SUPERBLOCK_SIZE: u64 = 4096;
 const MAX_SHARDS_ON_DISK: usize = 64;
 /// DashMap internal shard count — high value reduces contention under many writers.
 const DASHMAP_SHARDS: usize = 256;
+/// Floor of the payload-order queue bound (`compact_payload_cache_order_if_needed`).
+const PAYLOAD_ORDER_MIN_LEN: usize = 1024;
 /// Fixed conflict domains for append ordering. Requests that overlap at any
 /// `(volume, LBA)` acquire at least one common stripe; unrelated requests stay
 /// parallel even when they share one physical LV2 shard.
@@ -1237,6 +1239,10 @@ struct BufferShard {
     /// live in `PendingEntry::payload` (Some) and are evicted from oldest to
     /// newest when `payload_bytes_in_memory` exceeds `max_payload_memory`.
     cached_payload_order: parking_lot::Mutex<VecDeque<u64>>,
+    /// `cached_payload_order` length past which the live-entry count is taken
+    /// again; read and written under that mutex. See
+    /// `compact_payload_cache_order_if_needed`.
+    payload_order_recount_at: AtomicUsize,
     lifecycle: parking_lot::Mutex<LifecycleState>,
     /// LV2 fdatasync watermark. Advanced by the sync thread after each
     /// successful fdatasync; append tickets park on it before returning

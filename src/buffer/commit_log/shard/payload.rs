@@ -75,18 +75,36 @@ impl BufferShard {
         }
     }
 
+    /// Drop seqs of entries that left `pending_entries` (or lost their
+    /// payload) once the order queue holds more than twice the live entries.
+    ///
+    /// ⚠ The live count is `DashMap::len`, which read-locks all
+    /// `DASHMAP_SHARDS` (256) shards. This runs after every append on the
+    /// foreground write path, and taking that count every time cost ~20 µs per
+    /// append (nvme-box 2026-10-07: 0.45 CPU in the ublk io workers at 22k
+    /// appends/s, no eviction ever running). So the count is only retaken once
+    /// the queue outgrows the bound computed at the previous count: the queue
+    /// stays within the same 2× of the live set as of that count, and a recount
+    /// happens about twice per compaction instead of once per append.
     pub(in crate::buffer::commit_log) fn compact_payload_cache_order_if_needed(&self) {
-        let live_pending = self.pending_entries.len();
-        let max_order_len = live_pending.saturating_mul(2).max(1024);
         let mut order = self.cached_payload_order.lock();
-        if order.len() <= max_order_len {
+        if order.len() <= self.payload_order_recount_at.load(Ordering::Relaxed) {
             return;
         }
-        order.retain(|seq| {
-            self.pending_entries
-                .get(seq)
-                .is_some_and(|entry| entry.payload.is_some())
-        });
+        let max_order_len = self
+            .pending_entries
+            .len()
+            .saturating_mul(2)
+            .max(PAYLOAD_ORDER_MIN_LEN);
+        if order.len() > max_order_len {
+            order.retain(|seq| {
+                self.pending_entries
+                    .get(seq)
+                    .is_some_and(|entry| entry.payload.is_some())
+            });
+        }
+        self.payload_order_recount_at
+            .store(max_order_len.max(order.len()), Ordering::Relaxed);
     }
 
     /// Read payload from the buffer device for a recovered entry.

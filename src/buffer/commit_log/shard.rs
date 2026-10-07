@@ -487,6 +487,7 @@ impl BufferShard {
                 sync_batch_max_entries: runtime_limits.sync_batch_max_entries.max(1),
                 sync_batch_max_bytes: runtime_limits.sync_batch_max_bytes.max(BLOCK_SIZE as usize),
                 cached_payload_order: parking_lot::Mutex::new(VecDeque::with_capacity(1024)),
+                payload_order_recount_at: AtomicUsize::new(PAYLOAD_ORDER_MIN_LEN),
                 lifecycle: parking_lot::Mutex::new(LifecycleState {
                     cancelled: HashSet::with_capacity(64),
                 }),
