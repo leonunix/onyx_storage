@@ -9,7 +9,7 @@ impl Default for EngineMetrics {
     fn default() -> Self {
         Self {
             started_at: Instant::now(),
-            volume_metrics: DashMap::new(),
+            volume_metrics: DashMap::with_hasher(crate::types::FastHasher::default()),
             volume_create_ops: AtomicU64::new(0),
             volume_delete_ops: AtomicU64::new(0),
             snapshot_create_ops: AtomicU64::new(0),

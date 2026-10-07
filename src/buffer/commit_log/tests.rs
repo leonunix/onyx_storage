@@ -2582,10 +2582,10 @@ fn guided_recovery_treats_zero_used_checkpoint_as_empty_even_if_offsets_differ()
     dev.write_at(&encoded, 0).unwrap();
     dev.sync().unwrap();
 
-    let lba_index = DashMap::with_shard_amount(DASHMAP_SHARDS);
-    let latest_lba_seq = DashMap::with_shard_amount(DASHMAP_SHARDS);
-    let pending_lba_buckets = DashMap::with_shard_amount(DASHMAP_SHARDS);
-    let pending_entries = DashMap::with_shard_amount(DASHMAP_SHARDS);
+    let lba_index = fast_dashmap(DASHMAP_SHARDS);
+    let latest_lba_seq = fast_dashmap(DASHMAP_SHARDS);
+    let pending_lba_buckets = fast_dashmap(DASHMAP_SHARDS);
+    let pending_entries = fast_dashmap(DASHMAP_SHARDS);
     let pending_count = AtomicU64::new(0);
     let checkpoint = ShardCheckpoint {
         head_offset: 2 * slot,
@@ -2636,10 +2636,10 @@ fn guided_recovery_crosses_one_wrap_gap_from_previous_packed_generation() {
     dev.write_at(&encoded, 0).unwrap();
     dev.sync().unwrap();
 
-    let lba_index = DashMap::with_shard_amount(DASHMAP_SHARDS);
-    let latest_lba_seq = DashMap::with_shard_amount(DASHMAP_SHARDS);
-    let pending_lba_buckets = DashMap::with_shard_amount(DASHMAP_SHARDS);
-    let pending_entries = DashMap::with_shard_amount(DASHMAP_SHARDS);
+    let lba_index = fast_dashmap(DASHMAP_SHARDS);
+    let latest_lba_seq = fast_dashmap(DASHMAP_SHARDS);
+    let pending_lba_buckets = fast_dashmap(DASHMAP_SHARDS);
+    let pending_entries = fast_dashmap(DASHMAP_SHARDS);
     let pending_count = AtomicU64::new(0);
     let checkpoint = ShardCheckpoint {
         // The next 8 KiB entry did not fit in the final 4 KiB, so allocation

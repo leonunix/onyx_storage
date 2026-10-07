@@ -68,7 +68,7 @@ impl BufferShard {
     }
 
     fn add_pending_buckets(
-        buckets: &DashMap<PendingBucketKey, AtomicU32>,
+        buckets: &DashMap<PendingBucketKey, AtomicU32, FastHasher>,
         vid: &Arc<str>,
         start_lba: Lba,
         lba_count: u32,
@@ -359,10 +359,10 @@ impl BufferShard {
             ));
         }
 
-        let lba_index = DashMap::with_shard_amount(DASHMAP_SHARDS);
-        let latest_lba_seq = DashMap::with_shard_amount(DASHMAP_SHARDS);
-        let pending_lba_buckets = DashMap::with_shard_amount(DASHMAP_SHARDS);
-        let pending_entries = DashMap::with_shard_amount(DASHMAP_SHARDS);
+        let lba_index = fast_dashmap(DASHMAP_SHARDS);
+        let latest_lba_seq = fast_dashmap(DASHMAP_SHARDS);
+        let pending_lba_buckets = fast_dashmap(DASHMAP_SHARDS);
+        let pending_entries = fast_dashmap(DASHMAP_SHARDS);
         let pending_count = AtomicU64::new(0);
         let recover_start = Instant::now();
         let mut scan = if let Some(ref ckpt) = checkpoint {
@@ -471,7 +471,7 @@ impl BufferShard {
                 released_bytes: AtomicU64::new(0),
                 last_release_cap: AtomicU64::new(0),
                 pending_bytes: AtomicU64::new(pending_bytes_init),
-                flush_progress: DashMap::with_shard_amount(DASHMAP_SHARDS),
+                flush_progress: fast_dashmap(DASHMAP_SHARDS),
                 staging_tx,
                 staging_rx,
                 next_reservation_order: AtomicU64::new(0),

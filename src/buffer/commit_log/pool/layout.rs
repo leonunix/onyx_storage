@@ -284,10 +284,10 @@ impl WriteBufferPool {
             consumed += shard_bytes;
 
             let shard_dev = slice_backend(device.clone(), shard_offset, shard_bytes)?;
-            let lba_index = DashMap::with_shard_amount(4);
-            let latest_lba_seq = DashMap::with_shard_amount(4);
-            let pending_lba_buckets = DashMap::with_shard_amount(4);
-            let pending = DashMap::with_shard_amount(4);
+            let lba_index = fast_dashmap(4);
+            let latest_lba_seq = fast_dashmap(4);
+            let pending_lba_buckets = fast_dashmap(4);
+            let pending = fast_dashmap(4);
             let pending_count = AtomicU64::new(0);
             let checkpoint = if sb.is_v3() {
                 match packed_load.as_ref() {

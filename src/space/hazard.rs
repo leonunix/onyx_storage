@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::types::Pba;
+use crate::types::{FastHasher, Pba};
 
 const HAZARD_SHARDS: usize = 256;
 const WAIT_LOG_INTERVAL: Duration = Duration::from_secs(1);
@@ -38,7 +38,7 @@ pub struct HazardStats {
 
 #[derive(Default)]
 struct HazardState {
-    counts: HashMap<Pba, u32>,
+    counts: HashMap<Pba, u32, FastHasher>,
     /// Threads blocked in `wait_clear` on this shard. `unpin` only notifies
     /// when it is non-zero: std's futex `Condvar::notify_all` issues a
     /// `FUTEX_WAKE` syscall whether or not anyone waits, and every LV3 read

@@ -50,7 +50,7 @@ pub(crate) struct MetadbBackend {
     checkpoint: AsyncCheckpoint,
     unlogged_flush_commits: bool,
     catalog: Mutex<VolumeCatalog>,
-    volume_ordinals: DashMap<String, VolumeOrdinal>,
+    volume_ordinals: DashMap<String, VolumeOrdinal, crate::types::FastHasher>,
     /// Where the volume catalog is persisted: a host-FS file (default path) or
     /// A/B slots on the meta LD (chunklet backend).
     catalog_store: CatalogStore,

@@ -63,7 +63,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use crate::meta::schema::{BlockmapValue, ContentHash};
-use crate::types::Pba;
+use crate::types::{FastHasher, Pba};
 
 /// Default cache capacity per shard. With 8 shards × 1 M entries =
 /// 8 M candidate fingerprints in flight, costing ~400 MiB at the
@@ -83,7 +83,7 @@ struct Inner {
     /// Per-shard LRU map: fp → BlockmapValue. Sharded so concurrent
     /// inserts from different dedup workers don't queue on a single
     /// mutex.
-    shards: Box<[Mutex<lru::LruCache<ContentHash, BlockmapValue>>]>,
+    shards: Box<[Mutex<lru::LruCache<ContentHash, BlockmapValue, FastHasher>>]>,
     /// Reverse mapping pba → list of hashes whose stored
     /// BlockmapValue points at this pba. Used by the writer's
     /// refcount→0 cleanup to drop every candidate slot referring to
@@ -95,7 +95,7 @@ struct Inner {
     /// DashMap lock; entries that are stale (LRU-evicted but still
     /// listed here) are tolerated — `remove_by_pba` simply finds no
     /// matching shard slot for those and moves on.
-    pba_to_hashes: DashMap<Pba, Vec<ContentHash>>,
+    pba_to_hashes: DashMap<Pba, Vec<ContentHash>, FastHasher>,
     /// In-flight promote gate: content hashes currently being promoted
     /// (`DedupPut`) by some dedup worker. Serialises same-hash promotes
     /// across the per-lane workers so two concurrent promotes never both
@@ -116,13 +116,13 @@ impl CandidateCache {
         let cap = std::num::NonZeroUsize::new(per_shard_capacity.max(1))
             .expect("per_shard_capacity is at least 1");
         let shards = (0..num_shards)
-            .map(|_| Mutex::new(lru::LruCache::new(cap)))
+            .map(|_| Mutex::new(lru::LruCache::with_hasher(cap, FastHasher::default())))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
             inner: Arc::new(Inner {
                 shards,
-                pba_to_hashes: DashMap::new(),
+                pba_to_hashes: DashMap::with_hasher(FastHasher::default()),
                 promote_inflight: dashmap::DashSet::new(),
                 shard_mask: num_shards - 1,
             }),

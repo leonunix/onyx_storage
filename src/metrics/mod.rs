@@ -261,7 +261,7 @@ pub struct VolumeMetricsSnapshot {
 pub struct EngineMetrics {
     started_at: Instant,
     /// Per-volume counters keyed by volume name.
-    pub volume_metrics: DashMap<String, Arc<VolumeMetrics>>,
+    pub volume_metrics: DashMap<String, Arc<VolumeMetrics>, crate::types::FastHasher>,
     pub volume_create_ops: AtomicU64,
     pub volume_delete_ops: AtomicU64,
     pub snapshot_create_ops: AtomicU64,

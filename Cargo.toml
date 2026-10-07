@@ -63,6 +63,8 @@ dashmap = "6"
 parking_lot = "0.12"
 rayon = "1.10"
 lru = "0.12"
+# fast non-cryptographic hasher for integer / short keys on per-LBA paths
+foldhash = "0.1"
 
 # allocator
 tikv-jemallocator = { version = "0.6", optional = true }

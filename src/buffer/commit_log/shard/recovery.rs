@@ -119,10 +119,10 @@ impl BufferShard {
     pub(in crate::buffer::commit_log) fn rebuild_indices(
         device: &dyn BlockBackend,
         capacity_bytes: u64,
-        lba_index: &DashMap<LbaKey, Arc<PendingEntry>>,
-        latest_lba_seq: &DashMap<LbaKey, (u64, u64)>,
-        pending_lba_buckets: &DashMap<PendingBucketKey, AtomicU32>,
-        pending_entries: &DashMap<u64, Arc<PendingEntry>>,
+        lba_index: &DashMap<LbaKey, Arc<PendingEntry>, FastHasher>,
+        latest_lba_seq: &DashMap<LbaKey, (u64, u64), FastHasher>,
+        pending_lba_buckets: &DashMap<PendingBucketKey, AtomicU32, FastHasher>,
+        pending_entries: &DashMap<u64, Arc<PendingEntry>, FastHasher>,
         pending_count: &AtomicU64,
     ) -> OnyxResult<ScanResult> {
         #[derive(Debug)]
@@ -258,10 +258,10 @@ impl BufferShard {
         device: &dyn BlockBackend,
         capacity_bytes: u64,
         checkpoint: &ShardCheckpoint,
-        lba_index: &DashMap<LbaKey, Arc<PendingEntry>>,
-        latest_lba_seq: &DashMap<LbaKey, (u64, u64)>,
-        pending_lba_buckets: &DashMap<PendingBucketKey, AtomicU32>,
-        pending_entries: &DashMap<u64, Arc<PendingEntry>>,
+        lba_index: &DashMap<LbaKey, Arc<PendingEntry>, FastHasher>,
+        latest_lba_seq: &DashMap<LbaKey, (u64, u64), FastHasher>,
+        pending_lba_buckets: &DashMap<PendingBucketKey, AtomicU32, FastHasher>,
+        pending_entries: &DashMap<u64, Arc<PendingEntry>, FastHasher>,
         pending_count: &AtomicU64,
     ) -> OnyxResult<ScanResult> {
         #[derive(Debug)]

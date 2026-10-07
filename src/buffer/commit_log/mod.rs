@@ -20,7 +20,7 @@ use crate::io::uring::{IoUringSession, LinkedOp, LinkedSubmitOutcome, UringOp, U
 use crate::mem::SlabArena;
 use crate::meta::schema::MAX_VOLUME_ID_BYTES;
 use crate::metrics::{BufferShardSnapshot, EngineMetrics, ForegroundIoLease};
-use crate::types::{Lba, BLOCK_SIZE};
+use crate::types::{FastHasher, Lba, BLOCK_SIZE};
 
 use self::staging::{StageEnvelope, StagePermit, StageReorder, StageWindow};
 
@@ -34,6 +34,10 @@ const COMMIT_LOG_SUPERBLOCK_SIZE: u64 = 4096;
 const MAX_SHARDS_ON_DISK: usize = 64;
 /// DashMap internal shard count — high value reduces contention under many writers.
 const DASHMAP_SHARDS: usize = 256;
+/// A buffer index map on the fast hasher (see `types::FastHasher`).
+fn fast_dashmap<K: Eq + std::hash::Hash, V>(shards: usize) -> DashMap<K, V, FastHasher> {
+    DashMap::with_hasher_and_shard_amount(FastHasher::default(), shards)
+}
 /// Floor of the payload-order queue bound (`compact_payload_cache_order_if_needed`).
 const PAYLOAD_ORDER_MIN_LEN: usize = 1024;
 /// Fixed conflict domains for append ordering. Requests that overlap at any
@@ -1191,10 +1195,10 @@ struct BufferShard {
     ring_space_cv: parking_lot::Condvar,
     /// How long append() waits when the shard ring is temporarily full.
     backpressure_timeout: Duration,
-    lba_index: DashMap<LbaKey, Arc<PendingEntry>>,
-    latest_lba_seq: DashMap<LbaKey, (u64, u64)>,
-    pending_lba_buckets: DashMap<PendingBucketKey, AtomicU32>,
-    pending_entries: DashMap<u64, Arc<PendingEntry>>,
+    lba_index: DashMap<LbaKey, Arc<PendingEntry>, FastHasher>,
+    latest_lba_seq: DashMap<LbaKey, (u64, u64), FastHasher>,
+    pending_lba_buckets: DashMap<PendingBucketKey, AtomicU32, FastHasher>,
+    pending_entries: DashMap<u64, Arc<PendingEntry>, FastHasher>,
     pending_count: AtomicU64,
     append_ops: AtomicU64,
     append_bytes: AtomicU64,
@@ -1215,7 +1219,7 @@ struct BufferShard {
     /// cadence, which would saturate `fill_percentage` under sustained
     /// load and starve those heuristics.
     pending_bytes: AtomicU64,
-    flush_progress: DashMap<u64, HashSet<u16>>,
+    flush_progress: DashMap<u64, HashSet<u16>, FastHasher>,
     staging_tx: Sender<StageEnvelope>,
     staging_rx: Receiver<StageEnvelope>,
     /// Reservation order is allocated while holding `ring`, so it has the same

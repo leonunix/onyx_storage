@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+/// Hasher for engine-internal maps keyed by integers or short ids (LBA, PBA,
+/// seq, volume id) on per-IO / per-LBA paths. std's default is SipHash-1-3,
+/// a HashDoS defence these keys do not need: on nvme-box 2026-10-07 SipHash
+/// alone was ~0.55 CPU across the io workers and flush stages.
+pub type FastHasher = foldhash::fast::RandomState;
+
 /// Volume identifier
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VolumeId(pub String);
