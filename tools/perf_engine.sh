@@ -51,6 +51,11 @@ RWMIX=${RWMIX:-70}
 JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 BS=${BS:-4k-32k}
+# ⛔ `--norandommap` by default (same as wait_knob_ab.sh): without it fio trims
+# each IO to the still-unwritten blocks of its random map, so bytes/op slides
+# across the windows (memory `fio_randommap_trims_io_size`). FIO_EXTRA="" restores
+# the old shape.
+FIO_EXTRA=${FIO_EXTRA---norandommap}
 
 # ⛔ A RANGE MUST GO THROUGH --bsrange (fio 3.36 reads `--bs=4k-32k` as
 # "4k reads, 32k writes" and does not warn).
@@ -67,6 +72,7 @@ command -v perf >/dev/null || { echo "FAIL: no perf" >&2; exit 1; }
 
 PID=$(pgrep -x -n onyx-storage) || { echo "FAIL: engine not running" >&2; exit 1; }
 echo "=== perf_engine $TAG: ublk=$UBLK engine_pid=$PID bs=$BS j${JOBS}d${DEPTH} rwmix=$RWMIX"
+echo "=== fio_extra='$FIO_EXTRA'"
 echo "=== burn=${BURN}s baseline=${BASE}s flat=${FLAT}s callgraph=${CG}s"
 echo "$PID" >"$OUT/engine.pid"
 
@@ -81,7 +87,7 @@ mark() {
 RUNTIME=$((BURN + BASE + FLAT + CG + 120))
 fio --name="perf-$TAG" --filename="$UBLK" --direct=1 --ioengine=io_uring \
     --rw=randrw --rwmixread="$RWMIX" $BS_OPT --iodepth="$DEPTH" --numjobs="$JOBS" \
-    --runtime=$RUNTIME --time_based --group_reporting --refill_buffers \
+    --runtime=$RUNTIME --time_based --group_reporting --refill_buffers $FIO_EXTRA \
     --write_bw_log="$OUT/bw" --log_avg_msec=5000 >"$OUT/fio.log" 2>&1 &
 FIOPID=$!
 echo "=== fio pid $FIOPID runtime ${RUNTIME}s, burning ${BURN}s $(date -Is)"
