@@ -43,13 +43,18 @@ WATCH_BY_KNOB = {
     # the judge is the regime table (free%, strp%, pc/unit, reclaim ≥ retire),
     # then MiB/s and latency. ⛔ A regime change: segments must be long.
     "reclaim-parallel": "gc-reclaim-",
+    # Self-proof is the knob reply (in_place/s moves only under ON,
+    # compactions/s collapses under ON); the watched class does the leaf writes.
+    # Judge: engine CPU/GiB, then write latency, then MiB/s.
+    "metadb-leaf-reuse": "metadb-ckpt",
 }
 
 
 # Knobs whose arms are proven by their reply counters (or the flush table), not
 # by a thread class's sched_yield rate.
 REPLY_PROOF_KNOBS = {"raw-split", "durable-self-arm", "lv3-unlocked-reads",
-                     "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel"}
+                     "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel",
+                     "metadb-leaf-reuse"}
 
 
 def read_status(path):

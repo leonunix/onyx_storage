@@ -1248,6 +1248,40 @@ impl ServiceController {
                 // broadcasting a TLB-shootdown IPI to every CPU sharing the mm.
                 // `off` restores the scoped threads, which is the baseline arm
                 // for that measurement.
+                // metadb L2P leaf writes: an overwrite whose old unit dies with
+                // it rewrites that unit-dict entry in place instead of
+                // compacting the whole page. `off` restores compact-on-every-
+                // full-dict-overwrite — the baseline arm. Self-proof is the
+                // `in_place` counter in the reply (moves only under `on`).
+                "metadb-leaf-reuse" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => onyx_metadb::set_leaf_unit_reuse_enabled(true),
+                            "off" | "false" | "0" => {
+                                onyx_metadb::set_leaf_unit_reuse_enabled(false)
+                            }
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: metadb-leaf-reuse [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = onyx_metadb::leaf_unit_reuse_enabled(),
+                            "metadb leaf unit reuse switched"
+                        );
+                    }
+                    let s = onyx_metadb::leaf_unit_stats();
+                    let msg = format!(
+                        "in_place={} compactions={}\n{}\nok\n",
+                        s.in_place_reuses,
+                        s.compactions,
+                        if s.reuse_enabled { "on" } else { "off" }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 "metadb-ckpt-pool" => {
                     if let Some(arg) = parts.get(1) {
                         match *arg {

@@ -670,6 +670,13 @@ impl EngineStatusSnapshot {
             );
             let _ = writeln!(
                 out,
+                "metadb_leaf_units: reuse={} in_place={} compactions={}",
+                u8::from(metadb.leaf_unit_reuse_enabled),
+                metadb.leaf_unit_in_place_reuses,
+                metadb.leaf_unit_compactions
+            );
+            let _ = writeln!(
+                out,
                 "metadb_pending: dispatch={} deferred_free={} dedup_lane_q={} l2p_apply_q={} l2p_priv={} l2p_retired={} l2p_buf_total={} l2p_buf_dirty={} rc_apply_q={} rc_priv={} rc_retired={} rc_buf_total={} rc_buf_dirty={}",
                 metadb.pending_dispatch,
                 metadb.pending_deferred_free,

@@ -12,6 +12,7 @@ impl MetaMemorySnapshot {
     ) -> Self {
         // Process-wide, not per-Db: read here so every snapshot carries it.
         let page_pool = onyx_metadb::page_pool_stats();
+        let leaf_units = onyx_metadb::leaf_unit_stats();
         Self {
             rc_checkpoint_mode: meta.rc_checkpoint_mode,
             checkpoint_sync_bfg: meta.checkpoint_sync_bfg,
@@ -55,6 +56,9 @@ impl MetaMemorySnapshot {
             page_pool_free_pages: page_pool.global_free_pages,
             page_pool_peak_free_pages: page_pool.peak_free_pages,
             page_pool_max_free_pages: page_pool.max_free_pages,
+            leaf_unit_reuse_enabled: leaf_units.reuse_enabled,
+            leaf_unit_in_place_reuses: leaf_units.in_place_reuses,
+            leaf_unit_compactions: leaf_units.compactions,
             commit_attempts: meta.commit_attempts,
             commit_success: meta.commit_success,
             commit_errors: meta.commit_errors,

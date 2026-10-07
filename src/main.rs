@@ -167,6 +167,16 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip metadb's in-place unit reuse on L2P leaf overwrites.
+    ///
+    /// `off` makes every overwrite of a full unit dict compact the whole leaf
+    /// page again — the baseline arm. The self-proof is `in_place` on the
+    /// reply / the `metadb_leaf_units` status line; the judge is engine CPU
+    /// per GiB (the checkpoint pool's `compact_in_place_full`).
+    MetadbLeafReuse {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip metadb's process-wide `Page` buffer pool.
     ///
     /// `off` puts every metadb page back on a fresh 4 KiB heap buffer — the
@@ -1424,6 +1434,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("metadb-ckpt-pool {s}"),
                 None => "metadb-ckpt-pool".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::MetadbLeafReuse { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "metadb-leaf-reuse talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("metadb-leaf-reuse {s}"),
+                None => "metadb-leaf-reuse".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

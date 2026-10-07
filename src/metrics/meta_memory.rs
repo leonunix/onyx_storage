@@ -96,6 +96,12 @@ pub struct MetaMemorySnapshot {
     pub page_pool_free_pages: u64,
     pub page_pool_peak_free_pages: u64,
     pub page_pool_max_free_pages: u64,
+    /// metadb L2P leaf unit dict (process-wide, cumulative): overwrites that
+    /// rewrote their dead unit in place vs full-page compactions. The arm's
+    /// self-proof for `metadb-leaf-reuse` (off: `in_place` stops moving).
+    pub leaf_unit_reuse_enabled: bool,
+    pub leaf_unit_in_place_reuses: u64,
+    pub leaf_unit_compactions: u64,
     pub commit_attempts: u64,
     pub commit_success: u64,
     pub commit_errors: u64,

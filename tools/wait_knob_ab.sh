@@ -70,6 +70,16 @@
 #                      (SpaceExhausted) and retrying. Self-proof is the report's
 #                      flush table: split/s > 0 only under ON, errors/s only
 #                      under OFF. The yield self-proof line does not apply.
+#   metadb-leaf-reuse  an L2P leaf overwrite whose old unit dies with it
+#                      rewrites that unit-dict entry in place instead of
+#                      compacting the whole leaf page (`compact_in_place_full`,
+#                      which ran once per written LBA on incompressible data:
+#                      102k/s at 99k LBAs/s, 1.9 CPU of metadb-ckpt). Default
+#                      ON. Self-proof is the knob reply: in_place/s moves only
+#                      under ON, compactions/s collapses under ON. It shortens
+#                      the checkpoint, which governs the LV2 ring: drain-side,
+#                      so `SETTLE=120 MEASURE=300`. Judge: engine CPU/GiB, then
+#                      write latency, then MiB/s.
 #
 # CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
 # `cpu_ledger_2_channel_spin_yield`).
@@ -111,7 +121,7 @@ ATTACH=${ATTACH:-0}
 # with partial resets) — every MiB/s or IOPS comparison between segments far
 # apart in fio time is confounded by it. FIO_EXTRA="" restores the old shape.
 FIO_EXTRA=${FIO_EXTRA---norandommap}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -205,7 +215,7 @@ fi
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)
