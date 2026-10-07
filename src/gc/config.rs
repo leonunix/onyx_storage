@@ -40,6 +40,13 @@ pub struct GcConfig {
     /// corrupted reads. `0` disables the grace (incidental cycle delay only).
     #[serde(default = "default_reclaim_grace_secs")]
     pub reclaim_grace_secs: u64,
+    /// Parallel reclaim worker threads (default 4), each owning
+    /// `1/reclaim_workers` of the retired shards. They reclaim while IPC
+    /// `reclaim-parallel` is on (the default); while off, the GC cycle
+    /// reclaims as before. `0` spawns none, which leaves the GC cycle as the
+    /// only reclaim path whatever the switch says. Read at engine start.
+    #[serde(default = "default_reclaim_workers")]
+    pub reclaim_workers: usize,
 
     /// Resident-compactor dead-ratio threshold used when free space is plentiful
     /// (free% > 50, default 0.85). The compactor is ALWAYS resident — `free_pct`
@@ -365,6 +372,7 @@ impl Default for GcConfig {
             buffer_usage_resume_pct: default_buffer_usage_resume_pct(),
             max_rewrite_per_cycle: default_max_rewrite_per_cycle(),
             reclaim_grace_secs: default_reclaim_grace_secs(),
+            reclaim_workers: default_reclaim_workers(),
             compactor_resident_threshold: default_compactor_resident_threshold(),
             compactor_scan_max_lbas_per_cycle: default_compactor_scan_max_lbas_per_cycle(),
             compactor_slot_evac_enabled: default_compactor_slot_evac_enabled(),
@@ -429,6 +437,9 @@ fn default_reclaim_grace_secs() -> u64 {
     // log makes any grace value safe from re-aging; 30s keeps a comfortable
     // margin without holding the retired backlog hostage.
     30
+}
+fn default_reclaim_workers() -> usize {
+    4
 }
 fn default_compactor_resident_threshold() -> f64 {
     0.85

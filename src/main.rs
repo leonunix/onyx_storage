@@ -251,6 +251,14 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip the parallel reclaim workers (`gc.reclaim_workers`): `on`
+    /// = the workers reclaim the retired set continuously, each over its own
+    /// slice of shards; `off` = the GC cycle reclaims (the old behaviour).
+    /// Default `on`.
+    ReclaimParallel {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip exact key locks on LV3 (`chunklet.lv3_exact_locks`): two LV3
     /// batch writes exclude each other only when they share a stripe. Default
     /// `off` (hashed, grouped buckets).
@@ -1485,6 +1493,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("raw-split {s}"),
                 None => "raw-split".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::ReclaimParallel { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "reclaim-parallel talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("reclaim-parallel {s}"),
+                None => "reclaim-parallel".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

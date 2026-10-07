@@ -41,6 +41,51 @@ use crate::types::{Lba, VolumeId, BLOCK_SIZE};
 /// coalesce better (less single-block confetti).
 const MAX_RETIRED_RECLAIM_BLOCKS_PER_CYCLE: usize = 1_048_576;
 
+/// Block budget of ONE parallel reclaim pass, per worker. Smaller than the
+/// legacy cycle budget so that a pass (Gate 1 + barrier + Gate 2 + free over
+/// its slice) stays short and the slice cursor rotates often.
+const PARALLEL_RECLAIM_PASS_BLOCKS: usize = 262_144;
+
+/// Poll interval of a parallel reclaim worker that is switched off.
+const PARALLEL_RECLAIM_IDLE: Duration = Duration::from_millis(200);
+
+/// Idle of a parallel reclaim worker whose last pass found less than one
+/// budget of grace-aged blocks (its slice caught up) or freed nothing. A pass
+/// costs O(the slice's retired set), and once caught up that set is mostly the
+/// still-young grace window, so the pass RATE is the CPU: box 2026-10-07 at a
+/// 200 ms idle, ~1 pass/s per worker cost 0.68 CPU each (~27 µs/block). The
+/// grace (`gc.reclaim_grace_secs`, 30 s) dwarfs this idle, and a backlog never
+/// waits on it (a full pass loops at once).
+const PARALLEL_RECLAIM_CAUGHT_UP_IDLE: Duration = Duration::from_secs(3);
+
+/// Who reclaims: the GC cycle (off, the legacy path) or the parallel reclaim
+/// workers (on). Runtime-flippable (IPC `reclaim-parallel on|off`) so the two
+/// can be A/B'd inside one process. Default ON: box 2026-10-07 (one process,
+/// OFF/ON/OFF, 15 min settle + 15 min measure each, fio `--norandommap`)
+/// measured MiB/s +24 %, read latency −26 %, write latency −15 %, free space
+/// 19 → 55 %, pieces per flush unit 3.4 → 1.0, and the LV3 writers' range-lock
+/// convoy gone (3.5 → 0.03 threads waiting) at +6..12 % CPU per GiB.
+///
+/// Why the workers exist: in steady state the write rate settles at the
+/// reclaim rate (box 2026-10-06: write 70-76k LBAs/s vs reclaim 66-80k
+/// blocks/s in every segment, reclaim = GC cycles × the budget above), and the
+/// legacy rate is a constant — one `MAX_RETIRED_RECLAIM_BLOCKS_PER_CYCLE` per
+/// `scan_interval_ms` sleep plus ~11 µs/block of single-thread work. Under ON
+/// the gc-runner stops reclaiming (it keeps the depth gauge) and each worker
+/// reclaims its own slice of the retired shards back to back until the slice
+/// catches up. The free decision is [`GcRunner::reclaim_candidates`] in both
+/// modes. ⚠ The workers never consume the heat map (`gc.heat_reclaim_enabled`
+/// only affects the legacy path); deferral there only skips confirm scans.
+static RECLAIM_PARALLEL: AtomicBool = AtomicBool::new(true);
+
+pub fn reclaim_parallel_enabled() -> bool {
+    RECLAIM_PARALLEL.load(Ordering::Relaxed)
+}
+
+pub fn set_reclaim_parallel_enabled(enabled: bool) {
+    RECLAIM_PARALLEL.store(enabled, Ordering::Relaxed);
+}
+
 /// Free-space percentage at/below which the resident compactor's `urgency`
 /// reaches full and overrides the idle backoff (compact even under foreground
 /// load to keep the device from filling). Above this, pacing is purely
@@ -72,6 +117,9 @@ pub struct GcRunner {
     running: Arc<AtomicBool>,
     config: Arc<ArcSwap<GcConfig>>,
     handle: Option<JoinHandle<()>>,
+    /// `gc.reclaim_workers` parallel reclaim threads; idle unless
+    /// [`reclaim_parallel_enabled`].
+    reclaim_handles: Vec<JoinHandle<()>>,
 }
 
 impl GcRunner {
@@ -166,8 +214,42 @@ impl GcRunner {
     ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let running_clone = running.clone();
+        let reclaim_workers = config.reclaim_workers;
         let config = Arc::new(ArcSwap::from_pointee(config));
         let config_clone = config.clone();
+
+        metrics
+            .gc_reclaim_parallel_workers
+            .store(reclaim_workers as u64, Ordering::Relaxed);
+        let mut reclaim_handles = Vec::with_capacity(reclaim_workers);
+        for worker in 0..reclaim_workers {
+            let metrics = metrics.clone();
+            let meta = meta.clone();
+            let allocator = allocator.clone();
+            let pba_lifecycle = pba_lifecycle.clone();
+            let config = config.clone();
+            let running = running.clone();
+            let handle = thread::Builder::new()
+                .name(format!("gc-reclaim-{worker}"))
+                .spawn(move || {
+                    crate::affinity::bind_current(
+                        crate::affinity::ThreadRole::Background,
+                        2 + worker,
+                    );
+                    Self::reclaim_worker_loop(
+                        worker,
+                        reclaim_workers,
+                        &metrics,
+                        &meta,
+                        &allocator,
+                        &pba_lifecycle,
+                        &config,
+                        &running,
+                    );
+                })
+                .expect("failed to spawn gc reclaim worker");
+            reclaim_handles.push(handle);
+        }
 
         let handle = thread::Builder::new()
             .name("gc-runner".into())
@@ -195,6 +277,121 @@ impl GcRunner {
             running,
             config,
             handle: Some(handle),
+            reclaim_handles,
+        }
+    }
+
+    /// One parallel reclaim worker: owns the retired shards `idx % workers ==
+    /// worker` and reclaims them back to back while [`reclaim_parallel_enabled`]
+    /// and a pass fills its budget; idles otherwise. Each pass resumes at the
+    /// shard where the previous one ran out of budget, so no shard of the slice
+    /// starves behind the low ones.
+    #[allow(clippy::too_many_arguments)]
+    fn reclaim_worker_loop(
+        worker: usize,
+        workers: usize,
+        metrics: &EngineMetrics,
+        meta: &MetaStore,
+        allocator: &SpaceAllocator,
+        pba_lifecycle: &PbaLifecycle,
+        config: &ArcSwap<GcConfig>,
+        running: &AtomicBool,
+    ) {
+        let mut cursor = worker;
+        while running.load(Ordering::Relaxed) {
+            if !reclaim_parallel_enabled() {
+                thread::sleep(PARALLEL_RECLAIM_IDLE);
+                continue;
+            }
+            let grace = Duration::from_secs(config.load().reclaim_grace_secs);
+            let pass = Self::reclaim_worker_pass(
+                worker,
+                workers,
+                cursor,
+                PARALLEL_RECLAIM_PASS_BLOCKS,
+                grace,
+                metrics,
+                meta,
+                allocator,
+                pba_lifecycle,
+                running,
+            );
+            cursor = pass.next_shard;
+            // Caught up, or no progress (a gate read failed or everything was
+            // still referenced): idle instead of spinning on the same slice.
+            // Sliced so a stop or an `off` flip is seen within one poll.
+            if pass.emitted < PARALLEL_RECLAIM_PASS_BLOCKS || pass.reclaimed == 0 {
+                metrics
+                    .gc_reclaim_parallel_idle_passes
+                    .fetch_add(1, Ordering::Relaxed);
+                let until = Instant::now() + PARALLEL_RECLAIM_CAUGHT_UP_IDLE;
+                while Instant::now() < until
+                    && running.load(Ordering::Relaxed)
+                    && reclaim_parallel_enabled()
+                {
+                    thread::sleep(PARALLEL_RECLAIM_IDLE);
+                }
+            }
+        }
+    }
+
+    /// One pass of a parallel reclaim worker over its slice, starting at shard
+    /// `cursor`: select up to `budget` grace-aged blocks, then the shared
+    /// proof-and-free ([`Self::reclaim_candidates`], no heat deferral).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reclaim_worker_pass(
+        worker: usize,
+        workers: usize,
+        cursor: usize,
+        budget: usize,
+        grace: Duration,
+        metrics: &EngineMetrics,
+        meta: &MetaStore,
+        allocator: &SpaceAllocator,
+        pba_lifecycle: &PbaLifecycle,
+        running: &AtomicBool,
+    ) -> ReclaimPass {
+        let started = Instant::now();
+        let (candidates, deferred_blocks, next_shard) = allocator.aged_candidates_sharded(
+            budget,
+            grace,
+            Instant::now(),
+            worker,
+            workers,
+            cursor,
+        );
+        metrics
+            .gc_reclaim_grace_deferred
+            .fetch_add(deferred_blocks, Ordering::Relaxed);
+        let emitted: usize = candidates.iter().map(|e| e.count as usize).sum();
+        let reclaimed = if candidates.is_empty() {
+            0
+        } else {
+            let select_ms = started.elapsed().as_millis();
+            Self::reclaim_candidates(
+                metrics,
+                meta,
+                allocator,
+                pba_lifecycle,
+                candidates,
+                running,
+                None,
+                select_ms,
+            )
+        };
+        metrics
+            .gc_reclaim_parallel_passes
+            .fetch_add(1, Ordering::Relaxed);
+        metrics
+            .gc_reclaim_parallel_blocks
+            .fetch_add(reclaimed as u64, Ordering::Relaxed);
+        metrics
+            .gc_reclaim_parallel_busy_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        ReclaimPass {
+            emitted,
+            reclaimed,
+            next_shard,
         }
     }
 
@@ -281,16 +478,26 @@ impl GcRunner {
             // `reclaim_ms`; kept at debug for regression diagnosis. GC cadence is
             // ~5s+ so even at debug the volume is low.
             let t_reclaim = Instant::now();
-            Self::reclaim_retired_extents(
-                metrics,
-                meta,
-                allocator,
-                pba_lifecycle,
-                MAX_RETIRED_RECLAIM_BLOCKS_PER_CYCLE,
-                running,
-                heat_ctx,
-                Some(Duration::from_secs(cfg.reclaim_grace_secs)),
-            );
+            if reclaim_parallel_enabled()
+                && metrics.gc_reclaim_parallel_workers.load(Ordering::Relaxed) > 0
+            {
+                // The parallel workers own reclaim; keep the backlog gauge
+                // current from here (the legacy path stores it itself).
+                metrics
+                    .gc_retired_blocks_depth
+                    .store(allocator.retired_block_count(), Ordering::Relaxed);
+            } else {
+                Self::reclaim_retired_extents(
+                    metrics,
+                    meta,
+                    allocator,
+                    pba_lifecycle,
+                    MAX_RETIRED_RECLAIM_BLOCKS_PER_CYCLE,
+                    running,
+                    heat_ctx,
+                    Some(Duration::from_secs(cfg.reclaim_grace_secs)),
+                );
+            }
             let reclaim_ms = t_reclaim.elapsed().as_millis();
 
             // Standing background heat-map refresh (observe-only, Stage A):
@@ -808,8 +1015,37 @@ impl GcRunner {
         if candidates.is_empty() {
             return 0;
         }
-        let n_candidates = candidates.len();
         let select_ms = t_select.elapsed().as_millis();
+        Self::reclaim_candidates(
+            metrics,
+            meta,
+            allocator,
+            pba_lifecycle,
+            candidates,
+            running,
+            heat_ctx,
+            select_ms,
+        )
+    }
+
+    /// The proof-and-free half of [`Self::reclaim_retired_extents`]: Gate 1
+    /// (rc==0) → optional heat defer → hazard barrier → Gate 2 (consistent rc
+    /// recheck, or the blockmap scan when rc is not authoritative) → batched
+    /// free. `candidates` must come from `aged_candidates*` (grace-satisfied).
+    /// Shared verbatim by the legacy GC-cycle reclaim and the parallel reclaim
+    /// workers, so the two paths cannot drift apart on the free decision.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reclaim_candidates(
+        metrics: &EngineMetrics,
+        meta: &MetaStore,
+        allocator: &SpaceAllocator,
+        pba_lifecycle: &PbaLifecycle,
+        candidates: Vec<Extent>,
+        running: &AtomicBool,
+        heat_ctx: Option<HeatReclaimCtx<'_>>,
+        select_ms: u128,
+    ) -> usize {
+        let n_candidates = candidates.len();
 
         // Gate 1 (refcount): keep only candidates whose every PBA has rc==0.
         //
@@ -1470,6 +1706,9 @@ impl GcRunner {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        for h in self.reclaim_handles.drain(..) {
+            let _ = h.join();
+        }
     }
 }
 
@@ -1477,6 +1716,17 @@ impl Drop for GcRunner {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Outcome of [`GcRunner::reclaim_worker_pass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReclaimPass {
+    /// Grace-aged blocks selected (≤ the pass budget).
+    pub emitted: usize,
+    /// Blocks the proof-and-free actually freed.
+    pub reclaimed: usize,
+    /// Shard the next pass of this worker starts at.
+    pub next_shard: usize,
 }
 
 /// Context handed to `reclaim_retired_extents` when Stage-B heat consumption is
@@ -2111,6 +2361,80 @@ mod reclaim_consistency_tests {
             metrics.gc_retired_blocks_reclaimed.load(Ordering::Relaxed),
             1
         );
+    }
+
+    /// Parallel reclaim: two workers' passes free disjoint slices of the
+    /// retired set, together everything unreferenced, and — through the same
+    /// proof chain as the GC cycle — never a PBA that still reads rc>0.
+    #[test]
+    fn parallel_worker_passes_free_disjoint_slices_never_a_referenced_pba() {
+        let (_dir, meta) = rc_auth_meta();
+        // Four regions of MIN_REGION_BLOCKS (4096) and some.
+        let allocator = Arc::new(SpaceAllocator::new_with_regions(
+            4 * 4200 * 4096,
+            0,
+            4,
+        ));
+        assert!(allocator.region_count() > 1, "test needs a sharded allocator");
+        let metrics = Arc::new(EngineMetrics::default());
+        let candidate = CandidateCache::new(1, 1);
+        let lifecycle = PbaLifecycle::new(allocator.clone(), candidate, metrics.clone());
+
+        // Fill the device, then retire every 97th PBA: non-adjacent, spread
+        // over every region. One of them stays referenced (rc=1).
+        let mut all = Vec::new();
+        while let Ok(pba) = allocator.allocate_one() {
+            all.push(pba);
+        }
+        let retired: Vec<Pba> = all.iter().copied().step_by(97).collect();
+        assert!(retired.len() > 100);
+        let referenced = retired[retired.len() / 2];
+        meta.set_refcount(referenced, 1).unwrap();
+        for &pba in &retired {
+            assert!(allocator.retire_one(pba).unwrap() > 0);
+        }
+
+        let running = AtomicBool::new(true);
+        let grace = std::time::Duration::ZERO;
+        let mut freed_by: Vec<Vec<Pba>> = Vec::new();
+        for worker in 0..2 {
+            let before: Vec<Pba> = retired
+                .iter()
+                .copied()
+                .filter(|&p| allocator.is_free(p))
+                .collect();
+            let pass = GcRunner::reclaim_worker_pass(
+                worker,
+                2,
+                worker,
+                usize::MAX,
+                grace,
+                &metrics,
+                &meta,
+                &allocator,
+                &lifecycle,
+                &running,
+            );
+            let now_free: Vec<Pba> = retired
+                .iter()
+                .copied()
+                .filter(|&p| allocator.is_free(p) && !before.contains(&p))
+                .collect();
+            assert_eq!(pass.reclaimed, now_free.len());
+            assert!(!now_free.is_empty(), "worker {worker} owns retired blocks");
+            freed_by.push(now_free);
+        }
+        // Disjoint, and together every unreferenced retired PBA.
+        assert!(freed_by[0].iter().all(|p| !freed_by[1].contains(p)));
+        let total: usize = freed_by.iter().map(Vec::len).sum();
+        assert_eq!(total, retired.len() - 1);
+        assert!(allocator.is_retired(referenced));
+        assert!(!allocator.is_free(referenced), "rc>0 PBA must never be freed");
+        assert_eq!(
+            metrics.gc_reclaim_parallel_blocks.load(Ordering::Relaxed),
+            total as u64
+        );
+        assert_eq!(metrics.gc_reclaim_parallel_passes.load(Ordering::Relaxed), 2);
     }
 
     /// A retired extent whose every PBA reads rc==0 consistently is freed even

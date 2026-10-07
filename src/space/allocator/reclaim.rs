@@ -468,73 +468,150 @@ impl SpaceAllocator {
         if limit_blocks == 0 {
             return (Vec::new(), 0);
         }
-        let layout = self.retired_layout();
         let mut out = Vec::new();
         let mut emitted: usize = 0;
         let mut deferred_blocks: u64 = 0;
         for idx in 0..self.retired.count() {
-            // Pass 1 — prune this shard's age log, slice by slice.
-            let mut cursor = layout.start(idx);
-            loop {
-                let mut shard = self.lock_retired_shard(RetiredLockSite::AgedCandidates, idx);
-                let mut expired: Vec<u64> = Vec::new();
-                let mut last: Option<u64> = None;
-                let mut seen = 0usize;
-                for (&start, run) in shard.age.range(cursor..) {
-                    if now.duration_since(run.retired_at) >= grace {
-                        expired.push(start);
-                    } else {
-                        deferred_blocks += u64::from(run.count);
-                    }
-                    last = Some(start);
-                    seen += 1;
-                    if seen >= AGED_SCAN_SLICE {
-                        break;
-                    }
-                }
-                shard.charge_items(seen as u64);
-                for start in expired {
-                    shard.age.remove(&start);
-                }
-                match last {
-                    Some(start) if seen >= AGED_SCAN_SLICE => cursor = start + 1,
-                    _ => break,
-                }
-            }
-
-            // Pass 2 — emit aged sub-ranges until the block budget is spent.
-            let mut cursor = layout.start(idx);
-            while emitted < limit_blocks {
-                let shard = self.lock_retired_shard(RetiredLockSite::AgedCandidates, idx);
-                let mut seen = 0usize;
-                let mut next: Option<u64> = None;
-                for ext in shard.set.range(Extent::single(Pba(cursor))..) {
-                    if emitted >= limit_blocks || seen >= AGED_SCAN_SLICE {
-                        break;
-                    }
-                    for aged in Self::aged_subranges(&shard.age, *ext) {
-                        if emitted >= limit_blocks {
-                            break;
-                        }
-                        let take = (aged.count as usize).min(limit_blocks - emitted);
-                        if take == 0 {
-                            continue;
-                        }
-                        out.push(Extent::new(aged.start, take as u32));
-                        emitted += take;
-                    }
-                    next = Some(ext.end_pba().0);
-                    seen += 1;
-                }
-                shard.charge_items(seen as u64);
-                match next {
-                    // Only re-acquire if the slice cap (not the budget) stopped us.
-                    Some(end) if seen >= AGED_SCAN_SLICE && emitted < limit_blocks => cursor = end,
-                    _ => break,
-                }
-            }
+            deferred_blocks += self.prune_aged_shard(idx, grace, now);
+            self.emit_aged_shard(idx, limit_blocks, &mut out, &mut emitted);
         }
         (out, deferred_blocks)
+    }
+
+    /// [`Self::aged_candidates`] over ONE worker's slice of the retired shards
+    /// (`idx % workers == worker`), visited in rotation from `start_shard`.
+    ///
+    /// The unsliced walk always starts at shard 0, so whenever the budget runs
+    /// out before the last shard the high shards wait for a cycle that leaves
+    /// budget over — with reclaim running at or below the retire rate, that
+    /// cycle never comes. Here the walk resumes where the previous pass ran out
+    /// of budget, so every shard of the slice is reached within
+    /// `ceil(slice backlog / budget)` passes.
+    ///
+    /// Slices of different workers are disjoint, and a retired shard covers
+    /// exactly one allocator region (shared layout), so two workers never emit
+    /// the same block and never take the same shard or region lock.
+    ///
+    /// Returns `(candidates, deferred_blocks, next_start)`: `next_start` is the
+    /// shard that exhausted the budget (resume there — it may hold more), or
+    /// `start_shard` again when the whole slice fit.
+    pub fn aged_candidates_sharded(
+        &self,
+        limit_blocks: usize,
+        grace: Duration,
+        now: Instant,
+        worker: usize,
+        workers: usize,
+        start_shard: usize,
+    ) -> (Vec<Extent>, u64, usize) {
+        let count = self.retired.count();
+        let workers = workers.max(1);
+        let mut out = Vec::new();
+        let mut emitted: usize = 0;
+        let mut deferred_blocks: u64 = 0;
+        let mut next_start = start_shard;
+        if limit_blocks == 0 || count == 0 || worker >= workers {
+            return (out, 0, start_shard);
+        }
+        let start = start_shard % count;
+        for step in 0..count {
+            let idx = (start + step) % count;
+            if idx % workers != worker {
+                continue;
+            }
+            // Prune every shard of the slice, even after the budget is spent,
+            // so `deferred_blocks` stays a true total for the slice.
+            deferred_blocks += self.prune_aged_shard(idx, grace, now);
+            if emitted >= limit_blocks {
+                continue;
+            }
+            self.emit_aged_shard(idx, limit_blocks, &mut out, &mut emitted);
+            if emitted >= limit_blocks {
+                next_start = idx;
+            }
+        }
+        (out, deferred_blocks, next_start)
+    }
+
+    /// Pass 1 of [`Self::aged_candidates`] for one shard: drop age-log entries
+    /// that have settled for `>= grace`, slice by slice, and return the
+    /// still-young block total. Must run before [`Self::emit_aged_shard`] on
+    /// the same shard: the emit treats every PRESENT age entry as young.
+    /// Skipping it is safe (it only delays reclaim), never early.
+    fn prune_aged_shard(&self, idx: usize, grace: Duration, now: Instant) -> u64 {
+        let layout = self.retired_layout();
+        let mut deferred_blocks: u64 = 0;
+        let mut cursor = layout.start(idx);
+        loop {
+            let mut shard = self.lock_retired_shard(RetiredLockSite::AgedCandidates, idx);
+            let mut expired: Vec<u64> = Vec::new();
+            let mut last: Option<u64> = None;
+            let mut seen = 0usize;
+            for (&start, run) in shard.age.range(cursor..) {
+                if now.duration_since(run.retired_at) >= grace {
+                    expired.push(start);
+                } else {
+                    deferred_blocks += u64::from(run.count);
+                }
+                last = Some(start);
+                seen += 1;
+                if seen >= AGED_SCAN_SLICE {
+                    break;
+                }
+            }
+            shard.charge_items(seen as u64);
+            for start in expired {
+                shard.age.remove(&start);
+            }
+            match last {
+                Some(start) if seen >= AGED_SCAN_SLICE => cursor = start + 1,
+                _ => break,
+            }
+        }
+        deferred_blocks
+    }
+
+    /// Pass 2 of [`Self::aged_candidates`] for one shard: append its aged
+    /// sub-ranges to `out` until `emitted` (the blocks already in `out`)
+    /// reaches `limit_blocks`.
+    fn emit_aged_shard(
+        &self,
+        idx: usize,
+        limit_blocks: usize,
+        out: &mut Vec<Extent>,
+        emitted: &mut usize,
+    ) {
+        let layout = self.retired_layout();
+        let mut cursor = layout.start(idx);
+        while *emitted < limit_blocks {
+            let shard = self.lock_retired_shard(RetiredLockSite::AgedCandidates, idx);
+            let mut seen = 0usize;
+            let mut next: Option<u64> = None;
+            for ext in shard.set.range(Extent::single(Pba(cursor))..) {
+                if *emitted >= limit_blocks || seen >= AGED_SCAN_SLICE {
+                    break;
+                }
+                for aged in Self::aged_subranges(&shard.age, *ext) {
+                    if *emitted >= limit_blocks {
+                        break;
+                    }
+                    let take = (aged.count as usize).min(limit_blocks - *emitted);
+                    if take == 0 {
+                        continue;
+                    }
+                    out.push(Extent::new(aged.start, take as u32));
+                    *emitted += take;
+                }
+                next = Some(ext.end_pba().0);
+                seen += 1;
+            }
+            shard.charge_items(seen as u64);
+            match next {
+                // Only re-acquire if the slice cap (not the budget) stopped us.
+                Some(end) if seen >= AGED_SCAN_SLICE && *emitted < limit_blocks => cursor = end,
+                _ => break,
+            }
+        }
     }
 
     /// Sub-ranges of coalesced retired extent `ext` NOT covered by any young

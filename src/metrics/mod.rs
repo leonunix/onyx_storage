@@ -1131,6 +1131,19 @@ pub struct EngineMetrics {
     pub gc_reclaim_grace_deferred: AtomicU64,
     pub gc_reclaim_rc_rejected: AtomicU64,
     pub gc_retired_blocks_depth: AtomicU64,
+    /// Parallel reclaim workers (`gc.reclaim_workers`, IPC `reclaim-parallel`).
+    /// `gc_reclaim_parallel_workers` is a gauge of the workers spawned (0 = the
+    /// legacy GC-cycle reclaim is the only path). The counters move ONLY while
+    /// the workers are switched on, which is the A/B self-proof: `passes` =
+    /// candidate passes run, `idle_passes` = passes that found less than one
+    /// budget (the slice caught up; the worker then idles), `blocks` = blocks
+    /// they freed (also counted in `gc_retired_blocks_reclaimed`), `busy_ns` =
+    /// wall time inside passes summed over workers.
+    pub gc_reclaim_parallel_workers: AtomicU64,
+    pub gc_reclaim_parallel_passes: AtomicU64,
+    pub gc_reclaim_parallel_idle_passes: AtomicU64,
+    pub gc_reclaim_parallel_blocks: AtomicU64,
+    pub gc_reclaim_parallel_busy_ns: AtomicU64,
     /// Adaptive reclaim heat map (observe-only, Stage A). `heat_refresh_cycles`
     /// = GC cycles that ran a heat-refresh step; `heat_refresh_lbas_scanned` =
     /// live blockmap entries walked (≈ budget × cycles, the "no silent

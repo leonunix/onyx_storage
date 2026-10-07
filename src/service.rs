@@ -487,6 +487,10 @@ impl ServiceController {
             );
         }
 
+        if old_config.gc.reclaim_workers != new_config.gc.reclaim_workers {
+            tracing::warn!("gc.reclaim_workers changed — requires restart to take effect");
+        }
+
         {
             let guard = self.engine.load();
             let opt: &Option<OnyxEngine> = &guard;
@@ -901,6 +905,60 @@ impl ServiceController {
                     let msg = format!(
                         "{}\nok\n",
                         if pt::raw_split_enabled() { "on" } else { "off" }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // Who reclaims the retired set: the GC cycle (off) or the parallel
+                // reclaim workers (on). The reply's counters are the self-proof:
+                // `passes`/`blocks` move only under `on`.
+                "reclaim-parallel" => {
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let Some(engine) = opt.as_ref() else {
+                        let _ = stream
+                            .write_all(b"error: reclaim-parallel needs a started engine\n");
+                        let _ = stream.flush();
+                        continue;
+                    };
+                    let workers = engine.metrics_snapshot().gc_reclaim_parallel_workers;
+                    if let Some(arg) = parts.get(1) {
+                        let want = match *arg {
+                            "on" | "true" | "1" => true,
+                            "off" | "false" | "0" => false,
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: reclaim-parallel [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        };
+                        if want && workers == 0 {
+                            let _ = stream.write_all(
+                                b"error: no reclaim workers (gc.reclaim_workers = 0)\n",
+                            );
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        crate::gc::runner::set_reclaim_parallel_enabled(want);
+                        tracing::info!(parallel = want, workers, "retired-set reclaim switched");
+                    }
+                    let m = engine.metrics_snapshot();
+                    let msg = format!(
+                        "workers={} passes={} idle_passes={} blocks={} busy_ns={} retired_in={} retired_reclaimed={} retired_depth={}\n{}\nok\n",
+                        m.gc_reclaim_parallel_workers,
+                        m.gc_reclaim_parallel_passes,
+                        m.gc_reclaim_parallel_idle_passes,
+                        m.gc_reclaim_parallel_blocks,
+                        m.gc_reclaim_parallel_busy_ns,
+                        m.pba_blocks_retired,
+                        m.gc_retired_blocks_reclaimed,
+                        m.gc_retired_blocks_depth,
+                        if crate::gc::runner::reclaim_parallel_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
                     );
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();

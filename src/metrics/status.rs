@@ -2042,6 +2042,16 @@ impl EngineStatusSnapshot {
         );
         let _ = writeln!(
             out,
+            "gc_reclaim_parallel: enabled={} workers={} passes={} idle_passes={} blocks={} busy_ns={}",
+            u8::from(crate::gc::runner::reclaim_parallel_enabled()),
+            self.metrics.gc_reclaim_parallel_workers,
+            self.metrics.gc_reclaim_parallel_passes,
+            self.metrics.gc_reclaim_parallel_idle_passes,
+            self.metrics.gc_reclaim_parallel_blocks,
+            self.metrics.gc_reclaim_parallel_busy_ns,
+        );
+        let _ = writeln!(
+            out,
             "defrag: mode={} targets={} target_blocks={} quarantine_free={} reserve={} completed={} cancelled={} stale={} cycles={} laps={} retired_windows={} scan_timeboxed={} scan_lock_skip={} walk_skip={} ring_full_aborts={} classified={} clusters_ok={} clusters_rej={} candidates={} selected={} reappended={} dedup_rejected={} stripe_starved_batches={} group_aligned={} group_unaligned={} group_short={} group_fallback_units={} group_unused_blocks={} raw_split_units={} raw_split_pieces={}",
             self.metrics.gc_defrag_mode_active,
             self.metrics.gc_defrag_targets_active,

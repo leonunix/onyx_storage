@@ -942,6 +942,103 @@ fn aged_candidates_resumes_across_slices() {
     );
 }
 
+/// `aged_candidates_sharded` gives each worker exactly the shards
+/// `idx % workers == worker`, and starts its walk at `start_shard` instead of
+/// shard 0 — the fairness half of the parallel reclaim: with the budget spent
+/// before the last shard, the legacy walk serves the low shards every cycle
+/// and the high ones never.
+#[test]
+fn aged_candidates_sharded_partitions_and_rotates() {
+    const GRACE: Duration = Duration::from_secs(10);
+    // Enough blocks for four regions of at least MIN_REGION_BLOCKS each.
+    let n = 9_000u64;
+    let young_every = 7u64;
+    let dev = (2 * n + RESERVED_BLOCKS + 64) * BLOCK_SIZE as u64;
+    let a = SpaceAllocator::new_with_exact_regions(dev, 0, 4);
+    assert!(a.retired.count() > 2, "test needs several retired shards");
+    let base = Instant::now();
+    let now = base + Duration::from_secs(100);
+    let layout = a.retired_layout();
+    let mut aged_by_shard: Vec<Vec<u64>> = vec![Vec::new(); a.retired.count()];
+    let mut young = 0u64;
+    {
+        let mut shards = a.lock_all_retired(RetiredLockSite::Setup);
+        for i in 0..n {
+            let pba = RESERVED_BLOCKS + 2 * i; // stride 2 → n separate extents
+            let idx = layout.of(pba);
+            let shard = &mut shards[idx];
+            shard.set.insert(Extent::single(Pba(pba)));
+            let is_young = i % young_every == 0;
+            shard.age.insert(
+                pba,
+                RetiredRun {
+                    count: 1,
+                    retired_at: if is_young { now } else { base },
+                },
+            );
+            if is_young {
+                young += 1;
+            } else {
+                aged_by_shard[idx].push(pba);
+            }
+        }
+    }
+    a.allocated_blocks.store(2 * n, Ordering::Relaxed);
+    a.retired_blocks.store(n, Ordering::Relaxed);
+
+    // Partition: three workers over the shards, unlimited budget. Every aged
+    // block comes out of exactly the worker owning its shard; the deferred
+    // totals add up to the young population.
+    let workers = 3;
+    let mut seen: Vec<u64> = Vec::new();
+    let mut deferred_total = 0u64;
+    for worker in 0..workers {
+        let (cands, deferred, next) =
+            a.aged_candidates_sharded(usize::MAX, GRACE, now, worker, workers, 0);
+        assert_eq!(next, 0, "a slice that fits whole resumes where it started");
+        deferred_total += deferred;
+        let got = blocks_of(&cands);
+        let want: Vec<u64> = {
+            let mut w: Vec<u64> = (0..a.retired.count())
+                .filter(|idx| idx % workers == worker)
+                .flat_map(|idx| aged_by_shard[idx].iter().copied())
+                .collect();
+            w.sort_unstable();
+            w
+        };
+        assert_eq!(got, want, "worker {worker} emitted outside its slice");
+        seen.extend(got);
+    }
+    seen.sort_unstable();
+    let mut all_aged: Vec<u64> = aged_by_shard.iter().flatten().copied().collect();
+    all_aged.sort_unstable();
+    assert_eq!(seen, all_aged, "the slices together must cover every aged block once");
+    assert_eq!(deferred_total, young);
+
+    // Rotation: one worker owning every shard, started at shard 2 with a budget
+    // smaller than shard 2's aged population. The walk must begin at shard 2 —
+    // not at shard 0 as the legacy walk does — and report shard 2 as the place
+    // to resume, because it still holds more.
+    let budget = 10;
+    assert!(aged_by_shard[2].len() > budget);
+    let (cands, _, next) = a.aged_candidates_sharded(budget, GRACE, now, 0, 1, 2);
+    assert_eq!(blocks_of(&cands), aged_by_shard[2][..budget].to_vec());
+    assert_eq!(next, 2);
+    let (legacy, _) = a.aged_candidates(budget, GRACE, now);
+    assert_eq!(blocks_of(&legacy), aged_by_shard[0][..budget].to_vec());
+
+    // Wrap-around: starting at the last shard with a budget of that shard plus
+    // a few blocks continues at shard 0, and resumes at shard 0.
+    let last = a.retired.count() - 1;
+    let budget = aged_by_shard[last].len() + 3;
+    let (cands, _, next) = a.aged_candidates_sharded(budget, GRACE, now, 0, 1, last);
+    let mut want = aged_by_shard[last].clone();
+    want.extend_from_slice(&aged_by_shard[0][..3]);
+    want.sort_unstable();
+    assert_eq!(blocks_of(&cands), want);
+    assert_eq!(next, 0);
+}
+
 /// Multi-block first-fit over the sharded set, against an oracle that scans
 /// every region's runs in address order.
 ///
