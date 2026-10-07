@@ -39,7 +39,17 @@ WATCH_BY_KNOB = {
     # (same_group_ns, alias_ns) stop moving and only exact_wait_ns moves. Judge:
     # LV3 lockthr, lv3 ms vs r6 ms, then write latency and MiB/s.
     "lv3-exact-locks": "lv3-batch-exec-",
+    # Self-proof is the knob reply (passes/s and blocks/s move only under ON);
+    # the judge is the regime table (free%, strp%, pc/unit, reclaim ≥ retire),
+    # then MiB/s and latency. ⛔ A regime change: segments must be long.
+    "reclaim-parallel": "gc-reclaim-",
 }
+
+
+# Knobs whose arms are proven by their reply counters (or the flush table), not
+# by a thread class's sched_yield rate.
+REPLY_PROOF_KNOBS = {"raw-split", "durable-self-arm", "lv3-unlocked-reads",
+                     "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel"}
 
 
 def read_status(path):
@@ -79,6 +89,19 @@ def read_status(path):
                 m = re.search(rf"\b{key}=(\d+)", line)
                 if m:
                     out[f"r6_{key}"] = int(m.group(1))
+        elif line.startswith("allocator_free_blocks:"):
+            m = re.search(r"(\d+)/(\d+)", line)
+            if m:
+                out["free_blocks"], out["total_blocks"] = int(m.group(1)), int(m.group(2))
+        elif line.startswith("allocator_contiguity:"):
+            m = re.search(r"\bstripe_capable=(\d+)/(\d+)", line)
+            if m:
+                out["stripe_capable"], out["stripe_free"] = int(m.group(1)), int(m.group(2))
+        elif line.startswith("gc:"):
+            for key in ("cycles", "retired_in", "retired_reclaimed", "retired_depth"):
+                m = re.search(rf"\b{key}=(\d+)", line)
+                if m:
+                    out[f"gc_{key}"] = int(m.group(1))
         elif line.startswith("chunklet_lock_contention:"):
             kv = dict(re.findall(r"(\w+)=(\S+)", line))
             tag = f"lc_{kv.get('role')}_{kv.get('table')}"
@@ -200,6 +223,16 @@ def main():
                 for key in ("same_group_ns", "alias_ns", "reader_ns", "exact_wait_ns")
             ) / 1e9 / wall,
             "meta_alias_thr": (delta("lc_meta_range_alias_ns") + delta("lc_meta_stripe_alias_ns")) / 1e9 / wall,
+            # Regime: the allocator's free space at the END of the segment and
+            # the retire/reclaim balance over it (`reclaim-parallel`'s judge).
+            "free_pct": 100 * end["free_blocks"] / end["total_blocks"] if end.get("total_blocks") else None,
+            "stripe_pct": 100 * end["stripe_capable"] / end["stripe_free"] if end.get("stripe_free") else None,
+            "retire_s": delta("gc_retired_in") / wall,
+            "reclaim_s": delta("gc_retired_reclaimed") / wall,
+            "depth_m": end["gc_retired_depth"] / 1e6 if "gc_retired_depth" in end else None,
+            "gc_cyc_min": 60 * delta("gc_cycles") / wall,
+            "iops": (delta("ops_read") + delta("ops_write")) / wall,
+            "rd_kib_op": delta("bytes_read") / delta("ops_read") / 1024 if delta("ops_read") else None,
         })
 
     if not rows:
@@ -243,6 +276,23 @@ def main():
               f"{fmt(r['lv3_ms'], '7.1f')} {fmt(r['r6_ms'], '6.1f')} {r['lv3_grp_thr']:>8.2f} "
               f"{r['lv3_exact_thr']:>6.2f} {r['lv3_lock_thr']:>8.2f} {r['meta_alias_thr']:>7.2f}")
 
+    # Regime and reclaim balance. In steady state the write rate settles at the
+    # reclaim rate (memory `reclaim_rate_is_the_steady_state_governor`); free%,
+    # stripe% and pieces/unit say which regime the segment ended in.
+    print(f"\n{'seg':>4} {'knob':>4} {'free%':>6} {'strp%':>6} {'pc/unit':>7} {'retire/s':>9} {'reclaim/s':>9} "
+          f"{'depthM':>7} {'gc/min':>6} {'CPU/GiB':>7} {'IOPS':>8} {'rdKiB/op':>8}")
+    for r in rows:
+        pcu = r["written_s"] / r["units_s"] if r["units_s"] else None
+        cpu_gib = r["eng_cpu"] / (r["mibs"] / 1024) if r["eng_cpu"] is not None and r["mibs"] else None
+        print(f"{r['seg']:>4} {r['knob']:>4} {fmt(r['free_pct'], '6.1f')} {fmt(r['stripe_pct'], '6.1f')} "
+              f"{fmt(pcu, '7.2f')} {r['retire_s']:>9,.0f} {r['reclaim_s']:>9,.0f} {fmt(r['depth_m'], '7.1f')} "
+              f"{r['gc_cyc_min']:>6.2f} {fmt(cpu_gib, '7.1f')} {r['iops']:>8,.0f} {fmt(r['rd_kib_op'], '8.2f')}")
+    sizes = [r["rd_kib_op"] for r in rows if r["rd_kib_op"]]
+    if sizes and (max(sizes) - min(sizes)) / min(sizes) > 0.05:
+        print(f"⚠ read KiB/op moved {min(sizes):.2f}..{max(sizes):.2f} across segments — the IO size "
+              "distribution is not stationary (fio random map without --norandommap?): MiB/s and IOPS "
+              "are confounded; compare latency at equal size, or rerun.")
+
     # Knobs whose reply carries counters (`k=v` on its first line): their
     # per-second deltas are a self-proof that does not depend on yields.
     counter_rows = []
@@ -265,7 +315,9 @@ def main():
     # Self-proof: ON must take coalesce's yields to (near) zero, OFF must not.
     on = [r["coal_s"] for r in rows if r["knob"] == "on" and r["coal_s"] is not None]
     off = [r["coal_s"] for r in rows if r["knob"] == "off" and r["coal_s"] is not None]
-    if not on or not off:
+    if knob_name in REPLY_PROOF_KNOBS:
+        print(f"\n(self-proof for {knob_name} is the knob-reply counter table above, not yields)")
+    elif not on or not off:
         print("\n⛔ SELF-PROOF MISSING: no per-thread yield counts — nothing below is attributable.")
     elif max(on) >= 0.5 * min(off):
         print(f"\n⛔ SELF-PROOF FAILED: {WATCH} yields ON {max(on):,.0f}/s vs OFF {min(off):,.0f}/s — "
@@ -290,6 +342,7 @@ def main():
         ("rd_us", "read lat us", "lower"),
         ("wr_us", "write lat us", "lower"),
         ("mibs", "MiB/s", "higher"),
+        ("iops", "IOPS", "higher"),
         ("write_mibs", "write MiB/s", "higher"),
         ("lv3_grp_thr", "LV3 grp thr", "lower"),
         ("lv3_lock_thr", "LV3 lock thr", "lower"),

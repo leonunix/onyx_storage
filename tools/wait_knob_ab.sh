@@ -55,6 +55,16 @@
 #                      reply: under ON the hashed range/stripe waits stop moving
 #                      and only exact waits move. Judge: the report's LV3 table
 #                      (lockthr, lv3 ms vs r6 ms), then write latency, MiB/s.
+#   reclaim-parallel   the retired set is reclaimed by `gc.reclaim_workers`
+#                      threads, each over its own slice of shards, back to back
+#                      until caught up, instead of one 1,048,576-block batch per
+#                      GC cycle (5 s sleep + single-thread work). Default ON
+#                      (2026-10-07: MiB/s +24 %, read lat −26 %, write −15 %).
+#                      Self-proof is the knob reply: passes/s and blocks/s move
+#                      only under ON. ⛔ It changes the REGIME (free space,
+#                      fragmentation), whose time constant is tens of minutes:
+#                      run `ATTACH=1 SEGMENTS="B1 A1 B2" SETTLE=600 MEASURE=900`
+#                      or longer, and judge on the report's regime table.
 #   raw-split          an uncompressed unit no free run can hold whole is split
 #                      into one-block units instead of failing its allocation
 #                      (SpaceExhausted) and retrying. Self-proof is the report's
@@ -95,7 +105,13 @@ JOBS=${JOBS:-16}
 DEPTH=${DEPTH:-16}
 SEGMENTS=${SEGMENTS:-"A1 B1 A2 B2 A3 B3"}
 ATTACH=${ATTACH:-0}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks}
+# ⛔ `--norandommap` by default. Without it fio keeps a per-job random map and
+# TRIMS each IO to the still-unwritten blocks at its offset, so the mean IO size
+# slides as the map fills (2026-10-07 rp1: read 17.75 → 11.28 KiB/op over 57 min,
+# with partial resets) — every MiB/s or IOPS comparison between segments far
+# apart in fio time is confounded by it. FIO_EXTRA="" restores the old shape.
+FIO_EXTRA=${FIO_EXTRA---norandommap}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -177,11 +193,19 @@ for want in off on; do
     fi
 done
 echo "self-proof ok: $KNOB moves both ways" >>"$OUT/plan"
+# ⛔ The proof ends on `on`. Burn on the SHIPPED value: for a default-off knob
+# the burn would otherwise run the arm under test (2026-10-07, reclaim-parallel:
+# the workers reclaimed through the first 7 min of the burn).
+got=$("$B" -c "$CFG" $KNOB "$SHIPPED" 2>/dev/null | tail -1)
+if [ "$got" != "$SHIPPED" ]; then
+    echo "FAIL: could not restore $KNOB to '$SHIPPED' before the burn (echoed '$got')" >&2
+    exit 2
+fi
 
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)
@@ -197,10 +221,10 @@ RUNTIME=$((BURN + NSEG * (SETTLE + MEASURE + 60) + 300))
 fio --name=onyx-waitab --filename="$UBLK" --direct=1 --ioengine=io_uring \
     --rw=randrw --rwmixread="$RWMIX" --bsrange=4k-32k --iodepth="$DEPTH" \
     --numjobs="$JOBS" --runtime="$RUNTIME" --time_based --group_reporting \
-    --refill_buffers --write_bw_log="$OUT/bw" --log_avg_msec=5000 \
+    --refill_buffers $FIO_EXTRA --write_bw_log="$OUT/bw" --log_avg_msec=5000 \
     >"$OUT/fio.log" 2>&1 </dev/null &
 FIOPID=$!
-echo "fio pid $FIOPID ublk=$UBLK runtime ${RUNTIME}s segments: $SEGMENTS" >>"$OUT/plan"
+echo "fio pid $FIOPID ublk=$UBLK runtime ${RUNTIME}s segments: $SEGMENTS extra: '$FIO_EXTRA'" >>"$OUT/plan"
 
 # Engine CPU ticks (utime + stime), fields 14/15 of /proc/<pid>/stat. The comm
 # field has no spaces here, so plain field numbering holds.
