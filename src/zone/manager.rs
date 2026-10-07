@@ -697,26 +697,35 @@ impl ZoneManager {
         }
 
         let pinned_units = if let (Some(hazards), Some(ord)) = (hazards.as_ref(), lookup_ord) {
-            let mut pinned = Vec::with_capacity(mapped_units.len());
-            let mut stale_mapping_seen = false;
-            for (slot, mapping) in mapped_units {
-                let lba = start_lba.0 + slot as u64;
-                let guard = hazards.pin_many(mapping.physical_pbas(BLOCK_SIZE));
-                if self.meta.get_mapping_ord(ord, Lba(lba))? == Some(mapping) {
-                    pinned.push(PinnedMapping {
-                        slot,
-                        mapping,
-                        hazard_guard: Some(guard),
-                    });
-                } else {
-                    stale_mapping_seen = true;
-                    break;
-                }
+            // Pin every PBA first, then re-check every mapping in ONE batched
+            // lookup: each pin still happens before its own re-check, which is
+            // all the hazard protocol needs. A point get per LBA paid metadb's
+            // epoch pin, volume lookup, read-view acquire and a tree walk each
+            // time; the batch pays them once and walks a contiguous read's
+            // leaf once.
+            let mut guards = Vec::with_capacity(mapped_units.len());
+            let mut lbas = Vec::with_capacity(mapped_units.len());
+            for (slot, mapping) in &mapped_units {
+                guards.push(hazards.pin_many(mapping.physical_pbas(BLOCK_SIZE)));
+                lbas.push(start_lba.0 + *slot as u64);
             }
-            if stale_mapping_seen {
+            let current = self.meta.multi_get_mappings_raw_ord(ord, &lbas)?;
+            if current
+                .iter()
+                .zip(&mapped_units)
+                .any(|(now, (_, mapping))| now.as_ref() != Some(mapping))
+            {
                 return Ok(ReadBatchOutcome::Retry(ord));
             }
-            pinned
+            mapped_units
+                .into_iter()
+                .zip(guards)
+                .map(|((slot, mapping), guard)| PinnedMapping {
+                    slot,
+                    mapping,
+                    hazard_guard: Some(guard),
+                })
+                .collect::<Vec<_>>()
         } else {
             mapped_units
                 .into_iter()
