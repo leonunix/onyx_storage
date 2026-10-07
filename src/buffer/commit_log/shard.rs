@@ -1592,21 +1592,21 @@ impl BufferShard {
             let (candidates, newest_pending): (Vec<u64>, Option<u64>) = {
                 use std::ops::Bound::{Excluded, Included, Unbounded};
 
+                // Sized up front: a BTree range reports a lower size bound of
+                // 0, so `collect` grew the Vec by doubling — ~7 reallocs per
+                // chunk, all inside the ring lock appends also take.
+                let mut candidates = Vec::with_capacity(scan_limit);
                 let ring = self.ring.lock();
-                let candidates = match after {
-                    Some(seq) => ring
-                        .pending_seqs
-                        .range((Excluded(seq), Included(synced)))
-                        .take(scan_limit)
-                        .copied()
-                        .collect(),
-                    None => ring
-                        .pending_seqs
-                        .range((Unbounded, Included(synced)))
-                        .take(scan_limit)
-                        .copied()
-                        .collect(),
+                let lower = match after {
+                    Some(seq) => Excluded(seq),
+                    None => Unbounded,
                 };
+                candidates.extend(
+                    ring.pending_seqs
+                        .range((lower, Included(synced)))
+                        .take(scan_limit)
+                        .copied(),
+                );
                 // Sampled inside the lock hold we are already paying for, once
                 // per walk. The newest pending seq is the newest append that has
                 // not been flushed, so `newest - synced` is the LV2 durability
