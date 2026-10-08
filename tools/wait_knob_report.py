@@ -180,6 +180,74 @@ def read_yield_threads(path):
     return out
 
 
+# fio's latency histogram layout (stat.h, fio 3.x): 29 groups x 64 bins.
+FIO_PLAT_BITS, FIO_PLAT_VAL = 6, 64
+
+
+def plat_idx_to_val(idx):
+    """fio's `plat_idx_to_val`: the mean value (ns) of histogram bin `idx`."""
+    if idx < (FIO_PLAT_VAL << 1):
+        return idx
+    error_bits = (idx >> FIO_PLAT_BITS) - 1
+    base = 1 << (error_bits + FIO_PLAT_BITS)
+    k = idx % FIO_PLAT_VAL
+    return base + (k + 0.5) * (1 << error_bits)
+
+
+def read_fio_logs(run):
+    """`(lat, hist)` from the harness's fio logs, per (job, interval end ms, ddir):
+    lat = interval-mean total latency (ns, `lat_lat.N.log`), hist = that
+    interval's clat histogram counts (`hist_clat_hist.N.log`, per interval,
+    not cumulative). Empty when the run predates the logs."""
+    lat, hist = {}, {}
+    for name in os.listdir(run):
+        m = re.fullmatch(r"lat_lat\.(\d+)\.log", name)
+        if m:
+            for line in open(os.path.join(run, name)):
+                f = line.split(",")
+                if len(f) >= 3:
+                    lat[(m.group(1), int(f[0]), int(f[2]))] = int(f[1])
+        m = re.fullmatch(r"hist_clat_hist\.(\d+)\.log", name)
+        if m:
+            for line in open(os.path.join(run, name)):
+                f = line.split(",")
+                if len(f) > 3:
+                    hist[(m.group(1), int(f[0]), int(f[1]))] = [int(x) for x in f[3:]]
+    return lat, hist
+
+
+def fio_e2e(lat, hist, lo_ms, hi_ms, interval_ms=5000):
+    """Host-side latency over fio-relative `[lo_ms, hi_ms]`, from the 5 s
+    intervals that lie wholly inside it: per direction (0 read, 1 write) the
+    sample-weighted mean of the interval means and the clat p50/p99/p99.9."""
+    out = {}
+    for ddir, tag in ((0, "rd"), (1, "wr")):
+        bins = None
+        wsum = wn = 0
+        for (job, ms, d), counts in hist.items():
+            if d != ddir or ms - interval_ms < lo_ms or ms > hi_ms:
+                continue
+            n = sum(counts)
+            bins = counts if bins is None else [a + b for a, b in zip(bins, counts)]
+            # lat and hist stamp the same interval a few ms apart.
+            mean = next((lat[k] for k in ((job, ms + dt, d) for dt in range(-5, 6)) if k in lat), None)
+            if mean is not None:
+                wsum += mean * n
+                wn += n
+        if not bins or not sum(bins):
+            continue
+        total = sum(bins)
+        out[f"e2e_{tag}_mean"] = wsum / wn / 1e3 if wn else None
+        for q, key in ((0.50, "p50"), (0.99, "p99"), (0.999, "p999")):
+            acc, want = 0, q * total
+            for idx, c in enumerate(bins):
+                acc += c
+                if acc >= want:
+                    out[f"e2e_{tag}_{key}"] = plat_idx_to_val(idx) / 1e3
+                    break
+    return out
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -189,6 +257,9 @@ def main():
     segments = [m.group(1) for n in os.listdir(run) if (m := re.fullmatch(r"t\.(\w+)\.start", n))]
     # Chronological, which is what the drift check needs.
     segments.sort(key=lambda s: read_float(os.path.join(run, f"t.{s}.start")) or 0)
+
+    fio_t0 = read_float(os.path.join(run, "t.fio.start"))
+    fio_lat, fio_hist = read_fio_logs(run) if fio_t0 is not None else ({}, {})
 
     rows = []
     for seg in segments:
@@ -208,7 +279,9 @@ def main():
         # perf counts cover MEASURE, not the status window around it (which
         # also holds the status calls); fall back to wall only if unrecorded.
         perf_secs = read_float(p("measure")) or wall
+        e2e = fio_e2e(fio_lat, fio_hist, (t0 - fio_t0) * 1e3, (t1 - fio_t0) * 1e3) if fio_hist else {}
         rows.append({
+            **e2e,
             "seg": seg,
             "knob": knob,
             "yield_s": ys.get("syscalls:sys_enter_sched_yield", 0) / perf_secs if ys else None,
@@ -330,6 +403,15 @@ def main():
                 fmt(sp[(op, key)], "10.0f")
                 for op in ("rd", "wr") for key in ("queue_wait", "worker", "completion_wait")))
 
+    # Host-side (fio) latency: everything the engine's own counters cannot
+    # see — fio's submit/reap CPU, the kernel ublk path, the queue thread.
+    if any("e2e_rd_p99" in r for r in rows):
+        print(f"\n{'seg':>4} {'knob':>4}  fio(e2e) us: rd mean    p50    p99  p99.9 | wr mean    p50    p99  p99.9")
+        for r in rows:
+            g = lambda k: fmt(r.get(k), "6.0f")  # noqa: E731
+            print(f"{r['seg']:>4} {r['knob']:>4}                {g('e2e_rd_mean')} {g('e2e_rd_p50')} {g('e2e_rd_p99')} "
+                  f"{g('e2e_rd_p999')} |    {g('e2e_wr_mean')} {g('e2e_wr_p50')} {g('e2e_wr_p99')} {g('e2e_wr_p999')}")
+
     # Knobs whose reply carries counters (`k=v` on its first line): their
     # per-second deltas are a self-proof that does not depend on yields.
     counter_rows = []
@@ -365,7 +447,7 @@ def main():
               "A/B pairs with matching ring%.")
 
     def arm(prefix, key):
-        return [r[key] for r in rows if r["seg"].startswith(prefix) and r[key] is not None]
+        return [r[key] for r in rows if r["seg"].startswith(prefix) and r.get(key) is not None]
 
     mean = lambda xs: sum(xs) / len(xs) if xs else None  # noqa: E731
     print("\n-- arm means (A = on, B = baseline), with each arm's own spread")
@@ -378,6 +460,10 @@ def main():
         ("futex_s", "futex/s", "lower"),
         ("rd_us", "read lat us", "lower"),
         ("wr_us", "write lat us", "lower"),
+        ("e2e_rd_mean", "fio rd mean", "lower"),
+        ("e2e_rd_p99", "fio rd p99", "lower"),
+        ("e2e_wr_mean", "fio wr mean", "lower"),
+        ("e2e_wr_p99", "fio wr p99", "lower"),
         ("mibs", "MiB/s", "higher"),
         ("iops", "IOPS", "higher"),
         ("write_mibs", "write MiB/s", "higher"),

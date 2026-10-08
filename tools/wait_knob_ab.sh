@@ -250,10 +250,14 @@ echo "other knobs read back on: $OTHERS (minus $KNOB)" >>"$OUT/plan"
 
 NSEG=$(echo "$SEGMENTS" | wc -w)
 RUNTIME=$((BURN + NSEG * (SETTLE + MEASURE + 60) + 300))
+# fio's log timestamps are ms since its start: the report maps segments onto
+# them with this (host-side end-to-end latency per segment, `lat_*`/`hist_*`).
+date +%s.%N >"$OUT/t.fio.start"
 fio --name=onyx-waitab --filename="$UBLK" --direct=1 --ioengine=io_uring \
     --rw=randrw --rwmixread="$RWMIX" --bsrange=4k-32k --iodepth="$DEPTH" \
     --numjobs="$JOBS" --runtime="$RUNTIME" --time_based --group_reporting \
     --refill_buffers $FIO_EXTRA --write_bw_log="$OUT/bw" --log_avg_msec=5000 \
+    --write_lat_log="$OUT/lat" --write_hist_log="$OUT/hist" --log_hist_msec=5000 \
     >"$OUT/fio.log" 2>&1 </dev/null &
 FIOPID=$!
 echo "fio pid $FIOPID ublk=$UBLK runtime ${RUNTIME}s segments: $SEGMENTS extra: '$FIO_EXTRA'" >>"$OUT/plan"
