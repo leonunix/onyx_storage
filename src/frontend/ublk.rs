@@ -1,7 +1,8 @@
 // ublk frontend: exposes a Linux block device via the ublk kernel module.
 // This module is only compiled on Linux (cfg(target_os = "linux")).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use std::mem::MaybeUninit;
 use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use io_uring::{opcode, types};
 use crate::buffer::pool::BufferAppendTicket;
 use crate::config::UblkConfig;
 use crate::error::{OnyxError, OnyxResult};
+use crate::io::aligned::AlignedBuf;
 use crate::types::{Lba, VolumeConfig, BLOCK_SIZE, SECTOR_SIZE};
 use crate::worker_queue::{group_sizes, LoadTicket, WorkerQueue};
 use crate::zone::manager::ZoneManager;
@@ -45,12 +47,14 @@ struct IoWorkerContext {
     sector_size: u64,
 }
 
+/// One host request handed to an io worker. It carries no data: with
+/// `UBLK_F_USER_COPY` the request's pages stay in the kernel until the worker
+/// copies them with `pread` / `pwrite` on the queue's char device.
 struct QueuedIo {
     tag: u16,
     op: u32,
     start_sector: u64,
     nr_sectors: u32,
-    data: QueuedIoData,
     queued_at: Instant,
     /// Where this request's result goes. Carried per request (not per worker)
     /// so one shared worker pool can serve every queue: a worker never needs
@@ -68,22 +72,11 @@ struct QueueSinks {
     /// applies no matter which is configured.
     durability_tx: Arc<DurabilityIntake>,
     event_fd: RawFd,
-}
-
-enum QueuedIoData {
-    Owned(Vec<u8>),
-    /// Direct pointer into libublk's per-tag queue buffer.
-    ///
-    /// The tag's buffer is not reused until the queue thread commits the tag
-    /// (`COMMIT_AND_FETCH`), and it commits only once the worker has replied:
-    /// a READ's worker writes the response here first, a WRITE's worker has
-    /// already copied the payload into the buffer pool (`append` is
-    /// synchronous; durability is awaited on the copy, not on this buffer).
-    /// WRITEs use [`QueuedIoData::Owned`] only with `ublk-write-direct` off.
-    Direct {
-        ptr: usize,
-        len: usize,
-    },
+    /// This queue's id and the device's `/dev/ublkcN`: together with a tag
+    /// they name a request's pages for `pread` / `pwrite`
+    /// (`UblkIOCtx::ublk_user_copy_pos`).
+    qid: u16,
+    cdev_fd: RawFd,
 }
 
 /// Route each request to the io worker group with the fewest outstanding
@@ -140,35 +133,6 @@ fn route_io(
     Ok(())
 }
 
-/// Hand a WRITE's payload to the io worker as a pointer into the tag buffer
-/// instead of a `Vec` copy made on the queue thread. Off = the copy.
-///
-/// The copy ran on the one queue thread that dispatches every IO of its queue,
-/// so each write's `to_vec` (+ allocation, freed on another thread) delayed
-/// the dispatch of everything behind it; the worker's `append` copies the
-/// payload into the buffer pool anyway.
-static WRITE_DIRECT: AtomicBool = AtomicBool::new(true);
-/// WRITEs handed over as a tag-buffer pointer (switch on).
-static WRITES_DIRECT: AtomicU64 = AtomicU64::new(0);
-/// WRITEs copied into a `Vec` on the queue thread (switch off).
-static WRITES_COPIED: AtomicU64 = AtomicU64::new(0);
-
-pub fn write_direct_enabled() -> bool {
-    WRITE_DIRECT.load(Ordering::Relaxed)
-}
-
-pub fn set_write_direct_enabled(enabled: bool) {
-    WRITE_DIRECT.store(enabled, Ordering::Relaxed);
-}
-
-/// `(direct, copied)` WRITEs since start — the switch's self-proof.
-pub fn write_direct_stats() -> (u64, u64) {
-    (
-        WRITES_DIRECT.load(Ordering::Relaxed),
-        WRITES_COPIED.load(Ordering::Relaxed),
-    )
-}
-
 struct CompletedIo {
     tag: u16,
     op: u32,
@@ -204,47 +168,198 @@ struct PendingDurableIo {
 
 const OPPORTUNISTIC_COMPLETION_DRAIN_MAX: usize = 8;
 
-impl IoWorkerContext {
-    fn handle_io_deferred(
-        &self,
-        op: u32,
-        start_sector: u64,
-        nr_sectors: u32,
-        io_slice: &mut [u8],
-    ) -> IoWorkerResult {
-        let offset_bytes = start_sector * self.sector_size;
-        let io_bytes = nr_sectors as u64 * self.sector_size;
-        let io_len = io_bytes as usize;
-        if op == sys::UBLK_IO_OP_WRITE
-            && offset_bytes % self.block_size == 0
-            && io_bytes % self.block_size == 0
-            && io_len <= io_slice.len()
-        {
-            let start_lba = Lba(offset_bytes / self.block_size);
-            let lba_count = (io_bytes / self.block_size) as u32;
-            return match self.zone_manager.submit_write_deferred(
-                &self.vol_id,
-                start_lba,
-                lba_count,
-                &io_slice[..io_len],
-                self.vol_created_at,
-            ) {
-                Ok(tickets) => IoWorkerResult::AwaitDurability {
-                    res: io_bytes as i32,
-                    tickets,
-                },
-                Err(err) => {
-                    tracing::error!(
-                        lba = start_lba.0,
-                        count = lba_count,
-                        error = %err,
-                        "deferred write failed"
-                    );
-                    IoWorkerResult::Complete(-(libc::EIO as i32))
+/// Copy `dst.len()` bytes of a request's data, from byte `offset` on, out of
+/// the kernel into `dst` (`UBLK_F_USER_COPY`: `pread` on `/dev/ublkcN` reads a
+/// WRITE's pages). Runs on the io worker, so the copy is spread over the pool
+/// instead of serialised on the queue thread, and lands where the bytes are
+/// going (the LV2 payload) rather than in a staging buffer.
+fn copy_from_request(
+    sinks: &QueueSinks,
+    tag: u16,
+    offset: usize,
+    dst: &mut [MaybeUninit<u8>],
+) -> OnyxResult<()> {
+    let mut done = 0usize;
+    while done < dst.len() {
+        let pos = UblkIOCtx::ublk_user_copy_pos(sinks.qid, tag, (offset + done) as u32);
+        // SAFETY: the pointer and length name the unfilled tail of `dst`.
+        let n = unsafe {
+            libc::pread(
+                sinks.cdev_fd,
+                dst[done..].as_mut_ptr().cast(),
+                dst.len() - done,
+                pos as libc::off_t,
+            )
+        };
+        match n {
+            n if n > 0 => done += n as usize,
+            0 => {
+                return Err(OnyxError::Ublk(format!(
+                    "user copy: request {}:{tag} ended at byte {} of {}",
+                    sinks.qid,
+                    offset + done,
+                    offset + dst.len()
+                )))
+            }
+            _ => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(OnyxError::Ublk(format!(
+                        "user copy: pread of request {}:{tag}: {err}",
+                        sinks.qid
+                    )));
                 }
-            };
+            }
         }
-        IoWorkerResult::Complete(self.handle_io(op, start_sector, nr_sectors, io_slice))
+    }
+    Ok(())
+}
+
+/// Copy a READ's result into the request's pages in the kernel (`pwrite` on
+/// `/dev/ublkcN`), on the io worker — see [`copy_from_request`].
+fn copy_to_request(sinks: &QueueSinks, tag: u16, src: &[u8]) -> OnyxResult<()> {
+    let mut done = 0usize;
+    while done < src.len() {
+        let pos = UblkIOCtx::ublk_user_copy_pos(sinks.qid, tag, done as u32);
+        // SAFETY: the pointer and length name the unwritten tail of `src`.
+        let n = unsafe {
+            libc::pwrite(
+                sinks.cdev_fd,
+                src[done..].as_ptr().cast(),
+                src.len() - done,
+                pos as libc::off_t,
+            )
+        };
+        match n {
+            n if n > 0 => done += n as usize,
+            0 => {
+                return Err(OnyxError::Ublk(format!(
+                    "user copy: request {}:{tag} took {done} of {} bytes",
+                    sinks.qid,
+                    src.len()
+                )))
+            }
+            _ => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(OnyxError::Ublk(format!(
+                        "user copy: pwrite of request {}:{tag}: {err}",
+                        sinks.qid
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An io worker's buffer for request data that does not go straight to its
+/// destination: a READ's result (raw extents DMA into it, see
+/// `ReadPool::read_foreground_into`, hence 4 KiB alignment) and an unaligned
+/// WRITE's data. One per worker, reused: a worker serves one request at a
+/// time and its bytes are back in the kernel before the next.
+#[derive(Default)]
+struct WorkerBuf(Option<AlignedBuf>);
+
+impl WorkerBuf {
+    /// Smallest allocation, so the 4k-32k mix never regrows it.
+    const MIN: usize = 256 * 1024;
+
+    fn get(&mut self, len: usize) -> OnyxResult<&mut [u8]> {
+        if self.0.as_ref().is_none_or(|buf| buf.len() < len) {
+            let size = len.max(Self::MIN).next_multiple_of(BLOCK_SIZE as usize);
+            self.0 = Some(AlignedBuf::new(size, false)?);
+        }
+        let buf = self.0.as_mut().expect("allocated above");
+        Ok(&mut buf.as_mut_slice()[..len])
+    }
+}
+
+/// `&mut [u8]` as a destination for [`copy_from_request`].
+fn as_uninit(buf: &mut [u8]) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: `MaybeUninit<u8>` has `u8`'s layout, and the callee only writes
+    // initialised bytes.
+    unsafe { &mut *(buf as *mut [u8] as *mut [MaybeUninit<u8>]) }
+}
+
+impl IoWorkerContext {
+    /// Serve one request on this io worker, moving its data with user copy:
+    /// an aligned WRITE is read from the kernel straight into its LV2 payload
+    /// and owes durability; a READ is assembled in `buf` and written back to
+    /// the kernel before it completes.
+    fn handle_request(&self, req: &QueuedIo, buf: &mut WorkerBuf) -> IoWorkerResult {
+        let offset_bytes = req.start_sector * self.sector_size;
+        let io_bytes = req.nr_sectors as u64 * self.sector_size;
+        let io_len = io_bytes as usize;
+        let sinks = &req.sinks;
+        match req.op {
+            sys::UBLK_IO_OP_WRITE
+                if offset_bytes.is_multiple_of(self.block_size)
+                    && io_bytes.is_multiple_of(self.block_size) =>
+            {
+                let start_lba = Lba(offset_bytes / self.block_size);
+                let lba_count = (io_bytes / self.block_size) as u32;
+                match self.zone_manager.submit_write_deferred_filled(
+                    &self.vol_id,
+                    start_lba,
+                    lba_count,
+                    self.vol_created_at,
+                    |dst, offset| copy_from_request(sinks, req.tag, offset, dst),
+                ) {
+                    Ok(tickets) => IoWorkerResult::AwaitDurability {
+                        res: io_bytes as i32,
+                        tickets,
+                    },
+                    Err(err) => {
+                        tracing::error!(
+                            lba = start_lba.0,
+                            count = lba_count,
+                            error = %err,
+                            "deferred write failed"
+                        );
+                        IoWorkerResult::Complete(-libc::EIO)
+                    }
+                }
+            }
+            sys::UBLK_IO_OP_WRITE | sys::UBLK_IO_OP_READ => {
+                let data = match buf.get(io_len) {
+                    Ok(data) => data,
+                    Err(err) => {
+                        tracing::error!(io_len, error = %err, "ublk worker buffer");
+                        return IoWorkerResult::Complete(-libc::EIO);
+                    }
+                };
+                if req.op == sys::UBLK_IO_OP_WRITE {
+                    if let Err(err) = copy_from_request(sinks, req.tag, 0, as_uninit(data)) {
+                        tracing::error!(error = %err, "ublk write data");
+                        return IoWorkerResult::Complete(-libc::EIO);
+                    }
+                    return IoWorkerResult::Complete(self.handle_io(
+                        req.op,
+                        req.start_sector,
+                        req.nr_sectors,
+                        data,
+                    ));
+                }
+                let res = self.handle_io(req.op, req.start_sector, req.nr_sectors, data);
+                if res < 0 {
+                    return IoWorkerResult::Complete(res);
+                }
+                match copy_to_request(sinks, req.tag, data) {
+                    Ok(()) => IoWorkerResult::Complete(res),
+                    Err(err) => {
+                        tracing::error!(error = %err, "ublk read data");
+                        IoWorkerResult::Complete(-libc::EIO)
+                    }
+                }
+            }
+            _ => IoWorkerResult::Complete(self.handle_io(
+                req.op,
+                req.start_sector,
+                req.nr_sectors,
+                &mut [],
+            )),
+        }
     }
 
     fn handle_io(&self, op: u32, start_sector: u64, nr_sectors: u32, io_slice: &mut [u8]) -> i32 {
@@ -574,32 +689,15 @@ fn spawn_io_workers(
                         crate::affinity::ThreadRole::Ublk,
                         affinity_base + worker_idx,
                     );
-                    while let Ok(mut req) = crate::wait::io_recv(&rx) {
+                    let mut buf = WorkerBuf::default();
+                    while let Ok(req) = crate::wait::io_recv(&rx) {
                         let sinks = req.sinks.clone();
                         let tx = &sinks.completion_tx;
                         let durable_tx = &sinks.durability_tx;
                         let event_fd = sinks.event_fd;
                         let worker_start = Instant::now();
                         let queue_wait_ns = req.queued_at.elapsed().as_nanos() as u64;
-                        let result = match &mut req.data {
-                            QueuedIoData::Owned(data) => ctx.handle_io_deferred(
-                                req.op,
-                                req.start_sector,
-                                req.nr_sectors,
-                                data.as_mut_slice(),
-                            ),
-                            QueuedIoData::Direct { ptr, len } => {
-                                let io_slice = unsafe {
-                                    std::slice::from_raw_parts_mut(*ptr as *mut u8, *len)
-                                };
-                                ctx.handle_io_deferred(
-                                    req.op,
-                                    req.start_sector,
-                                    req.nr_sectors,
-                                    io_slice,
-                                )
-                            }
-                        };
+                        let result = ctx.handle_request(&req, &mut buf);
                         // Free for the next item: what is left (durability
                         // handoff, completion send) does not block.
                         ticket.done();
@@ -1003,6 +1101,13 @@ impl OnyxUblkTarget {
             .nr_queues(nr_queues)
             .depth(depth)
             .io_buf_bytes(io_buf_bytes)
+            // User copy: the kernel never copies request data on the queue
+            // thread; the io worker moves it with `pread` / `pwrite` on
+            // `/dev/ublkcN` (`copy_from_request` / `copy_to_request`). Without
+            // it the bio <-> tag-buffer memcpy ran inside the queue thread —
+            // 37 % of that serial thread's CPU on nvme-box, with the two queues
+            // fio's CPUs map to at 93-95 % busy.
+            .ctrl_flags(sys::UBLK_F_USER_COPY as u64)
             .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
             .build()
             .map_err(|e| OnyxError::Ublk(format!("failed to create ublk ctrl: {:?}", e)))?;
@@ -1113,8 +1218,8 @@ impl OnyxUblkTarget {
                 crate::affinity::ThreadRole::Ublk,
                 qid as usize * queue_workers,
             );
-            let bufs = Rc::new(RefCell::new(dev.alloc_queue_io_bufs()));
-            let io_bufs = bufs.clone();
+            let max_io_bytes = dev.dev_info.max_io_buf_bytes as usize;
+            let cdev_fd = dev.tgt.fds[0];
             let queue_thread_bound = Rc::new(Cell::new(false));
             let (completion_tx, completion_rx) = crossbeam_channel::unbounded::<CompletedIo>();
             let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -1146,6 +1251,8 @@ impl OnyxUblkTarget {
                 completion_tx,
                 durability_tx,
                 event_fd,
+                qid,
+                cdev_fd,
             });
             // Private pool: this queue owns `queue_workers` threads and the
             // sender that feeds them. Shared pool: no per-queue threads and no
@@ -1184,7 +1291,6 @@ impl OnyxUblkTarget {
                     if drain_wakeup {
                         drain_eventfd(event_fd);
                     }
-                    let bufs = io_bufs.borrow();
                     let mut completed = 0usize;
                     let mut wait_sum_ns = 0u64;
                     while let Ok(done) = completion_rx.try_recv() {
@@ -1203,7 +1309,7 @@ impl OnyxUblkTarget {
 
                         if let Err(err) = q.complete_io_cmd_unified(
                             done.tag,
-                            BufDesc::Slice(bufs[done.tag as usize].as_slice()),
+                            BufDesc::Slice(&[]),
                             Ok(UblkIORes::Result(done.res)),
                         ) {
                             tracing::error!(error = ?err, "ublk completion failed");
@@ -1232,60 +1338,21 @@ impl OnyxUblkTarget {
                 let nr_sectors = iod.nr_sectors;
                 let io_bytes = nr_sectors as u64 * SECTOR_SIZE as u64;
                 let io_len = io_bytes as usize;
-                if matches!(op, sys::UBLK_IO_OP_READ | sys::UBLK_IO_OP_WRITE) {
-                    let mut bufs = io_bufs.borrow_mut();
-                    let io_buf = &mut bufs[tag as usize];
-                    let io_slice = io_buf.as_mut_slice();
-                    if io_len > io_slice.len() {
-                        tracing::error!(
-                            tag,
-                            io_len,
-                            buf_len = io_slice.len(),
-                            "ublk request exceeds queue buffer size"
-                        );
-                        if let Err(err) = q.complete_io_cmd_unified(
-                            tag,
-                            BufDesc::Slice(io_buf.as_slice()),
-                            Ok(UblkIORes::Result(-(libc::EIO as i32))),
-                        ) {
-                            tracing::error!(error = ?err, "ublk completion failed");
-                        }
-                        return;
-                    }
-
-                    let data = if op == sys::UBLK_IO_OP_WRITE && !write_direct_enabled() {
-                        WRITES_COPIED.fetch_add(1, Ordering::Relaxed);
-                        QueuedIoData::Owned(io_slice[..io_len].to_vec())
-                    } else {
-                        if op == sys::UBLK_IO_OP_WRITE {
-                            WRITES_DIRECT.fetch_add(1, Ordering::Relaxed);
-                        }
-                        QueuedIoData::Direct {
-                            ptr: io_slice.as_mut_ptr() as usize,
-                            len: io_len,
-                        }
-                    };
-
-                    let queued = QueuedIo {
+                if matches!(op, sys::UBLK_IO_OP_READ | sys::UBLK_IO_OP_WRITE)
+                    && io_len > max_io_bytes
+                {
+                    tracing::error!(
                         tag,
-                        op,
-                        start_sector,
-                        nr_sectors,
-                        data,
-                        queued_at,
-                        sinks: sinks_for_io.clone(),
-                    };
-                    drop(bufs);
-                    if route_io(&submit_tx, queued).is_err() {
-                        tracing::warn!(qid, tag, "ublk queue workers stopped");
-                        let bufs = io_bufs.borrow();
-                        if let Err(err) = q.complete_io_cmd_unified(
-                            tag,
-                            BufDesc::Slice(bufs[tag as usize].as_slice()),
-                            Ok(UblkIORes::Result(-(libc::EIO as i32))),
-                        ) {
-                            tracing::error!(error = ?err, "ublk completion failed");
-                        }
+                        io_len,
+                        max_io_bytes,
+                        "ublk request exceeds max IO size"
+                    );
+                    if let Err(err) = q.complete_io_cmd_unified(
+                        tag,
+                        BufDesc::Slice(&[]),
+                        Ok(UblkIORes::Result(-libc::EIO)),
+                    ) {
+                        tracing::error!(error = ?err, "ublk completion failed");
                     }
                     return;
                 }
@@ -1295,16 +1362,14 @@ impl OnyxUblkTarget {
                     op,
                     start_sector,
                     nr_sectors,
-                    data: QueuedIoData::Owned(Vec::new()),
                     queued_at,
                     sinks: sinks_for_io.clone(),
                 };
                 if route_io(&submit_tx, queued).is_err() {
                     tracing::warn!(qid, tag, "ublk queue workers stopped");
-                    let bufs = io_bufs.borrow();
                     if let Err(err) = q.complete_io_cmd_unified(
                         tag,
-                        BufDesc::Slice(bufs[tag as usize].as_slice()),
+                        BufDesc::Slice(&[]),
                         Ok(UblkIORes::Result(-(libc::EIO as i32))),
                     ) {
                         tracing::error!(error = ?err, "ublk completion failed");
@@ -1312,12 +1377,11 @@ impl OnyxUblkTarget {
                 }
             };
 
-            let queue = match {
-                let bufs = bufs.borrow();
-                UblkQueue::new(qid, dev)
-                    .unwrap()
-                    .submit_fetch_commands_unified(BufDescList::Slices(Some(&bufs)))
-            } {
+            // User copy: no buffers to register, every command carries addr 0.
+            let queue = match UblkQueue::new(qid, dev)
+                .unwrap()
+                .submit_fetch_commands_unified(BufDescList::Slices(None))
+            {
                 Ok(q) => q,
                 Err(e) => {
                     tracing::error!(error = ?e, "submit_fetch_commands_unified failed");
@@ -1349,7 +1413,13 @@ impl OnyxUblkTarget {
 
         let dev_handler = move |ctrl: &UblkCtrl| {
             let id = ctrl.dev_info().dev_id;
-            tracing::info!(dev_id = id, "ublk device ready");
+            let flags = ctrl.dev_info().flags;
+            tracing::info!(
+                dev_id = id,
+                flags = format_args!("{flags:#x}"),
+                user_copy = flags & sys::UBLK_F_USER_COPY as u64 != 0,
+                "ublk device ready"
+            );
             if let Some(tx) = dev_id_tx {
                 let _ = tx.send(id);
             }
@@ -1403,8 +1473,45 @@ mod tests {
             completion_tx,
             durability_tx: Arc::new(intake),
             event_fd,
+            qid: 0,
+            cdev_fd: -1,
         });
         (sinks, completion_rx, handles)
+    }
+
+    /// The user-copy helpers address `(qid, tag, offset)` the way
+    /// `/dev/ublkcN` does and loop until the whole range is moved. A sparse
+    /// file at the same positions stands in for the char device.
+    #[test]
+    fn user_copy_helpers_address_the_request() {
+        use std::os::fd::AsRawFd;
+        let file = tempfile::tempfile().unwrap();
+        let (intake, _inputs) = DurabilityIntake::build(1);
+        let (completion_tx, _completion_rx) = crossbeam_channel::unbounded();
+        let sinks = QueueSinks {
+            completion_tx,
+            durability_tx: Arc::new(intake),
+            event_fd: -1,
+            qid: 1,
+            cdev_fd: file.as_raw_fd(),
+        };
+        let src: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        copy_to_request(&sinks, 3, &src).unwrap();
+
+        let mut back = vec![MaybeUninit::<u8>::uninit(); 30_000];
+        copy_from_request(&sinks, 3, 10_000, &mut back).unwrap();
+        // SAFETY: copy_from_request returned Ok, so every byte was written.
+        let back: Vec<u8> = back
+            .into_iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect();
+        assert_eq!(back, src[10_000..]);
+
+        // Past the end of tag 3's data, and a tag never written, both fail
+        // instead of returning short.
+        let mut over = vec![MaybeUninit::<u8>::uninit(); 16];
+        assert!(copy_from_request(&sinks, 3, 39_990, &mut over).is_err());
+        assert!(copy_from_request(&sinks, 4, 0, &mut over).is_err());
     }
 
     fn pending_write(

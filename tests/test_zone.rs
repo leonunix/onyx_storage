@@ -736,3 +736,45 @@ fn zone_manager_direct_reads_match_copying_path() {
         0
     );
 }
+
+/// `submit_write_deferred_filled` asks for each zone chunk's bytes by offset
+/// into the write (here: a write across the 256-block zone boundary, so two
+/// chunks), takes the filled allocations as the payloads, and a failing fill
+/// fails the write.
+#[test]
+fn zone_manager_filled_write_reads_back_across_a_zone_split() {
+    let mut zm = setup_zone_manager(4);
+    let lba_count = 8u32;
+    let data: Vec<u8> = (0..lba_count as usize * 4096)
+        .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[0])
+        .collect();
+    let mut asked = Vec::new();
+    let tickets = zm
+        .submit_write_deferred_filled("test-vol", Lba(252), lba_count, 0, |dst, offset| {
+            let len = dst.len();
+            asked.push((offset, len));
+            for (d, s) in dst.iter_mut().zip(&data[offset..offset + len]) {
+                d.write(*s);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(asked, vec![(0, 4 * 4096), (4 * 4096, 4 * 4096)]);
+    for ticket in tickets {
+        ticket.wait().unwrap();
+    }
+    let mut read = vec![0u8; data.len()];
+    zm.submit_reads("test-vol", Lba(252), lba_count, 0, &mut read)
+        .unwrap();
+    assert_eq!(read, data);
+
+    let failed = zm.submit_write_deferred_filled("test-vol", Lba(600), 1, 0, |_, _| {
+        Err(onyx_storage::error::OnyxError::Ublk("injected".into()))
+    });
+    match failed {
+        Err(err) => assert!(err.to_string().contains("injected"), "{err}"),
+        Ok(_) => panic!("a failing fill must fail the write"),
+    }
+
+    zm.shutdown().unwrap();
+}

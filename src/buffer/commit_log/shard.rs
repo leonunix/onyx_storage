@@ -697,7 +697,7 @@ impl BufferShard {
         vol_id: &str,
         start_lba: Lba,
         lba_count: u32,
-        payload: &[u8],
+        payload: AppendPayload<'_>,
         vol_created_at: u64,
     ) -> OnyxResult<PreparedAppend> {
         if vol_id.is_empty() || vol_id.len() > MAX_VOLUME_ID_BYTES {
@@ -737,7 +737,7 @@ impl BufferShard {
             )));
         }
 
-        let payload = Arc::<[u8]>::from(payload);
+        let payload = payload.into_arc();
         let payload_crc32 = crc32fast::hash(&payload);
         let payload_len = payload.len() as u64;
         let vid = self.intern_vol_id(vol_id);

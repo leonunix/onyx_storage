@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::buffer::flush::BufferFlusher;
-use crate::buffer::pool::{BufferAppendTicket, WriteBufferPool};
+use crate::buffer::pool::{AppendPayload, BufferAppendTicket, WriteBufferPool};
 use crate::error::OnyxResult;
 use crate::io::engine::IoEngine;
 use crate::io::read_pool::{ForegroundDst, ForegroundRead, ReadPool};
@@ -342,68 +342,127 @@ impl ZoneManager {
         data: &[u8],
         vol_created_at: u64,
     ) -> OnyxResult<Vec<BufferAppendTicket>> {
-        let result = (|| {
-            if lba_count == 0 {
-                return Ok(Vec::new());
-            }
-            // Create the request lease before the first LV2 append. If reserve
-            // or durability stalls before dispatch counters advance, flush QoS
-            // must still see live foreground pressure. Every split ticket gets
-            // the same Arc, so the gauge falls only after the last ticket is
-            // completed, failed, or abandoned.
-            let foreground_io = self.metrics.begin_foreground_io();
+        self.submit_write_chunks(
+            vol_id,
+            start_lba,
+            lba_count,
+            vol_created_at,
+            |offset, len| {
+                data.get(offset..offset + len)
+                    .map(AppendPayload::Borrowed)
+                    .ok_or_else(|| {
+                        crate::error::OnyxError::Config(format!(
+                            "write payload is {} bytes, needs {}",
+                            data.len(),
+                            offset + len
+                        ))
+                    })
+            },
+        )
+    }
 
-            let chunks = if lba_count == 0 {
-                0
-            } else {
-                let first_zone = start_lba.0 / self.zone_size_blocks;
-                let last_lba = start_lba.0 + lba_count as u64 - 1;
-                let last_zone = last_lba / self.zone_size_blocks;
-                last_zone.saturating_sub(first_zone) + 1
-            };
+    /// [`Self::submit_write_deferred`] without a source buffer: each zone
+    /// chunk's payload is allocated here and `fill(dst, byte_offset)` writes
+    /// the write's bytes `[byte_offset, byte_offset + dst.len())` into it, and
+    /// the buffer pool takes that allocation as the entry payload. The ublk
+    /// frontend fills it with a `pread` of the request from the kernel, so the
+    /// kernel's copy is the only one between the host and the pool.
+    pub fn submit_write_deferred_filled(
+        &self,
+        vol_id: &str,
+        start_lba: Lba,
+        lba_count: u32,
+        vol_created_at: u64,
+        mut fill: impl FnMut(&mut [std::mem::MaybeUninit<u8>], usize) -> OnyxResult<()>,
+    ) -> OnyxResult<Vec<BufferAppendTicket>> {
+        self.submit_write_chunks(
+            vol_id,
+            start_lba,
+            lba_count,
+            vol_created_at,
+            |offset, len| {
+                let mut payload = Arc::<[u8]>::new_uninit_slice(len);
+                let dst = Arc::get_mut(&mut payload).expect("a fresh Arc has no other owner");
+                fill(dst, offset)?;
+                // SAFETY: `fill` returned Ok, so it wrote all `len` bytes of `dst`.
+                Ok(AppendPayload::Owned(unsafe { payload.assume_init() }))
+            },
+        )
+    }
 
-            let block_size = BLOCK_SIZE as usize;
-            let mut remaining_lbas = lba_count as u64;
-            let mut current_lba = start_lba.0;
-            let mut data_offset = 0usize;
-            let mut tickets = Vec::with_capacity(chunks as usize);
+    /// The zone split shared by the write entry points: one LV2 append per
+    /// zone the range touches, with `payload(byte_offset, byte_len)` supplying
+    /// each chunk's bytes.
+    fn submit_write_chunks<'a>(
+        &self,
+        vol_id: &str,
+        start_lba: Lba,
+        lba_count: u32,
+        vol_created_at: u64,
+        mut payload: impl FnMut(usize, usize) -> OnyxResult<AppendPayload<'a>>,
+    ) -> OnyxResult<Vec<BufferAppendTicket>> {
+        if lba_count == 0 {
+            return Ok(Vec::new());
+        }
+        // Create the request lease before the first LV2 append. If reserve
+        // or durability stalls before dispatch counters advance, flush QoS
+        // must still see live foreground pressure. Every split ticket gets
+        // the same Arc, so the gauge falls only after the last ticket is
+        // completed, failed, or abandoned.
+        let foreground_io = self.metrics.begin_foreground_io();
 
-            while remaining_lbas > 0 {
-                let zone_end_lba =
-                    ((current_lba / self.zone_size_blocks) + 1) * self.zone_size_blocks;
-                let lbas_in_this_zone =
-                    remaining_lbas.min(zone_end_lba.saturating_sub(current_lba));
-                let byte_len = lbas_in_this_zone as usize * block_size;
-                let end = data_offset + byte_len;
-                let mut ticket = self.buffer_pool.append_deferred(
+        let first_zone = start_lba.0 / self.zone_size_blocks;
+        let last_lba = start_lba.0 + lba_count as u64 - 1;
+        let last_zone = last_lba / self.zone_size_blocks;
+        let chunks = last_zone.saturating_sub(first_zone) + 1;
+
+        let block_size = BLOCK_SIZE as usize;
+        let mut remaining_lbas = lba_count as u64;
+        let mut current_lba = start_lba.0;
+        let mut data_offset = 0usize;
+        let mut tickets = Vec::with_capacity(chunks as usize);
+
+        while remaining_lbas > 0 {
+            let zone_end_lba = ((current_lba / self.zone_size_blocks) + 1) * self.zone_size_blocks;
+            let lbas_in_this_zone = remaining_lbas.min(zone_end_lba.saturating_sub(current_lba));
+            let byte_len = lbas_in_this_zone as usize * block_size;
+            let chunk = payload(data_offset, byte_len)?;
+            let mut ticket = match chunk {
+                AppendPayload::Borrowed(bytes) => self.buffer_pool.append_deferred(
                     vol_id,
                     Lba(current_lba),
                     lbas_in_this_zone as u32,
-                    &data[data_offset..end],
+                    bytes,
                     vol_created_at,
-                )?;
-                ticket.attach_foreground_io_lease(Arc::clone(&foreground_io));
-                tickets.push(ticket);
-                current_lba += lbas_in_this_zone;
-                remaining_lbas -= lbas_in_this_zone;
-                data_offset = end;
-            }
+                )?,
+                AppendPayload::Owned(bytes) => self.buffer_pool.append_deferred_owned(
+                    vol_id,
+                    Lba(current_lba),
+                    lbas_in_this_zone as u32,
+                    bytes,
+                    vol_created_at,
+                )?,
+            };
+            ticket.attach_foreground_io_lease(Arc::clone(&foreground_io));
+            tickets.push(ticket);
+            current_lba += lbas_in_this_zone;
+            remaining_lbas -= lbas_in_this_zone;
+            data_offset += byte_len;
+        }
 
+        self.metrics
+            .zone_write_dispatches
+            .fetch_add(chunks, std::sync::atomic::Ordering::Relaxed);
+        self.metrics
+            .zone_write_lbas
+            .fetch_add(lba_count as u64, std::sync::atomic::Ordering::Relaxed);
+        if chunks > 1 {
             self.metrics
-                .zone_write_dispatches
-                .fetch_add(chunks, std::sync::atomic::Ordering::Relaxed);
-            self.metrics
-                .zone_write_lbas
-                .fetch_add(lba_count as u64, std::sync::atomic::Ordering::Relaxed);
-            if chunks > 1 {
-                self.metrics
-                    .zone_write_split_ops
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+                .zone_write_split_ops
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
 
-            Ok(tickets)
-        })();
-        result
+        Ok(tickets)
     }
 
     /// Submit a read IO. Executes inline on the caller thread — no zone-worker

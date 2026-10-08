@@ -395,7 +395,34 @@ impl WriteBufferPool {
         payload: &[u8],
         vol_created_at: u64,
     ) -> OnyxResult<BufferAppendTicket> {
-        self.append_deferred_inner(vol_id, start_lba, lba_count, payload, vol_created_at, None)
+        self.append_deferred_inner(
+            vol_id,
+            start_lba,
+            lba_count,
+            AppendPayload::Borrowed(payload),
+            vol_created_at,
+            None,
+        )
+    }
+
+    /// [`Self::append_deferred`] with a payload the caller already owns: it
+    /// becomes the pending entry's payload as is, with no copy.
+    pub fn append_deferred_owned(
+        &self,
+        vol_id: &str,
+        start_lba: Lba,
+        lba_count: u32,
+        payload: Arc<[u8]>,
+        vol_created_at: u64,
+    ) -> OnyxResult<BufferAppendTicket> {
+        self.append_deferred_inner(
+            vol_id,
+            start_lba,
+            lba_count,
+            AppendPayload::Owned(payload),
+            vol_created_at,
+            None,
+        )
     }
 
     /// Conditionally append a GC relocation while retaining its old physical
@@ -417,7 +444,7 @@ impl WriteBufferPool {
             vol_id,
             start_lba,
             lba_count,
-            payload,
+            AppendPayload::Borrowed(payload),
             vol_created_at,
             Some(relocation_source),
             validate,
@@ -429,7 +456,7 @@ impl WriteBufferPool {
         vol_id: &str,
         start_lba: Lba,
         lba_count: u32,
-        payload: &[u8],
+        payload: AppendPayload<'_>,
         vol_created_at: u64,
         relocation_source: Option<crate::space::extent::Extent>,
     ) -> OnyxResult<BufferAppendTicket> {
@@ -451,7 +478,7 @@ impl WriteBufferPool {
         vol_id: &str,
         start_lba: Lba,
         lba_count: u32,
-        payload: &[u8],
+        payload: AppendPayload<'_>,
         vol_created_at: u64,
         relocation_source: Option<crate::space::extent::Extent>,
         validate: impl FnOnce() -> OnyxResult<bool>,

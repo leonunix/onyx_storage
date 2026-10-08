@@ -632,6 +632,31 @@ struct LogRecord {
     slot_count: u32,
 }
 
+/// An append's payload: borrowed and copied into a fresh `Arc` by the append,
+/// or already owned and moved in. The ublk frontend reads a write's data from
+/// the kernel straight into an owned `Arc` (`ZoneManager::submit_write_deferred_filled`),
+/// so the kernel's copy is the only one before the payload is in the pool.
+pub enum AppendPayload<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Arc<[u8]>),
+}
+
+impl AppendPayload<'_> {
+    fn len(&self) -> usize {
+        match self {
+            AppendPayload::Borrowed(bytes) => bytes.len(),
+            AppendPayload::Owned(bytes) => bytes.len(),
+        }
+    }
+
+    fn into_arc(self) -> Arc<[u8]> {
+        match self {
+            AppendPayload::Borrowed(bytes) => Arc::from(bytes),
+            AppendPayload::Owned(bytes) => bytes,
+        }
+    }
+}
+
 struct PreparedAppend {
     vol_id: String,
     vid: Arc<str>,
