@@ -262,6 +262,13 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip least-loaded routing of ublk requests across the io
+    /// worker groups (4 channels of 8 workers) instead of round-robin.
+    /// Default `on`; `off` = the rotor.
+    IoWorkerJsq {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip handing a ublk WRITE's payload to the io worker as a
     /// pointer into the tag buffer instead of a `Vec` copy made on the queue
     /// thread. Default `on`; `off` = the copy.
@@ -1654,6 +1661,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("read-direct {s}"),
                 None => "read-direct".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::IoWorkerJsq { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "io-worker-jsq talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("io-worker-jsq {s}"),
+                None => "io-worker-jsq".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

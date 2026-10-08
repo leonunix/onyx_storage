@@ -53,6 +53,9 @@ WATCH_BY_KNOB = {
     # Self-proof is the knob reply (writes_direct/s only under ON,
     # writes_copied/s only under OFF); the copy ran on the ublk queue thread.
     "ublk-write-direct": "ublk-fio-volume",
+    # Self-proof is the knob reply (redirected/s only under ON); judge on the
+    # ublk split's qwait, then MiB/s.
+    "io-worker-jsq": "ublk-io-worker-",
 }
 
 
@@ -60,7 +63,8 @@ WATCH_BY_KNOB = {
 # by a thread class's sched_yield rate.
 REPLY_PROOF_KNOBS = {"raw-split", "durable-self-arm", "lv3-unlocked-reads",
                      "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel",
-                     "metadb-leaf-reuse", "read-direct", "ublk-write-direct"}
+                     "metadb-leaf-reuse", "read-direct", "ublk-write-direct",
+                     "io-worker-jsq"}
 
 
 def read_status(path):

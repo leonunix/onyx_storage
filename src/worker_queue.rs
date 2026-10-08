@@ -7,6 +7,7 @@
 //! exists and what it cost when it did not.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, SendError, Sender, TrySendError};
 
@@ -88,6 +89,30 @@ pub fn warn_if_over_receiver_bound(pool: &str, workers: usize) {
 pub struct WorkerQueue<T> {
     groups: Vec<Sender<T>>,
     rotor: AtomicUsize,
+    /// Items sent to each group and not yet [`LoadTicket::done`] — queued plus
+    /// in service. `Some` only for [`WorkerQueue::build_load_aware`].
+    load: Option<Arc<[GroupCount]>>,
+}
+
+/// One group's outstanding-item count, on its own cache line: the producers
+/// bump it on every send and the group's workers on every finished item.
+#[repr(align(128))]
+#[derive(Default)]
+pub struct GroupCount(AtomicUsize);
+
+/// A load-aware worker's handle on its group's count (see
+/// [`WorkerQueue::build_load_aware`]): call [`LoadTicket::done`] once per
+/// received item, when the worker is free for the next one.
+#[derive(Clone)]
+pub struct LoadTicket {
+    load: Arc<[GroupCount]>,
+    group: usize,
+}
+
+impl LoadTicket {
+    pub fn done(&self) {
+        self.load[self.group].0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl<T> WorkerQueue<T> {
@@ -116,9 +141,96 @@ impl<T> WorkerQueue<T> {
             Self {
                 groups,
                 rotor: AtomicUsize::new(0),
+                load: None,
             },
             receivers,
         )
+    }
+
+    /// [`Self::build`] plus per-group outstanding counts, so
+    /// [`Self::send_routed`] can route to the least-loaded group. Each worker
+    /// gets its receiver and a [`LoadTicket`] for its group.
+    ///
+    /// Why: with unbounded groups the rotor never skips a busy group, so an
+    /// item can queue behind 8 busy workers while another group's workers sit
+    /// parked. Four M/G/8 queues fed round-robin wait far longer than one
+    /// M/G/32 at the same utilisation; joining the shortest queue gets back to
+    /// the pooled wait without putting more receivers on one channel.
+    pub fn build_load_aware(
+        workers: usize,
+        total_capacity: Option<usize>,
+    ) -> (Self, Vec<(Receiver<T>, LoadTicket)>) {
+        let (mut queue, receivers) = Self::build(workers, total_capacity);
+        let load: Arc<[GroupCount]> = (0..queue.groups.len())
+            .map(|_| GroupCount::default())
+            .collect();
+        let sizes = group_sizes(workers);
+        let tickets = sizes
+            .iter()
+            .enumerate()
+            .flat_map(|(group, &size)| std::iter::repeat_n(group, size))
+            .map(|group| LoadTicket {
+                load: load.clone(),
+                group,
+            });
+        let paired = receivers.into_iter().zip(tickets).collect();
+        queue.load = Some(load);
+        (queue, paired)
+    }
+
+    /// Routes one item: to the group with the fewest outstanding items when
+    /// `least_loaded` and the queue is load-aware (ties go to the rotor's
+    /// pick, so an idle pool still spreads), else exactly [`Self::send`].
+    /// A load-aware queue counts every item either way, so the policy can be
+    /// flipped at runtime without skewing the counts. Returns whether the
+    /// least-loaded pick differed from the rotor's.
+    pub fn send_routed(&self, item: T, least_loaded: bool) -> Result<bool, SendError<T>> {
+        let Some(load) = self.load.as_ref() else {
+            return self.send(item).map(|()| false);
+        };
+        let groups = self.groups.len();
+        let start = self.rotor.fetch_add(1, Ordering::Relaxed) % groups;
+        let mut pick = start;
+        if least_loaded {
+            let mut best = load[start].0.load(Ordering::Relaxed);
+            for offset in 1..groups {
+                let group = (start + offset) % groups;
+                let n = load[group].0.load(Ordering::Relaxed);
+                if n < best {
+                    best = n;
+                    pick = group;
+                }
+            }
+        }
+        let mut item = item;
+        for offset in 0..groups {
+            let group = (pick + offset) % groups;
+            load[group].0.fetch_add(1, Ordering::Relaxed);
+            match self.groups[group].try_send(item) {
+                Ok(()) => return Ok(pick != start),
+                Err(TrySendError::Full(returned)) => item = returned,
+                Err(TrySendError::Disconnected(returned)) => {
+                    load[group].0.fetch_sub(1, Ordering::Relaxed);
+                    return Err(SendError(returned));
+                }
+            }
+            load[group].0.fetch_sub(1, Ordering::Relaxed);
+        }
+        load[pick].0.fetch_add(1, Ordering::Relaxed);
+        self.groups[pick]
+            .send(item)
+            .map(|()| pick != start)
+            .inspect_err(|_| {
+                load[pick].0.fetch_sub(1, Ordering::Relaxed);
+            })
+    }
+
+    /// Outstanding items per group (load-aware queues; empty otherwise).
+    pub fn group_loads(&self) -> Vec<usize> {
+        self.load
+            .as_ref()
+            .map(|load| load.iter().map(|c| c.0.load(Ordering::Relaxed)).collect())
+            .unwrap_or_default()
     }
 
     /// Number of underlying channels. Worth logging next to the pool size so a
@@ -244,6 +356,44 @@ mod tests {
             "past the requested total capacity it must report full"
         );
         drop(receivers);
+    }
+
+    /// Least-loaded routing skips a group whose workers have not finished,
+    /// and every worker's ticket points at its own group.
+    #[test]
+    fn least_loaded_routes_around_a_busy_group() {
+        let (queue, workers) = WorkerQueue::<u32>::build_load_aware(16, None);
+        assert_eq!(queue.groups(), 2);
+        assert!(workers[..8].iter().all(|(_, t)| t.group == 0));
+        assert!(workers[8..].iter().all(|(_, t)| t.group == 1));
+        // Group 0 takes 3 items nobody finishes; group 1 drains as it goes.
+        for item in 0..6u32 {
+            queue.send_routed(item, false).unwrap();
+        }
+        assert_eq!(queue.group_loads(), vec![3, 3]);
+        for _ in workers[8].0.try_iter() {
+            workers[8].1.done();
+        }
+        assert_eq!(queue.group_loads(), vec![3, 0]);
+        // Every new item goes to the idle group, whatever the rotor says.
+        for item in 0..4u32 {
+            queue.send_routed(item, true).unwrap();
+        }
+        assert_eq!(queue.group_loads(), vec![3, 4]);
+        assert_eq!(workers[8].0.try_iter().count(), 4);
+        assert_eq!(workers[0].0.try_iter().count(), 3);
+    }
+
+    /// Plain queues route exactly as before and report no loads.
+    #[test]
+    fn send_routed_on_a_plain_queue_is_the_rotor() {
+        let (queue, receivers) = WorkerQueue::<u32>::build(16, None);
+        for item in 0..4u32 {
+            assert!(!queue.send_routed(item, true).unwrap());
+        }
+        assert!(queue.group_loads().is_empty());
+        assert_eq!(receivers[0].try_iter().count(), 2);
+        assert_eq!(receivers[8].try_iter().count(), 2);
     }
 
     /// A dead pool must hand the item back rather than swallow it — callers

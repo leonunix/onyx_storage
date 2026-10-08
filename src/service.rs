@@ -1199,6 +1199,39 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // ublk requests routed to the least-loaded io worker group
+                // (`on`) or round-robin (`off`). The reply's `redirected`
+                // count moves only under `on`.
+                "io-worker-jsq" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::frontend::ublk::set_io_worker_jsq_enabled(true);
+                                tracing::info!("ublk io workers: least-loaded group");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::frontend::ublk::set_io_worker_jsq_enabled(false);
+                                tracing::info!("ublk io workers: round-robin groups");
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: io-worker-jsq [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (routed, redirected) = crate::frontend::ublk::io_worker_jsq_stats();
+                    let msg = format!(
+                        "routed={routed} redirected={redirected}\n{}\nok\n",
+                        if crate::frontend::ublk::io_worker_jsq_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // ublk WRITE payload handed to the io worker as a tag-buffer
                 // pointer (`on`) or a `Vec` copied on the queue thread (`off`).
                 "ublk-write-direct" => {

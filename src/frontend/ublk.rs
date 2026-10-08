@@ -22,7 +22,7 @@ use crate::buffer::pool::BufferAppendTicket;
 use crate::config::UblkConfig;
 use crate::error::{OnyxError, OnyxResult};
 use crate::types::{Lba, VolumeConfig, BLOCK_SIZE, SECTOR_SIZE};
-use crate::worker_queue::{group_sizes, WorkerQueue};
+use crate::worker_queue::{group_sizes, LoadTicket, WorkerQueue};
 use crate::zone::manager::ZoneManager;
 
 /// ublk target that routes IO through the ZoneManager
@@ -84,6 +84,60 @@ enum QueuedIoData {
         ptr: usize,
         len: usize,
     },
+}
+
+/// Route each request to the io worker group with the fewest outstanding
+/// requests instead of round-robin. Off = the rotor.
+///
+/// The pool's 32 workers sit on 4 channels of 8 (crossbeam's waker is
+/// O(parked receivers) under one mutex — `worker_queue::MAX_RECEIVERS_PER_CHANNEL`),
+/// and an unbounded group never reports full, so the rotor sends a request to
+/// a group whose 8 workers are all busy while another group's workers are
+/// parked. nvme-box 2026-10-08 (QD256 randrw 70/30): a read waited 665 us for
+/// a worker (51 % of its engine latency) while ~10 of 32 workers slept waiting
+/// for work; a 4 x M/G/8 round-robin simulation at the measured service times
+/// waits 5-7x longer than one M/G/32, and least-loaded routing recovers it.
+///
+/// Default on. Box A/B (6 interleaved 120 s segments, one process): read
+/// queue wait 569/839, 682/807, 877/908 us and engine-side read latency
+/// -19 / -7 / -3.5 %, write -18 / -5 / -6 % (on/off, every pair); MiB/s
+/// +3.1 / -3.9 / -3.4 % (mean -1.4 %, inside the spread, ring% 15..86). At
+/// fixed QD the host-visible MEAN latency therefore did not move: the wait left
+/// the engine's window (futex +11 %, ctx-sw +7.6 % — a redirected request wakes
+/// a parked worker that a busy group's finishing worker would not have needed).
+static IO_WORKER_JSQ: AtomicBool = AtomicBool::new(true);
+/// Requests the least-loaded pick sent somewhere other than the rotor's group.
+static JSQ_REDIRECTS: AtomicU64 = AtomicU64::new(0);
+/// Requests routed to the io worker pool.
+static IO_ROUTED: AtomicU64 = AtomicU64::new(0);
+
+pub fn io_worker_jsq_enabled() -> bool {
+    IO_WORKER_JSQ.load(Ordering::Relaxed)
+}
+
+pub fn set_io_worker_jsq_enabled(enabled: bool) {
+    IO_WORKER_JSQ.store(enabled, Ordering::Relaxed);
+}
+
+/// `(routed, redirected)` since start — the switch's self-proof: `redirected`
+/// moves only under `on`.
+pub fn io_worker_jsq_stats() -> (u64, u64) {
+    (
+        IO_ROUTED.load(Ordering::Relaxed),
+        JSQ_REDIRECTS.load(Ordering::Relaxed),
+    )
+}
+
+fn route_io(
+    queue: &WorkerQueue<QueuedIo>,
+    item: QueuedIo,
+) -> Result<(), crossbeam_channel::SendError<QueuedIo>> {
+    let redirected = queue.send_routed(item, io_worker_jsq_enabled())?;
+    IO_ROUTED.fetch_add(1, Ordering::Relaxed);
+    if redirected {
+        JSQ_REDIRECTS.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Hand a WRITE's payload to the io worker as a pointer into the tag buffer
@@ -505,12 +559,12 @@ fn spawn_io_workers(
     name_prefix: String,
     affinity_base: usize,
     ctx: IoWorkerContext,
-    receivers: Vec<Receiver<QueuedIo>>,
+    receivers: Vec<(Receiver<QueuedIo>, LoadTicket)>,
 ) -> Vec<JoinHandle<()>> {
     receivers
         .into_iter()
         .enumerate()
-        .map(|(worker_idx, rx)| {
+        .map(|(worker_idx, (rx, ticket))| {
             let ctx = ctx.clone();
             let name = format!("{name_prefix}{worker_idx}");
             thread::Builder::new()
@@ -546,6 +600,9 @@ fn spawn_io_workers(
                                 )
                             }
                         };
+                        // Free for the next item: what is left (durability
+                        // handoff, completion send) does not block.
+                        ticket.done();
                         let worker_ns = worker_start.elapsed().as_nanos() as u64;
                         let res = match result {
                             IoWorkerResult::Complete(res) => res,
@@ -998,7 +1055,7 @@ impl OnyxUblkTarget {
             } else {
                 queue_workers * nr_queues as usize
             };
-            let (queue, receivers) = WorkerQueue::<QueuedIo>::build(total, None);
+            let (queue, receivers) = WorkerQueue::<QueuedIo>::build_load_aware(total, None);
             let groups = queue.groups();
             let handles = spawn_io_workers(
                 "ublk-io-worker-".to_string(),
@@ -1097,7 +1154,8 @@ impl OnyxUblkTarget {
             let (private_tx, worker_handles) = match shared_tx.as_ref() {
                 Some(_) => (None, Vec::new()),
                 None => {
-                    let (queue, receivers) = WorkerQueue::<QueuedIo>::build(queue_workers, None);
+                    let (queue, receivers) =
+                        WorkerQueue::<QueuedIo>::build_load_aware(queue_workers, None);
                     let handles = spawn_io_workers(
                         format!("ublk-q{qid}-worker-"),
                         qid as usize * queue_workers,
@@ -1218,7 +1276,7 @@ impl OnyxUblkTarget {
                         sinks: sinks_for_io.clone(),
                     };
                     drop(bufs);
-                    if submit_tx.send(queued).is_err() {
+                    if route_io(&submit_tx, queued).is_err() {
                         tracing::warn!(qid, tag, "ublk queue workers stopped");
                         let bufs = io_bufs.borrow();
                         if let Err(err) = q.complete_io_cmd_unified(
@@ -1241,7 +1299,7 @@ impl OnyxUblkTarget {
                     queued_at,
                     sinks: sinks_for_io.clone(),
                 };
-                if submit_tx.send(queued).is_err() {
+                if route_io(&submit_tx, queued).is_err() {
                     tracing::warn!(qid, tag, "ublk queue workers stopped");
                     let bufs = io_bufs.borrow();
                     if let Err(err) = q.complete_io_cmd_unified(

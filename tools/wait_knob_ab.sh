@@ -93,6 +93,15 @@
 #                      Default ON. Self-proof is the knob reply: writes_direct/s
 #                      moves only under ON, writes_copied/s only under OFF.
 #                      Judge: write latency, then read latency (same thread).
+#   io-worker-jsq      a ublk request goes to the io worker group (4 channels of
+#                      8) with the fewest outstanding requests instead of
+#                      round-robin, which queues behind a busy group while
+#                      another group's workers are parked. Default ON
+#                      (2026-10-08 jsq1: qwait and engine latency down every
+#                      pair, MiB/s flat).
+#                      Self-proof is the knob reply: redirected/s moves only
+#                      under ON. Judge: the report's ublk split (rd/wr qwait),
+#                      then MiB/s (= end-to-end at fixed QD), then latency.
 #
 # CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
 # `cpu_ledger_2_channel_spin_yield`).
@@ -134,7 +143,7 @@ ATTACH=${ATTACH:-0}
 # with partial resets) — every MiB/s or IOPS comparison between segments far
 # apart in fio time is confounded by it. FIO_EXTRA="" restores the old shape.
 FIO_EXTRA=${FIO_EXTRA---norandommap}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|ublk-write-direct}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|ublk-write-direct|io-worker-jsq}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -228,7 +237,7 @@ fi
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct ublk-write-direct"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct ublk-write-direct io-worker-jsq"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)
