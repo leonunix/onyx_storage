@@ -1165,6 +1165,40 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Foreground reads decoded straight into the host buffer
+                // (needs `read-inline`). The reply carries the direct-DMA,
+                // direct-decode and staged read counters ahead of the state
+                // line: under `off` none of them move.
+                "read-direct" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::io::read_pool::set_read_direct_enabled(true);
+                                tracing::info!("foreground reads: decoded into the host buffer");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::io::read_pool::set_read_direct_enabled(false);
+                                tracing::info!("foreground reads: Vec per read, then copied");
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: read-direct [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (dma, decode, staged) = crate::io::read_pool::read_direct_stats();
+                    let msg = format!(
+                        "direct_dma={dma} direct_decode={decode} staged={staged}\n{}\nok\n",
+                        if crate::io::read_pool::read_direct_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Park-first receives on the foreground IO path (ublk io
                 // worker request wait, read-pool reply wait). `off` is crossbeam's own
                 // `recv`, which spins 127 PAUSE + 4 `sched_yield` before it

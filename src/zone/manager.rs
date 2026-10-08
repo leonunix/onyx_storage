@@ -7,7 +7,7 @@ use crate::buffer::flush::BufferFlusher;
 use crate::buffer::pool::{BufferAppendTicket, WriteBufferPool};
 use crate::error::OnyxResult;
 use crate::io::engine::IoEngine;
-use crate::io::read_pool::{ForegroundRead, ReadPool};
+use crate::io::read_pool::{ForegroundDst, ForegroundRead, ReadPool};
 use crate::meta::schema::BlockmapValue;
 use crate::meta::store::MetaStore;
 use crate::metrics::EngineMetrics;
@@ -123,6 +123,29 @@ fn copy_pending_block(
     }
     dst.copy_from_slice(&payload[offset..end]);
     true
+}
+
+/// Split `buf` into the byte ranges `(start, len)` (any order), returned in
+/// the order given. `None` if two ranges overlap or one runs past the end.
+fn carve_disjoint<'a>(buf: &'a mut [u8], ranges: &[(usize, usize)]) -> Option<Vec<&'a mut [u8]>> {
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_unstable_by_key(|&i| ranges[i].0);
+    let mut out: Vec<Option<&'a mut [u8]>> = (0..ranges.len()).map(|_| None).collect();
+    let mut rest = buf;
+    let mut base = 0usize;
+    for i in order {
+        let (start, len) = ranges[i];
+        let skip = start.checked_sub(base)?;
+        if skip.checked_add(len)? > rest.len() {
+            return None;
+        }
+        let (_, tail) = std::mem::take(&mut rest).split_at_mut(skip);
+        let (piece, tail) = tail.split_at_mut(len);
+        out[i] = Some(piece);
+        rest = tail;
+        base = start + len;
+    }
+    out.into_iter().collect()
 }
 
 /// Routes IO across LBAs.
@@ -787,7 +810,13 @@ impl ZoneManager {
         // submit, and other workers run in parallel.
         #[cfg(any(test, feature = "diagnostic-metrics"))]
         let pass4_start = Instant::now();
-        let pass4_result = if let Some(pool) = self.read_pool.as_deref() {
+        let pass4_result = if let Some(pool) = self
+            .read_pool
+            .as_deref()
+            .filter(|pool| pool.foreground_into_ready())
+        {
+            Self::read_lv3_into(pool, raw_extents, groups, out_buf)
+        } else if let Some(pool) = self.read_pool.as_deref() {
             let mut reads = Vec::with_capacity(raw_extents.len() + groups.len());
             let mut raw_slots = Vec::with_capacity(raw_extents.len());
             let mut _hazard_guards = Vec::with_capacity(raw_extents.len());
@@ -902,6 +931,75 @@ impl ZoneManager {
         pass4_result.map(|_| ReadBatchOutcome::Complete)
     }
 
+    /// Pass 4 decoded straight into `out_buf` (`ReadPool::read_foreground_into`):
+    /// each raw extent gets its run of output blocks, each unit either its
+    /// whole run (every LBA wanted, in order) or one block per wanted LBA.
+    /// The hazard guards stay held until the reads return.
+    fn read_lv3_into(
+        pool: &ReadPool,
+        raw_extents: Vec<RawExtentGroup>,
+        groups: HashMap<ReadUnitKey, ReadUnitGroup>,
+        out_buf: &mut [u8],
+    ) -> OnyxResult<()> {
+        let bs = BLOCK_SIZE as usize;
+        let mut reads = Vec::with_capacity(raw_extents.len() + groups.len());
+        // Per read: `None` = whole, `Some(offsets_in_unit)` = members.
+        let mut shapes: Vec<Option<Vec<u16>>> = Vec::with_capacity(reads.capacity());
+        // `(byte start, len)` of every destination, in read order.
+        let mut ranges = Vec::with_capacity(reads.capacity());
+        let mut _hazard_guards = Vec::with_capacity(reads.capacity());
+        for raw in raw_extents {
+            ranges.push((raw.start_slot * bs, raw.mappings.len() * bs));
+            shapes.push(None);
+            _hazard_guards.push(raw._hazard_guards);
+            reads.push(ForegroundRead::RawExtent(raw.mappings));
+        }
+        for (_, mut group) in groups {
+            group.members.sort_unstable();
+            let lbas = group.mapping.unit_lba_count as usize;
+            let first_slot = group.members.first().map_or(0, |m| m.0);
+            let whole = group.members.len() == lbas
+                && group.mapping.unit_original_size as usize == lbas * bs
+                && group
+                    .members
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &(slot, offset))| slot == first_slot + k && offset as usize == k);
+            if whole {
+                ranges.push((first_slot * bs, lbas * bs));
+                shapes.push(None);
+            } else {
+                ranges.extend(group.members.iter().map(|&(slot, _)| (slot * bs, bs)));
+                shapes.push(Some(group.members.iter().map(|m| m.1).collect()));
+            }
+            _hazard_guards.push(group._hazard_guards);
+            reads.push(ForegroundRead::Unit(group.mapping));
+        }
+        let buf_len = out_buf.len();
+        let pieces = carve_disjoint(out_buf, &ranges).ok_or_else(|| {
+            crate::error::OnyxError::Config(format!(
+                "foreground read destinations overlap or exceed the {buf_len}-byte buffer"
+            ))
+        })?;
+        let mut pieces = pieces.into_iter();
+        let mut with_dst = Vec::with_capacity(reads.len());
+        for (read, shape) in reads.into_iter().zip(shapes) {
+            let dst = match shape {
+                None => pieces.next().map(ForegroundDst::Whole),
+                Some(offsets) => offsets
+                    .into_iter()
+                    .map(|offset| pieces.next().map(|block| (block, offset)))
+                    .collect::<Option<Vec<_>>>()
+                    .map(ForegroundDst::Members),
+            };
+            let dst = dst.ok_or_else(|| {
+                crate::error::OnyxError::Config("foreground read destination missing".into())
+            })?;
+            with_dst.push((read, dst));
+        }
+        pool.read_foreground_into(with_dst)
+    }
+
     /// Copy each `(slot, offset_in_unit)` member's 4 KB from the decoded unit
     /// payload into the caller's output buffer, bumping per-LBA metrics.
     fn fan_out_unit(
@@ -1011,5 +1109,29 @@ mod foreground_activity_tests {
         });
         assert_eq!(failure, Err("injected read failure"));
         assert_eq!(metrics.foreground_io_outstanding.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod carve_tests {
+    use super::carve_disjoint;
+
+    #[test]
+    fn carve_returns_pieces_in_request_order() {
+        let mut buf: Vec<u8> = (0..16).collect();
+        let pieces = carve_disjoint(&mut buf, &[(8, 4), (0, 2), (12, 4)]).unwrap();
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(&*pieces[0], &[8, 9, 10, 11]);
+        assert_eq!(&*pieces[1], &[0, 1]);
+        assert_eq!(&*pieces[2], &[12, 13, 14, 15]);
+    }
+
+    #[test]
+    fn carve_refuses_overlap_and_overrun() {
+        let mut buf = vec![0u8; 16];
+        assert!(carve_disjoint(&mut buf, &[(0, 8), (4, 4)]).is_none());
+        assert!(carve_disjoint(&mut buf, &[(12, 8)]).is_none());
+        assert!(carve_disjoint(&mut buf, &[(usize::MAX, 2)]).is_none());
+        assert_eq!(carve_disjoint(&mut buf, &[]).unwrap().len(), 0);
     }
 }

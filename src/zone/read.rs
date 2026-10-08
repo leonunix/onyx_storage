@@ -149,6 +149,80 @@ pub(crate) fn decode_unit_with_crc_accounting<'a>(
     metrics: &EngineMetrics,
     count_crc_error: bool,
 ) -> OnyxResult<UnitPayload<'a>> {
+    let compressed = verify_unit_crc(raw, mapping, metrics, count_crc_error)?;
+    if mapping.is_uncompressed() {
+        let needed = mapping.unit_original_size as usize;
+        if needed > compressed.len() {
+            return Err(OnyxError::Compress(format!(
+                "uncompressed unit too small: {} bytes, need {needed}",
+                compressed.len()
+            )));
+        }
+        Ok(UnitPayload::Borrowed(&compressed[..needed]))
+    } else {
+        let mut decompressed = vec![0u8; mapping.unit_original_size as usize];
+        decompress_unit_into(compressed, mapping, metrics, &mut decompressed)?;
+        Ok(UnitPayload::Owned(decompressed))
+    }
+}
+
+/// Decode a CRC-verified unit (the slice [`verify_unit_crc`] returned) into
+/// `dst`, which must hold `unit_original_size` bytes: the codec writes there
+/// directly, an uncompressed unit is copied once.
+pub(crate) fn decode_verified_unit_into(
+    compressed: &[u8],
+    mapping: &crate::meta::schema::BlockmapValue,
+    metrics: &EngineMetrics,
+    dst: &mut [u8],
+) -> OnyxResult<()> {
+    let needed = mapping.unit_original_size as usize;
+    if dst.len() != needed {
+        return Err(OnyxError::Compress(format!(
+            "unit destination is {} bytes, unit decodes to {needed}",
+            dst.len()
+        )));
+    }
+    if mapping.is_uncompressed() {
+        if needed > compressed.len() {
+            return Err(OnyxError::Compress(format!(
+                "uncompressed unit too small: {} bytes, need {needed}",
+                compressed.len()
+            )));
+        }
+        dst.copy_from_slice(&compressed[..needed]);
+        Ok(())
+    } else {
+        decompress_unit_into(compressed, mapping, metrics, dst)
+    }
+}
+
+fn decompress_unit_into(
+    compressed: &[u8],
+    mapping: &crate::meta::schema::BlockmapValue,
+    metrics: &EngineMetrics,
+    dst: &mut [u8],
+) -> OnyxResult<()> {
+    let algo = CompressionAlgo::from_u8(mapping.compression).unwrap_or(CompressionAlgo::None);
+    let codec = create_compressor(algo);
+    if let Err(err) = codec.decompress(compressed, dst, mapping.unit_original_size as usize) {
+        metrics
+            .read_decompress_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Check a unit's CRC over its on-disk bytes inside `raw` (the buffer read at
+/// `compressed_read_size`) and return those bytes. A mismatch bumps
+/// `read_crc_errors` and logs the victim's write record and PBA trail when
+/// `count_crc_error`, else logs at debug (dedup probes).
+pub(crate) fn verify_unit_crc<'a>(
+    raw: &'a [u8],
+    mapping: &crate::meta::schema::BlockmapValue,
+    metrics: &EngineMetrics,
+    count_crc_error: bool,
+) -> OnyxResult<&'a [u8]> {
     use std::sync::atomic::Ordering;
 
     let (start, end) = mapping.compressed_slice_range();
@@ -235,32 +309,7 @@ pub(crate) fn decode_unit_with_crc_accounting<'a>(
             actual: actual_crc,
         });
     }
-
-    if mapping.is_uncompressed() {
-        let needed = mapping.unit_original_size as usize;
-        if needed > compressed.len() {
-            return Err(OnyxError::Compress(format!(
-                "uncompressed unit too small: {} bytes, need {needed}",
-                compressed.len()
-            )));
-        }
-        Ok(UnitPayload::Borrowed(&compressed[..needed]))
-    } else {
-        let algo = CompressionAlgo::from_u8(mapping.compression).unwrap_or(CompressionAlgo::None);
-        let codec = create_compressor(algo);
-        let mut decompressed = vec![0u8; mapping.unit_original_size as usize];
-        if let Err(err) = codec.decompress(
-            compressed,
-            &mut decompressed,
-            mapping.unit_original_size as usize,
-        ) {
-            metrics
-                .read_decompress_errors
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(err);
-        }
-        Ok(UnitPayload::Owned(decompressed))
-    }
+    Ok(compressed)
 }
 
 /// Pure slice helper — extract the 4 KB LBA at `offset_in_unit` from a decoded

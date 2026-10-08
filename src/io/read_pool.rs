@@ -53,7 +53,8 @@ use crate::meta::schema::BlockmapValue;
 use crate::metrics::{EngineMetrics, ReadPoolClass};
 use crate::types::BLOCK_SIZE;
 use crate::zone::read::{
-    decode_unit_with_crc_accounting, extract_lba_from_compressed_with_crc_accounting,
+    decode_unit_with_crc_accounting, decode_verified_unit_into,
+    extract_lba_from_compressed_with_crc_accounting, verify_unit_crc,
 };
 
 /// Maximum requests folded into one `submit_batch` per worker iteration.
@@ -235,10 +236,62 @@ pub enum ForegroundRead {
     Unit(BlockmapValue),
 }
 
+/// Where one [`ForegroundRead`]'s decoded bytes land in the host IO buffer
+/// (`ReadPool::read_foreground_into`).
+pub enum ForegroundDst<'a> {
+    /// The read decodes to exactly this slice: a raw extent, or a unit the
+    /// request wants every LBA of, at consecutive output blocks in order.
+    Whole(&'a mut [u8]),
+    /// Only some of a unit's LBAs are wanted: `(output block, offset_in_unit)`.
+    Members(Vec<(&'a mut [u8], u16)>),
+}
+
+/// Decode foreground reads straight into the host IO buffer
+/// (`ReadPool::read_foreground_into`) instead of returning a `Vec` per read
+/// that the zone manager then copies in. Needs `read-inline` on. Off = the
+/// `read_foreground` path.
+///
+/// A raw 4 KiB read used to be copied twice after the device DMA — scratch to
+/// a fresh `Vec` (`decode_raw_extent`), `Vec` to the ublk buffer — on the io
+/// worker, inside the read's latency (c1 ledger 2026-10-07: 0.74 CPU of
+/// io-worker `memmove`). With this on, a raw extent DMAs into the ublk buffer
+/// and is CRC-checked there: the kernel's copy into the bio is the only one.
+static READ_DIRECT: AtomicBool = AtomicBool::new(true);
+/// Reads the device wrote straight into the host buffer (no CPU copy).
+static DIRECT_DMA_READS: AtomicU64 = AtomicU64::new(0);
+/// Compressed units decoded straight into the host buffer.
+static DIRECT_DECODES: AtomicU64 = AtomicU64::new(0);
+/// Reads staged in scratch and copied out (partial units, unaligned buffers).
+static STAGED_READS: AtomicU64 = AtomicU64::new(0);
+
+/// chunklet's O_DIRECT rule (`is_direct_aligned`): pointer, offset and length
+/// all on 4 KiB, or the read silently bounces through an allocation + copy.
+const DIRECT_DMA_ALIGN: usize = 4096;
+
+pub fn read_direct_enabled() -> bool {
+    READ_DIRECT.load(Ordering::Relaxed)
+}
+
+pub fn set_read_direct_enabled(enabled: bool) {
+    READ_DIRECT.store(enabled, Ordering::Relaxed);
+}
+
+/// `(direct_dma, direct_decode, staged)` reads since process start: the
+/// self-proof that `read-direct` took effect.
+pub fn read_direct_stats() -> (u64, u64, u64) {
+    (
+        DIRECT_DMA_READS.load(Ordering::Relaxed),
+        DIRECT_DECODES.load(Ordering::Relaxed),
+        STAGED_READS.load(Ordering::Relaxed),
+    )
+}
+
 thread_local! {
     /// The inline path's read buffers, kept per caller thread like a pool
     /// worker's `BatchScratch`.
     static INLINE_BUFS: RefCell<Vec<AlignedBuf>> = const { RefCell::new(Vec::new()) };
+    /// Decode target for a compressed unit the request wants only part of.
+    static DECODE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 impl ReadPool {
@@ -610,6 +663,170 @@ impl ReadPool {
                 }
             }
             results
+        })
+    }
+
+    /// Whether [`Self::read_foreground_into`] serves foreground reads now.
+    pub fn foreground_into_ready(&self) -> bool {
+        self.inline.is_some() && read_inline_enabled() && read_direct_enabled()
+    }
+
+    /// Every LV3 read of one foreground host IO, decoded straight into the
+    /// host's buffer: read `i`'s bytes belong at `reads[i].1`. Runs inline on
+    /// this thread as one `read_many_at` (check [`Self::foreground_into_ready`]).
+    ///
+    /// A raw extent, or an uncompressed unit wanted whole, is read by the
+    /// device straight into its destination when that is 4 KiB aligned and its
+    /// CRC is checked in place: no CPU copy. A compressed unit wanted whole is
+    /// read into scratch and decoded into its destination. Only a unit wanted
+    /// in part (or an unaligned destination) still stages and copies out.
+    /// Stops at the first error; a failed read's destination bytes are
+    /// undefined, the host IO fails as a whole.
+    pub fn read_foreground_into(
+        &self,
+        reads: Vec<(ForegroundRead, ForegroundDst<'_>)>,
+    ) -> OnyxResult<()> {
+        let inline = self.inline.as_ref().ok_or_else(|| {
+            OnyxError::Config("read_foreground_into needs the inline (chunklet) reader".into())
+        })?;
+        let bs = inline.block_size as usize;
+        let mut requests = Vec::with_capacity(reads.len());
+        let mut dsts = Vec::with_capacity(reads.len());
+        let mut sizes = Vec::with_capacity(reads.len());
+        let mut direct = Vec::with_capacity(reads.len());
+        for (read, dst) in reads {
+            let (mapping, raw_extent) = match read {
+                ForegroundRead::RawExtent(mappings) => {
+                    validate_raw_extent(&mappings)?;
+                    let first = mappings.first().copied().ok_or_else(|| {
+                        OnyxError::Config(
+                            "ReadPool raw extent requires at least one mapping".into(),
+                        )
+                    })?;
+                    (first, Some(mappings))
+                }
+                ForegroundRead::Unit(mapping) => (mapping, None),
+            };
+            let req = ReadRequest {
+                mapping,
+                reply: None,
+                #[cfg(any(test, feature = "diagnostic-metrics"))]
+                enqueued_at: Instant::now(),
+                purpose: ReadPurpose::Foreground,
+                return_unit: true,
+                raw_extent,
+            };
+            let read_size = req.read_size(bs);
+            if read_size == 0 {
+                return Err(OnyxError::Compress(
+                    "ReadPool: zero-length compressed unit".into(),
+                ));
+            }
+            let dma_into_dst = match &dst {
+                ForegroundDst::Whole(d) => {
+                    let decoded_len = match &req.raw_extent {
+                        Some(mappings) => mappings.len() * bs,
+                        None => req.mapping.unit_original_size as usize,
+                    };
+                    if d.len() != decoded_len {
+                        return Err(OnyxError::Config(format!(
+                            "foreground read destination is {} bytes, read decodes to {decoded_len}",
+                            d.len()
+                        )));
+                    }
+                    let raw_on_disk = req.raw_extent.is_some()
+                        || (req.mapping.is_uncompressed()
+                            && req.mapping.slot_offset == 0
+                            && req.mapping.unit_compressed_size == req.mapping.unit_original_size
+                            && read_size == decoded_len);
+                    raw_on_disk && (d.as_ptr() as usize).is_multiple_of(DIRECT_DMA_ALIGN)
+                }
+                ForegroundDst::Members(_) => {
+                    if req.raw_extent.is_some() {
+                        return Err(OnyxError::Config(
+                            "foreground raw extent needs a whole destination".into(),
+                        ));
+                    }
+                    false
+                }
+            };
+            requests.push(req);
+            dsts.push(dst);
+            sizes.push(read_size);
+            direct.push(dma_into_dst);
+        }
+        INLINE_CALLS.fetch_add(1, Ordering::Relaxed);
+        INLINE_READS.fetch_add(requests.len() as u64, Ordering::Relaxed);
+
+        INLINE_BUFS.with(|bufs| {
+            let mut bufs = bufs.borrow_mut();
+            let staged_sizes = sizes
+                .iter()
+                .zip(&direct)
+                .filter(|(_, &d)| !d)
+                .map(|(&size, _)| size);
+            for (i, size) in staged_sizes.enumerate() {
+                if i == bufs.len() {
+                    bufs.push(AlignedBuf::new(size, inline.use_hugepages)?);
+                } else if bufs[i].len() < size {
+                    bufs[i] = AlignedBuf::new(size, inline.use_hugepages)?;
+                }
+            }
+            let res = {
+                let mut scratch = bufs.iter_mut();
+                let mut ops: Vec<(u64, &mut [u8])> = Vec::with_capacity(requests.len());
+                for (i, dst) in dsts.iter_mut().enumerate() {
+                    let offset = (requests[i].start_pba().0 + inline.pba_offset) * bs as u64;
+                    let buf: &mut [u8] = match (direct[i], dst) {
+                        (true, ForegroundDst::Whole(d)) => d,
+                        _ => match scratch.next() {
+                            Some(s) => &mut s.as_mut_slice()[..sizes[i]],
+                            None => {
+                                return Err(OnyxError::Config(
+                                    "read_foreground_into: scratch not sized".into(),
+                                ))
+                            }
+                        },
+                    };
+                    ops.push((offset, buf));
+                }
+                inline.backend.read_many_at(&mut ops)
+            };
+            if let Err(e) = res {
+                return Err(OnyxError::Device {
+                    path: std::path::PathBuf::from("chunklet"),
+                    reason: format!("chunklet read_many_at failed: {e}"),
+                });
+            }
+            let mut scratch = bufs.iter();
+            for (i, dst) in dsts.iter_mut().enumerate() {
+                let req = &requests[i];
+                let staged = if direct[i] {
+                    None
+                } else {
+                    scratch.next().map(|s| &s.as_slice()[..sizes[i]])
+                };
+                self.metrics.lv3_read_ops.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .lv3_read_compressed_bytes
+                    .fetch_add(sizes[i] as u64, Ordering::Relaxed);
+                #[cfg(any(test, feature = "diagnostic-metrics"))]
+                let decode_start = Instant::now();
+                let result = decode_into(&self.metrics, req, staged, dst, bs);
+                crate::diagnostic_metrics! {
+                    self.metrics.record_read_pool_decode_ns(
+                        ReadPoolClass::Foreground,
+                        elapsed_ns(decode_start),
+                    );
+                }
+                if let Err(e) = result {
+                    if let OnyxError::CrcMismatch { expected, actual } = &e {
+                        note_crc_mismatch(&self.metrics, INLINE_WORKER, req, *expected, *actual);
+                    }
+                    return Err(e);
+                }
+            }
+            Ok(())
         })
     }
 
@@ -1153,6 +1370,120 @@ fn decode_request(
         extract_lba_from_compressed_with_crc_accounting(buf, &req.mapping, metrics, count_crc_error)
     };
     if let Err(OnyxError::CrcMismatch { expected, actual }) = &result {
+        note_crc_mismatch(metrics, worker_idx, req, *expected, *actual);
+    }
+    crate::diagnostic_metrics! {
+        metrics.record_read_pool_decode_ns(_class, elapsed_ns(decode_start));
+    }
+    result
+}
+
+/// CRC + decode of one inline foreground read into its host destination.
+/// `staged` is the scratch the device read into; `None` when it read straight
+/// into a whole `dst` (raw bytes, checked in place). Per-LBA hit metrics match
+/// `decode_raw_extent` + `ZoneManager::fan_out_unit`.
+fn decode_into(
+    metrics: &EngineMetrics,
+    req: &ReadRequest,
+    staged: Option<&[u8]>,
+    dst: &mut ForegroundDst<'_>,
+    bs: usize,
+) -> OnyxResult<()> {
+    let record_lbas = |lbas: usize| {
+        metrics
+            .read_lv3_hits
+            .fetch_add(lbas as u64, Ordering::Relaxed);
+        metrics
+            .lv3_read_decompressed_bytes
+            .fetch_add((lbas * bs) as u64, Ordering::Relaxed);
+    };
+    match (staged, dst) {
+        (None, ForegroundDst::Whole(d)) => {
+            DIRECT_DMA_READS.fetch_add(1, Ordering::Relaxed);
+            match &req.raw_extent {
+                Some(mappings) => verify_raw_extent(d, mappings, metrics),
+                None => {
+                    verify_unit_crc(d, &req.mapping, metrics, true)?;
+                    record_lbas(d.len() / bs);
+                    Ok(())
+                }
+            }
+        }
+        (Some(raw), ForegroundDst::Whole(d)) => match &req.raw_extent {
+            Some(mappings) => {
+                verify_raw_extent(raw, mappings, metrics)?;
+                STAGED_READS.fetch_add(1, Ordering::Relaxed);
+                d.copy_from_slice(&raw[..d.len()]);
+                Ok(())
+            }
+            None => {
+                let compressed = verify_unit_crc(raw, &req.mapping, metrics, true)?;
+                decode_verified_unit_into(compressed, &req.mapping, metrics, d)?;
+                if req.mapping.is_uncompressed() {
+                    STAGED_READS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    DIRECT_DECODES.fetch_add(1, Ordering::Relaxed);
+                }
+                record_lbas(d.len() / bs);
+                Ok(())
+            }
+        },
+        (Some(raw), ForegroundDst::Members(members)) => {
+            STAGED_READS.fetch_add(1, Ordering::Relaxed);
+            let compressed = verify_unit_crc(raw, &req.mapping, metrics, true)?;
+            let copy_members = |payload: &[u8], members: &mut Vec<(&mut [u8], u16)>| {
+                for (block, offset_in_unit) in members.iter_mut() {
+                    let off = *offset_in_unit as usize * bs;
+                    let end = off + bs;
+                    if end > payload.len() || block.len() != bs {
+                        return Err(OnyxError::Compress(format!(
+                            "unit payload too small for offset_in_unit={offset_in_unit}: \
+                             need {off}..{end}, have {}",
+                            payload.len()
+                        )));
+                    }
+                    block.copy_from_slice(&payload[off..end]);
+                    record_lbas(1);
+                }
+                Ok(())
+            };
+            let needed = req.mapping.unit_original_size as usize;
+            if req.mapping.is_uncompressed() {
+                if needed > compressed.len() {
+                    return Err(OnyxError::Compress(format!(
+                        "uncompressed unit too small: {} bytes, need {needed}",
+                        compressed.len()
+                    )));
+                }
+                copy_members(&compressed[..needed], members)
+            } else {
+                DECODE_SCRATCH.with(|scratch| {
+                    let mut scratch = scratch.borrow_mut();
+                    if scratch.len() < needed {
+                        scratch.resize(needed, 0);
+                    }
+                    let payload = &mut scratch[..needed];
+                    decode_verified_unit_into(compressed, &req.mapping, metrics, payload)?;
+                    copy_members(payload, members)
+                })
+            }
+        }
+        (None, ForegroundDst::Members(_)) => Err(OnyxError::Config(
+            "read_foreground_into: direct read without a whole destination".into(),
+        )),
+    }
+}
+
+/// Log + count a CRC mismatch on one decoded read: debug for dedup probes
+/// (expected when content moved), warn + victim forensics otherwise.
+fn note_crc_mismatch(
+    metrics: &EngineMetrics,
+    worker_idx: usize,
+    req: &ReadRequest,
+    expected: u32,
+    actual: u32,
+) {
+    {
         record_purpose_mismatch(metrics, req.purpose);
         if matches!(
             req.purpose,
@@ -1169,8 +1500,8 @@ fn decode_request(
                 unit_original_size = req.mapping.unit_original_size,
                 unit_lba_count = req.mapping.unit_lba_count,
                 offset_in_unit = req.mapping.offset_in_unit,
-                expected_crc = *expected,
-                actual_crc = *actual,
+                expected_crc = expected,
+                actual_crc = actual,
                 raw_extent_blocks = req.raw_extent.as_ref().map_or(0, Vec::len),
                 "read-pool: dedup verify mismatch"
             );
@@ -1184,18 +1515,14 @@ fn decode_request(
                 unit_original_size = req.mapping.unit_original_size,
                 unit_lba_count = req.mapping.unit_lba_count,
                 offset_in_unit = req.mapping.offset_in_unit,
-                expected_crc = *expected,
-                actual_crc = *actual,
+                expected_crc = expected,
+                actual_crc = actual,
                 raw_extent_blocks = req.raw_extent.as_ref().map_or(0, Vec::len),
                 "read-pool: CRC mismatch"
             );
             dump_crc_victim_forensics(&req.mapping, req.raw_extent.as_deref());
         }
     }
-    crate::diagnostic_metrics! {
-        metrics.record_read_pool_decode_ns(_class, elapsed_ns(decode_start));
-    }
-    result
 }
 
 /// DIAGNOSTIC (replay CRC hunt): per-victim forensics — last LV3 write record
@@ -1283,6 +1610,17 @@ fn decode_raw_extent(
     mappings: &[BlockmapValue],
     metrics: &EngineMetrics,
 ) -> OnyxResult<Vec<u8>> {
+    verify_raw_extent(raw, mappings, metrics)?;
+    Ok(raw[..mappings.len() * BLOCK_SIZE as usize].to_vec())
+}
+
+/// Per-block CRC check of a raw extent's bytes (`raw` may be longer); counts
+/// the extent's LBAs as LV3 hits on success.
+fn verify_raw_extent(
+    raw: &[u8],
+    mappings: &[BlockmapValue],
+    metrics: &EngineMetrics,
+) -> OnyxResult<()> {
     let bs = BLOCK_SIZE as usize;
     let expected = mappings.len() * bs;
     if raw.len() < expected {
@@ -1312,7 +1650,7 @@ fn decode_raw_extent(
     metrics
         .lv3_read_decompressed_bytes
         .fetch_add(expected as u64, Ordering::Relaxed);
-    Ok(raw[..expected].to_vec())
+    Ok(())
 }
 
 fn validate_raw_extent(mappings: &[BlockmapValue]) -> OnyxResult<()> {

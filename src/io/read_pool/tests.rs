@@ -583,3 +583,192 @@ fn read_foreground_inline_reports_crc_mismatch() {
     assert!(matches!(results[1], Err(OnyxError::CrcMismatch { .. })));
     assert_eq!(metrics.read_crc_errors.load(Ordering::Relaxed), 1);
 }
+
+/// An LZ4 unit of two compressible 4 KiB blocks at PBA 8, on the fixture's
+/// device. Returns the mapping and the decoded bytes.
+fn write_lz4_unit(tmp: &NamedTempFile) -> (BlockmapValue, Vec<u8>) {
+    let engine = IoEngine::new_raw(
+        RawDevice::open_or_create(tmp.path(), 4 * 1024 * 1024).unwrap(),
+        false,
+    );
+    let mut decoded = vec![0u8; 2 * BLOCK_SIZE as usize];
+    for (i, chunk) in decoded.chunks_mut(BLOCK_SIZE as usize).enumerate() {
+        for (j, b) in chunk.iter_mut().enumerate() {
+            *b = (0x30 + i as u8).wrapping_add((j % 7) as u8);
+        }
+    }
+    let compressed = lz4_flex::block::compress(&decoded);
+    assert!(compressed.len() < BLOCK_SIZE as usize);
+    let mut on_disk = vec![0u8; BLOCK_SIZE as usize];
+    on_disk[..compressed.len()].copy_from_slice(&compressed);
+    engine.write_blocks(Pba(8), &on_disk).unwrap();
+    let mapping = BlockmapValue {
+        pba: Pba(8),
+        compression: crate::types::CompressionAlgo::Lz4.to_u8(),
+        unit_compressed_size: compressed.len() as u32,
+        unit_original_size: decoded.len() as u32,
+        unit_lba_count: 2,
+        offset_in_unit: 0,
+        crc32: crc32fast::hash(&compressed),
+        slot_offset: 0,
+        flags: 0,
+    };
+    (mapping, decoded)
+}
+
+/// `read_foreground_into` lands every shape at its destination: the raw
+/// extent and the whole uncompressed unit DMA straight into an aligned host
+/// buffer, the LZ4 unit decodes into it, and LBA hit accounting matches the
+/// copying path (one hit per delivered LBA).
+#[test]
+fn read_foreground_into_writes_every_shape_in_place() {
+    let _guard = READ_INLINE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (pool, metrics, raw, unit_mapping, raw_bytes, unit, tmp) = foreground_fixture();
+    let (lz4_mapping, lz4_bytes) = write_lz4_unit(&tmp);
+    let bs = BLOCK_SIZE as usize;
+
+    set_read_direct_enabled(true);
+    assert!(pool.foreground_into_ready());
+    let mut host = AlignedBuf::new_zeroed(6 * bs, false).unwrap();
+    let (dma_before, decode_before, _) = read_direct_stats();
+    {
+        let (raw_dst, rest) = host.as_mut_slice().split_at_mut(2 * bs);
+        let (unit_dst, lz4_dst) = rest.split_at_mut(2 * bs);
+        pool.read_foreground_into(vec![
+            (
+                ForegroundRead::RawExtent(raw),
+                ForegroundDst::Whole(raw_dst),
+            ),
+            (
+                ForegroundRead::Unit(unit_mapping),
+                ForegroundDst::Whole(unit_dst),
+            ),
+            (
+                ForegroundRead::Unit(lz4_mapping),
+                ForegroundDst::Whole(lz4_dst),
+            ),
+        ])
+        .unwrap();
+    }
+    let (dma_after, decode_after, _) = read_direct_stats();
+    let mut expected = raw_bytes;
+    expected.extend_from_slice(&unit);
+    expected.extend_from_slice(&lz4_bytes);
+    assert_eq!(host.as_slice(), &expected[..]);
+    assert!(
+        dma_after >= dma_before + 2,
+        "raw extent + uncompressed unit DMA in place"
+    );
+    assert!(decode_after > decode_before, "LZ4 unit decodes in place");
+    assert_eq!(metrics.read_lv3_hits.load(Ordering::Relaxed), 6);
+    assert_eq!(metrics.lv3_read_ops.load(Ordering::Relaxed), 3);
+    assert_eq!(metrics.read_crc_errors.load(Ordering::Relaxed), 0);
+}
+
+/// Part of a unit: only the wanted LBAs are copied, for both the uncompressed
+/// and the LZ4 unit, and an unaligned whole destination still gets its bytes
+/// (staged in scratch instead of a bounced DMA).
+#[test]
+fn read_foreground_into_partial_units_and_unaligned_destination() {
+    let _guard = READ_INLINE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (pool, metrics, raw, unit_mapping, raw_bytes, unit, tmp) = foreground_fixture();
+    let (lz4_mapping, lz4_bytes) = write_lz4_unit(&tmp);
+    let bs = BLOCK_SIZE as usize;
+
+    let mut host = AlignedBuf::new_zeroed(2 * bs + 512 + 2 * bs, false).unwrap();
+    let staged_before = read_direct_stats().2;
+    {
+        let (head, tail) = host.as_mut_slice().split_at_mut(2 * bs);
+        let (unit_block, lz4_block) = head.split_at_mut(bs);
+        let raw_dst = &mut tail[512..512 + 2 * bs];
+        pool.read_foreground_into(vec![
+            (
+                ForegroundRead::Unit(unit_mapping),
+                ForegroundDst::Members(vec![(unit_block, 1)]),
+            ),
+            (
+                ForegroundRead::Unit(lz4_mapping),
+                ForegroundDst::Members(vec![(lz4_block, 0)]),
+            ),
+            (
+                ForegroundRead::RawExtent(raw),
+                ForegroundDst::Whole(raw_dst),
+            ),
+        ])
+        .unwrap();
+    }
+    let staged_after = read_direct_stats().2;
+    let got = host.as_slice();
+    assert_eq!(&got[..bs], &unit[bs..2 * bs]);
+    assert_eq!(&got[bs..2 * bs], &lz4_bytes[..bs]);
+    assert_eq!(&got[2 * bs + 512..2 * bs + 512 + 2 * bs], &raw_bytes[..]);
+    assert!(staged_after >= staged_before + 3);
+    assert_eq!(metrics.read_lv3_hits.load(Ordering::Relaxed), 4);
+}
+
+/// A CRC mismatch fails the whole call and is counted once; a raw extent
+/// cannot take a partial destination; a wrong-sized destination is refused.
+#[test]
+fn read_foreground_into_rejects_bad_crc_and_shapes() {
+    let _guard = READ_INLINE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (pool, metrics, raw, mut unit_mapping, _, _, _tmp) = foreground_fixture();
+    let bs = BLOCK_SIZE as usize;
+    let mut host = AlignedBuf::new_zeroed(4 * bs, false).unwrap();
+
+    unit_mapping.crc32 = unit_mapping.crc32.wrapping_add(1);
+    {
+        let (raw_dst, unit_dst) = host.as_mut_slice().split_at_mut(2 * bs);
+        let err = pool
+            .read_foreground_into(vec![
+                (
+                    ForegroundRead::RawExtent(raw.clone()),
+                    ForegroundDst::Whole(raw_dst),
+                ),
+                (
+                    ForegroundRead::Unit(unit_mapping),
+                    ForegroundDst::Whole(unit_dst),
+                ),
+            ])
+            .unwrap_err();
+        assert!(matches!(err, OnyxError::CrcMismatch { .. }), "{err:?}");
+    }
+    assert_eq!(metrics.read_crc_errors.load(Ordering::Relaxed), 1);
+
+    let (a, rest) = host.as_mut_slice().split_at_mut(bs);
+    let err = pool
+        .read_foreground_into(vec![(
+            ForegroundRead::RawExtent(raw.clone()),
+            ForegroundDst::Members(vec![(a, 0)]),
+        )])
+        .unwrap_err();
+    assert!(matches!(err, OnyxError::Config(_)), "{err:?}");
+    let err = pool
+        .read_foreground_into(vec![(
+            ForegroundRead::RawExtent(raw),
+            ForegroundDst::Whole(&mut rest[..bs]),
+        )])
+        .unwrap_err();
+    assert!(matches!(err, OnyxError::Config(_)), "{err:?}");
+}
+
+/// `read-direct` gates readiness only through the switch and `read-inline`.
+#[test]
+fn foreground_into_ready_follows_both_switches() {
+    let _guard = READ_INLINE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (pool, _metrics, _, _, _, _, _tmp) = foreground_fixture();
+    set_read_direct_enabled(false);
+    assert!(!pool.foreground_into_ready());
+    set_read_direct_enabled(true);
+    set_read_inline_enabled(false);
+    assert!(!pool.foreground_into_ready());
+    set_read_inline_enabled(true);
+    assert!(pool.foreground_into_ready());
+}

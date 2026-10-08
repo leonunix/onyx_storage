@@ -66,16 +66,19 @@ impl Compressor for Lz4Compressor {
     }
 
     fn decompress(&self, src: &[u8], dst: &mut [u8], original_size: usize) -> OnyxResult<()> {
-        let decompressed = lz4_flex::decompress(src, original_size)
+        if dst.len() < original_size {
+            return Err(OnyxError::Compress("buffer too small".into()));
+        }
+        // Straight into the caller's buffer: `lz4_flex::decompress` allocated
+        // and zeroed its own Vec, then this copied it over.
+        let got = lz4_flex::block::decompress_into(src, &mut dst[..original_size])
             .map_err(|e| OnyxError::Compress(format!("LZ4 decompress: {}", e)))?;
-        if decompressed.len() != original_size {
+        if got != original_size {
             return Err(OnyxError::Compress(format!(
                 "LZ4 size mismatch: got {}, expected {}",
-                decompressed.len(),
-                original_size
+                got, original_size
             )));
         }
-        dst[..original_size].copy_from_slice(&decompressed);
         Ok(())
     }
 
@@ -107,16 +110,20 @@ impl Compressor for ZstdCompressor {
     }
 
     fn decompress(&self, src: &[u8], dst: &mut [u8], original_size: usize) -> OnyxResult<()> {
-        let decompressed = zstd::decode_all(src)
+        if dst.len() < original_size {
+            return Err(OnyxError::Compress("buffer too small".into()));
+        }
+        // Straight into the caller's buffer (`decode_all` grew a Vec by
+        // realloc and this copied it over). A frame that decodes past
+        // `original_size` fails here as "destination too small".
+        let got = zstd::bulk::decompress_to_buffer(src, &mut dst[..original_size])
             .map_err(|e| OnyxError::Compress(format!("ZSTD decompress: {}", e)))?;
-        if decompressed.len() != original_size {
+        if got != original_size {
             return Err(OnyxError::Compress(format!(
                 "ZSTD size mismatch: got {}, expected {}",
-                decompressed.len(),
-                original_size
+                got, original_size
             )));
         }
-        dst[..original_size].copy_from_slice(&decompressed);
         Ok(())
     }
 

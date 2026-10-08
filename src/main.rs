@@ -254,6 +254,14 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip direct foreground reads: decode a host read's LV3 reads
+    /// straight into the ublk buffer (raw extents DMA there, CRC in place)
+    /// instead of returning a `Vec` per read that is copied in. Needs
+    /// `read-inline` on. Default `on`; `off` = the copying path.
+    ReadDirect {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip splitting of uncompressed units that no free run can hold
     /// whole into one-block units. Default `on`; `off` = fail the allocation
     /// and retry (the old behaviour).
@@ -1622,6 +1630,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("read-inline {s}"),
                 None => "read-inline".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::ReadDirect { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "read-direct talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("read-direct {s}"),
+                None => "read-direct".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");
