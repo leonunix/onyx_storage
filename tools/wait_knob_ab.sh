@@ -80,6 +80,19 @@
 #                      the checkpoint, which governs the LV2 ring: drain-side,
 #                      so `SETTLE=120 MEASURE=300`. Judge: engine CPU/GiB, then
 #                      write latency, then MiB/s.
+#   read-direct        a foreground host read's LV3 reads are decoded straight
+#                      into the ublk buffer (raw extents DMA there, CRC in place;
+#                      compressed units decompress there) instead of one `Vec`
+#                      per read that the zone manager copies in. Default ON.
+#                      Self-proof is the knob reply: direct_dma/s moves only
+#                      under ON. ⚠ It is on the read path: mean read latency is
+#                      THE judge, then io-worker memmove in a perf bracket.
+#   ublk-write-direct  a ublk WRITE's payload goes to the io worker as a pointer
+#                      into the tag buffer instead of a `Vec` copied on the
+#                      queue thread (which dispatches every IO of its queue).
+#                      Default ON. Self-proof is the knob reply: writes_direct/s
+#                      moves only under ON, writes_copied/s only under OFF.
+#                      Judge: write latency, then read latency (same thread).
 #
 # CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
 # `cpu_ledger_2_channel_spin_yield`).
@@ -121,7 +134,7 @@ ATTACH=${ATTACH:-0}
 # with partial resets) — every MiB/s or IOPS comparison between segments far
 # apart in fio time is confounded by it. FIO_EXTRA="" restores the old shape.
 FIO_EXTRA=${FIO_EXTRA---norandommap}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|ublk-write-direct}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -215,7 +228,7 @@ fi
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct ublk-write-direct"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)

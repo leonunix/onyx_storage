@@ -47,6 +47,12 @@ WATCH_BY_KNOB = {
     # compactions/s collapses under ON); the watched class does the leaf writes.
     # Judge: engine CPU/GiB, then write latency, then MiB/s.
     "metadb-leaf-reuse": "metadb-ckpt",
+    # Self-proof is the knob reply (direct_dma/s moves only under ON). Judge:
+    # mean read latency, then io-worker memmove in a perf bracket.
+    "read-direct": "ublk-io-worker-",
+    # Self-proof is the knob reply (writes_direct/s only under ON,
+    # writes_copied/s only under OFF); the copy ran on the ublk queue thread.
+    "ublk-write-direct": "ublk-fio-volume",
 }
 
 
@@ -54,7 +60,7 @@ WATCH_BY_KNOB = {
 # by a thread class's sched_yield rate.
 REPLY_PROOF_KNOBS = {"raw-split", "durable-self-arm", "lv3-unlocked-reads",
                      "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel",
-                     "metadb-leaf-reuse"}
+                     "metadb-leaf-reuse", "read-direct", "ublk-write-direct"}
 
 
 def read_status(path):
@@ -73,6 +79,10 @@ def read_status(path):
         elif line.startswith("user_io_latency_ns:"):
             for key, value in re.findall(r"(\w+)=(\d+)", line):
                 out[f"lat_{key}"] = int(value)
+        elif line.startswith(("ublk_read_split_ns:", "ublk_write_split_ns:")):
+            op = "rd" if line.startswith("ublk_read") else "wr"
+            for key, value in re.findall(r"(\w+)=(\d+)", line):
+                out[f"split_{op}_{key}"] = int(value)
         elif line.startswith("buffer_physical_fill_pct:"):
             out["ring_fill_pct"] = int(line.split(":")[1])
         elif line.startswith("flush:"):
@@ -205,6 +215,11 @@ def main():
             "busy_cpu": (m1["busy"] - m0["busy"]) / CLK_TCK / wall if m0 and m1 else None,
             "ctxt_s": (m1["ctxt"] - m0["ctxt"]) / wall if m0 and m1 else None,
             "rd_us": delta("lat_read_total") / delta("ops_read") / 1e3 if delta("ops_read") else None,
+            "split": {
+                (op, key): delta(f"split_{op}_{key}") / delta(ops) / 1e3 if delta(ops) else None
+                for op, ops in (("rd", "ops_read"), ("wr", "ops_write"))
+                for key in ("queue_wait", "worker", "completion_wait")
+            },
             "wr_us": delta("lat_write_total") / delta("ops_write") / 1e3 if delta("ops_write") else None,
             "mibs": (delta("bytes_write") + delta("bytes_read")) / wall / (1 << 20),
             "write_mibs": delta("bytes_write") / wall / (1 << 20),
@@ -297,6 +312,19 @@ def main():
         print(f"⚠ read KiB/op moved {min(sizes):.2f}..{max(sizes):.2f} across segments — the IO size "
               "distribution is not stationary (fio random map without --norandommap?): MiB/s and IOPS "
               "are confounded; compare latency at equal size, or rerun.")
+
+    # ublk split per op: `user_io_latency_ns` starts at the queue callback, so
+    # a knob that speeds the queue thread up moves waiting from the kernel side
+    # (unmeasured) into qwait here: engine latency can rise while end-to-end
+    # falls (2026-10-08 ublk-write-direct: rd/wr lat +4..8 %, all of it qwait,
+    # MiB/s +3 % every pair). At fixed QD the end-to-end judge is IOPS.
+    if any(r["split"][("rd", "worker")] for r in rows):
+        print(f"\n{'seg':>4} {'knob':>4}   rd qwait  rd worker  rd cwait   wr qwait  wr worker  wr cwait  (us/op)")
+        for r in rows:
+            sp = r["split"]
+            print(f"{r['seg']:>4} {r['knob']:>4} " + " ".join(
+                fmt(sp[(op, key)], "10.0f")
+                for op in ("rd", "wr") for key in ("queue_wait", "worker", "completion_wait")))
 
     # Knobs whose reply carries counters (`k=v` on its first line): their
     # per-second deltas are a self-proof that does not depend on yields.
