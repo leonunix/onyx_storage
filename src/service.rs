@@ -1199,6 +1199,39 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // ublk WRITE payload handed to the io worker as a tag-buffer
+                // pointer (`on`) or a `Vec` copied on the queue thread (`off`).
+                "ublk-write-direct" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::frontend::ublk::set_write_direct_enabled(true);
+                                tracing::info!("ublk writes: tag-buffer pointer");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::frontend::ublk::set_write_direct_enabled(false);
+                                tracing::info!("ublk writes: copied on the queue thread");
+                            }
+                            _ => {
+                                let _ =
+                                    stream.write_all(b"error: usage: ublk-write-direct [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (direct, copied) = crate::frontend::ublk::write_direct_stats();
+                    let msg = format!(
+                        "writes_direct={direct} writes_copied={copied}\n{}\nok\n",
+                        if crate::frontend::ublk::write_direct_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Park-first receives on the foreground IO path (ublk io
                 // worker request wait, read-pool reply wait). `off` is crossbeam's own
                 // `recv`, which spins 127 PAUSE + 4 `sched_yield` before it

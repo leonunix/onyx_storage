@@ -74,15 +74,45 @@ enum QueuedIoData {
     Owned(Vec<u8>),
     /// Direct pointer into libublk's per-tag queue buffer.
     ///
-    /// This is only used for READ requests: the worker has to write the
-    /// response into libublk's buffer before the queue thread completes the
-    /// tag. WRITE requests are copied into [`QueuedIoData::Owned`] before
-    /// leaving the queue callback so their source bytes cannot be affected by
-    /// libublk buffer reuse after the callback returns.
+    /// The tag's buffer is not reused until the queue thread commits the tag
+    /// (`COMMIT_AND_FETCH`), and it commits only once the worker has replied:
+    /// a READ's worker writes the response here first, a WRITE's worker has
+    /// already copied the payload into the buffer pool (`append` is
+    /// synchronous; durability is awaited on the copy, not on this buffer).
+    /// WRITEs use [`QueuedIoData::Owned`] only with `ublk-write-direct` off.
     Direct {
         ptr: usize,
         len: usize,
     },
+}
+
+/// Hand a WRITE's payload to the io worker as a pointer into the tag buffer
+/// instead of a `Vec` copy made on the queue thread. Off = the copy.
+///
+/// The copy ran on the one queue thread that dispatches every IO of its queue,
+/// so each write's `to_vec` (+ allocation, freed on another thread) delayed
+/// the dispatch of everything behind it; the worker's `append` copies the
+/// payload into the buffer pool anyway.
+static WRITE_DIRECT: AtomicBool = AtomicBool::new(true);
+/// WRITEs handed over as a tag-buffer pointer (switch on).
+static WRITES_DIRECT: AtomicU64 = AtomicU64::new(0);
+/// WRITEs copied into a `Vec` on the queue thread (switch off).
+static WRITES_COPIED: AtomicU64 = AtomicU64::new(0);
+
+pub fn write_direct_enabled() -> bool {
+    WRITE_DIRECT.load(Ordering::Relaxed)
+}
+
+pub fn set_write_direct_enabled(enabled: bool) {
+    WRITE_DIRECT.store(enabled, Ordering::Relaxed);
+}
+
+/// `(direct, copied)` WRITEs since start — the switch's self-proof.
+pub fn write_direct_stats() -> (u64, u64) {
+    (
+        WRITES_DIRECT.load(Ordering::Relaxed),
+        WRITES_COPIED.load(Ordering::Relaxed),
+    )
 }
 
 struct CompletedIo {
@@ -1165,9 +1195,13 @@ impl OnyxUblkTarget {
                         return;
                     }
 
-                    let data = if op == sys::UBLK_IO_OP_WRITE {
+                    let data = if op == sys::UBLK_IO_OP_WRITE && !write_direct_enabled() {
+                        WRITES_COPIED.fetch_add(1, Ordering::Relaxed);
                         QueuedIoData::Owned(io_slice[..io_len].to_vec())
                     } else {
+                        if op == sys::UBLK_IO_OP_WRITE {
+                            WRITES_DIRECT.fetch_add(1, Ordering::Relaxed);
+                        }
                         QueuedIoData::Direct {
                             ptr: io_slice.as_mut_ptr() as usize,
                             len: io_len,

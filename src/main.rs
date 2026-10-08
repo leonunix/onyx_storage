@@ -262,6 +262,13 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip handing a ublk WRITE's payload to the io worker as a
+    /// pointer into the tag buffer instead of a `Vec` copy made on the queue
+    /// thread. Default `on`; `off` = the copy.
+    UblkWriteDirect {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip splitting of uncompressed units that no free run can hold
     /// whole into one-block units. Default `on`; `off` = fail the allocation
     /// and retry (the old behaviour).
@@ -1647,6 +1654,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("read-direct {s}"),
                 None => "read-direct".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::UblkWriteDirect { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "ublk-write-direct talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("ublk-write-direct {s}"),
+                None => "ublk-write-direct".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");
