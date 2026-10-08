@@ -480,56 +480,19 @@ impl IoWorkerContext {
             };
         }
 
-        let mut buf_offset = 0usize;
-        let mut remaining = io_bytes;
-        let mut cur_offset = offset_bytes;
-        let mut status = io_bytes as i32;
-
-        while remaining > 0 {
-            let block_lba = Lba(cur_offset / self.block_size);
-            let offset_in_block = (cur_offset % self.block_size) as usize;
-            let avail_in_block = self.block_size as usize - offset_in_block;
-            let write_len = (remaining as usize).min(avail_in_block);
-
-            let mut block = match self.zone_manager.submit_read_with_generation(
-                &self.vol_id,
-                block_lba,
-                self.vol_created_at,
-            ) {
-                Ok(Some(data)) => {
-                    let mut b = data;
-                    b.resize(self.block_size as usize, 0);
-                    b
-                }
-                Ok(None) => vec![0u8; self.block_size as usize],
-                Err(e) => {
-                    tracing::error!(lba = block_lba.0, error = %e, "RMW read failed");
-                    status = -(libc::EIO as i32);
-                    break;
-                }
-            };
-
-            block[offset_in_block..offset_in_block + write_len]
-                .copy_from_slice(&req[buf_offset..buf_offset + write_len]);
-
-            if let Err(e) = self.zone_manager.submit_write(
-                &self.vol_id,
-                block_lba,
-                1,
-                &block,
-                self.vol_created_at,
-            ) {
-                tracing::error!(lba = block_lba.0, error = %e, "write failed");
-                status = -(libc::EIO as i32);
-                break;
+        // Sub-4K head/tail blocks: read-modify-write under the block lock.
+        match self.zone_manager.submit_write_partial(
+            &self.vol_id,
+            offset_bytes,
+            req,
+            self.vol_created_at,
+        ) {
+            Ok(()) => io_bytes as i32,
+            Err(e) => {
+                tracing::error!(offset_bytes, io_bytes, error = %e, "partial write failed");
+                -libc::EIO
             }
-
-            buf_offset += write_len;
-            cur_offset += write_len as u64;
-            remaining -= write_len as u64;
         }
-
-        status
     }
 
     fn handle_discard(&self, offset_bytes: u64, io_bytes: u64) -> i32 {

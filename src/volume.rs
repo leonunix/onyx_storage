@@ -453,55 +453,14 @@ impl OnyxVolume {
             .volume_partial_write_ops
             .fetch_add(1, Ordering::Relaxed);
 
-        // Slow path: handle non-aligned head/tail with RMW
-        let mut buf_offset = 0usize;
-        let mut remaining = len;
-        let mut cur_offset = offset_bytes;
-
-        while remaining > 0 {
-            let block_lba = Lba(cur_offset / bs);
-            let offset_in_block = (cur_offset % bs) as usize;
-            let avail = BLOCK_SIZE as usize - offset_in_block;
-            let write_len = (remaining as usize).min(avail);
-
-            if offset_in_block == 0 && write_len == BLOCK_SIZE as usize {
-                // Full block — no RMW needed
-                self.zone_manager.submit_write(
-                    &self.vol_id,
-                    block_lba,
-                    1,
-                    &data[buf_offset..buf_offset + write_len],
-                    self.created_at,
-                )?;
-            } else {
-                // Partial block — read-modify-write
-                let mut block = match self.zone_manager.submit_read_with_generation(
-                    &self.vol_id,
-                    block_lba,
-                    self.created_at,
-                )? {
-                    Some(d) => {
-                        let mut b = d;
-                        b.resize(BLOCK_SIZE as usize, 0);
-                        b
-                    }
-                    None => vec![0u8; BLOCK_SIZE as usize],
-                };
-                block[offset_in_block..offset_in_block + write_len]
-                    .copy_from_slice(&data[buf_offset..buf_offset + write_len]);
-                self.zone_manager.submit_write(
-                    &self.vol_id,
-                    block_lba,
-                    1,
-                    &block,
-                    self.created_at,
-                )?;
-            }
-
-            buf_offset += write_len;
-            cur_offset += write_len as u64;
-            remaining -= write_len as u64;
-        }
+        // Slow path: non-aligned head/tail blocks are read-modify-written
+        // under their block lock (`ZoneManager::submit_write_partial`).
+        self.zone_manager.submit_write_partial(
+            &self.vol_id,
+            offset_bytes,
+            data,
+            self.created_at,
+        )?;
 
         self.metrics
             .volume_write_ops

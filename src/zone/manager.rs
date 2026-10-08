@@ -177,6 +177,21 @@ pub struct ZoneManager {
     /// batched io_uring submission + parallel decompression. When absent,
     /// reads fall back to inline `IoEngine::read_blocks` on the caller thread.
     read_pool: Option<Arc<ReadPool>>,
+    /// Serialises writes into one 4 KiB block (see [`Self::submit_write_partial`]).
+    block_locks: Box<[BlockLock]>,
+}
+
+/// `block_locks` stripes: a block's LBA hashes to one (volumes share them; a
+/// collision only serialises two unrelated appends).
+const BLOCK_LOCK_STRIPES_LOG2: u32 = 12;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct BlockLock(parking_lot::Mutex<()>);
+
+#[inline]
+fn block_lock_stripe(lba: u64) -> usize {
+    (lba.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BLOCK_LOCK_STRIPES_LOG2)) as usize
 }
 
 #[inline]
@@ -290,7 +305,22 @@ impl ZoneManager {
             pba_lifecycle,
             metrics,
             read_pool,
+            block_locks: (0..1usize << BLOCK_LOCK_STRIPES_LOG2)
+                .map(|_| BlockLock::default())
+                .collect(),
         })
+    }
+
+    /// Lock the stripes of LBAs `[start, start + count)`, in stripe order so two
+    /// multi-block writers cannot deadlock.
+    fn lock_blocks(&self, start: u64, count: u64) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        let mut stripes: Vec<usize> = (start..start + count).map(block_lock_stripe).collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        stripes
+            .into_iter()
+            .map(|stripe| self.block_locks[stripe].0.lock())
+            .collect()
     }
 
     /// Access the shared engine metrics.
@@ -330,6 +360,61 @@ impl ZoneManager {
                 total_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
+        }
+        Ok(())
+    }
+
+    /// A write that need not cover whole 4 KiB blocks (byte offset and length
+    /// on 512 B sectors). A partial head/tail block is read, overlaid and
+    /// appended again with its block lock held from the read to the append:
+    /// any other write into that block — partial, or a whole-block append,
+    /// which takes the same lock — lands either before the read or after the
+    /// append, never between them where the append would overwrite it with
+    /// the stale bytes the read saw. Whole blocks are appended under the same
+    /// lock. Returns once every block is durable (waited outside the locks).
+    pub fn submit_write_partial(
+        &self,
+        vol_id: &str,
+        offset_bytes: u64,
+        data: &[u8],
+        vol_created_at: u64,
+    ) -> OnyxResult<()> {
+        let bs = BLOCK_SIZE as usize;
+        let foreground_io = self.metrics.begin_foreground_io();
+        let mut tickets = Vec::new();
+        let mut done = 0usize;
+        while done < data.len() {
+            let cur = offset_bytes + done as u64;
+            let lba = cur / bs as u64;
+            let offset_in_block = (cur % bs as u64) as usize;
+            let len = (data.len() - done).min(bs - offset_in_block);
+            let src = &data[done..done + len];
+            let block_lock = self.lock_blocks(lba, 1);
+            let mut ticket = if len == bs {
+                self.buffer_pool
+                    .append_deferred(vol_id, Lba(lba), 1, src, vol_created_at)?
+            } else {
+                let mut block = self
+                    .submit_read_with_generation(vol_id, Lba(lba), vol_created_at)?
+                    .unwrap_or_default();
+                block.resize(bs, 0);
+                block[offset_in_block..offset_in_block + len].copy_from_slice(src);
+                self.buffer_pool
+                    .append_deferred(vol_id, Lba(lba), 1, &block, vol_created_at)?
+            };
+            drop(block_lock);
+            ticket.attach_foreground_io_lease(Arc::clone(&foreground_io));
+            tickets.push(ticket);
+            done += len;
+        }
+        self.metrics
+            .zone_write_dispatches
+            .fetch_add(tickets.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.metrics
+            .zone_write_lbas
+            .fetch_add(tickets.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        for ticket in tickets {
+            ticket.wait()?;
         }
         Ok(())
     }
@@ -427,6 +512,9 @@ impl ZoneManager {
             let lbas_in_this_zone = remaining_lbas.min(zone_end_lba.saturating_sub(current_lba));
             let byte_len = lbas_in_this_zone as usize * block_size;
             let chunk = payload(data_offset, byte_len)?;
+            // Held across the append only: once it returns the LBA index is
+            // published, so a partial write that locks next reads these bytes.
+            let blocks = self.lock_blocks(current_lba, lbas_in_this_zone);
             let mut ticket = match chunk {
                 AppendPayload::Borrowed(bytes) => self.buffer_pool.append_deferred(
                     vol_id,
@@ -443,6 +531,7 @@ impl ZoneManager {
                     vol_created_at,
                 )?,
             };
+            drop(blocks);
             ticket.attach_foreground_io_lease(Arc::clone(&foreground_io));
             tickets.push(ticket);
             current_lba += lbas_in_this_zone;

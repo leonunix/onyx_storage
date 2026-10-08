@@ -778,3 +778,45 @@ fn zone_manager_filled_write_reads_back_across_a_zone_split() {
 
     zm.shutdown().unwrap();
 }
+
+/// Sub-4K writes into one 4 KiB block from many threads at once: every
+/// sector must end with its own writer's last bytes. Before the block lock a
+/// read-modify-write could read the block, lose the race to another writer's
+/// append, then append the stale copy over it (fio crc32c verify on the box
+/// lost sectors exactly this way).
+#[test]
+fn concurrent_partial_writes_into_one_block_keep_every_sector() {
+    let zm = Arc::new(setup_zone_manager(4));
+    let lba = 40u64;
+    let rounds = 30u8;
+    let handles: Vec<_> = (0..8u8)
+        .map(|sector| {
+            let zm = zm.clone();
+            std::thread::spawn(move || {
+                for round in 0..rounds {
+                    let byte = (sector << 4) | (round & 0x0f);
+                    zm.submit_write_partial(
+                        "test-vol",
+                        lba * 4096 + sector as u64 * 512,
+                        &[byte; 512],
+                        0,
+                    )
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let block = zm.submit_read("test-vol", Lba(lba)).unwrap().unwrap();
+    for sector in 0..8u8 {
+        let want = (sector << 4) | ((rounds - 1) & 0x0f);
+        let got = &block[sector as usize * 512..(sector as usize + 1) * 512];
+        assert!(
+            got.iter().all(|&b| b == want),
+            "sector {sector}: want {want:#04x}, got {:#04x}",
+            got[0]
+        );
+    }
+}
