@@ -216,6 +216,27 @@ def fio_e2e(lat, hist, lo_ms, hi_ms, interval_ms=5000):
     """Host-side latency over fio-relative `[lo_ms, hi_ms]`, from the 5 s
     intervals that lie wholly inside it: per direction (0 read, 1 write) the
     sample-weighted mean of the interval means and the clat p50/p99/p99.9."""
+    import bisect
+    # lat and hist stamp the same interval a few ms apart, and the offset
+    # drifts over a run (box 2026-10-08: 1 ms at t=5 s, 9 ms at t=1395 s), so
+    # a fixed +-5 ms match dropped most late intervals and left the mean on a
+    # biased subset (it printed below p50, or '-'). Pair each hist interval
+    # with the nearest lat entry of the same job and direction instead.
+    by_key = {}
+    for (job, ms, d), v in lat.items():
+        by_key.setdefault((job, d), []).append((ms, v))
+    for entries in by_key.values():
+        entries.sort()
+
+    def nearest_mean(job, ms, d):
+        entries = by_key.get((job, d))
+        if not entries:
+            return None
+        i = bisect.bisect_left(entries, (ms,))
+        best = min((entries[j] for j in (i - 1, i) if 0 <= j < len(entries)),
+                   key=lambda e: abs(e[0] - ms))
+        return best[1] if abs(best[0] - ms) <= interval_ms // 2 else None
+
     out = {}
     for ddir, tag in ((0, "rd"), (1, "wr")):
         bins = None
@@ -225,8 +246,7 @@ def fio_e2e(lat, hist, lo_ms, hi_ms, interval_ms=5000):
                 continue
             n = sum(counts)
             bins = counts if bins is None else [a + b for a, b in zip(bins, counts)]
-            # lat and hist stamp the same interval a few ms apart.
-            mean = next((lat[k] for k in ((job, ms + dt, d) for dt in range(-5, 6)) if k in lat), None)
+            mean = nearest_mean(job, ms, d)
             if mean is not None:
                 wsum += mean * n
                 wn += n

@@ -202,17 +202,34 @@ done
 [ -n "$UBLK" ] || { echo "FAIL: no /dev/ublkb* (see $OUT/engine.log)" >&2; exit 1; }
 sleep 5
 
+# ⚠ Every knob read / flip goes through here. 2026-10-09: one flip failed
+# instantly with no reply (stderr was discarded, so the cause is unknown) and
+# voided a whole restart bracket. Up to 3 tries, 5 s apart; a failed try's
+# stderr is kept in $OUT/cli_errors.log.
+knob() {
+    local try out err
+    err=$(mktemp)
+    for try in 1 2 3; do
+        out=$("$B" -c "$CFG" "$@" 2>"$err" | tail -1)
+        case "$out" in on|off) rm -f "$err"; echo "$out"; return 0 ;; esac
+        { echo "=== $(date -Is) try $try: $* -> '$out'"; cat "$err"; } >>"$OUT/cli_errors.log"
+        sleep 5
+    done
+    rm -f "$err"
+    echo "$out"
+}
+
 # ⭐ Self-proof of the SWITCH, both ways, before any measurement. An engine
 # built before this knob answers with an error, which fails here — that is the
 # "rsync ≠ rebuild" guard. ⚠ `tail -1`, stderr dropped: the CLI logs first.
-SHIPPED=$("$B" -c "$CFG" $KNOB 2>/dev/null | tail -1)
+SHIPPED=$(knob $KNOB)
 case "$SHIPPED" in on|off) ;; *)
     echo "FAIL: $KNOB reads '$SHIPPED' — engine predates this knob? (rsync ≠ rebuild)" >&2
     exit 2 ;;
 esac
 echo "$KNOB starts at '$SHIPPED' (restored after the segments)" >>"$OUT/plan"
 for want in off on; do
-    got=$("$B" -c "$CFG" $KNOB "$want" 2>/dev/null | tail -1)
+    got=$(knob $KNOB "$want")
     if [ "$got" != "$want" ]; then
         echo "FAIL self-proof: asked for '$want', engine echoed '$got'" >&2
         exit 2
@@ -222,7 +239,7 @@ echo "self-proof ok: $KNOB moves both ways" >>"$OUT/plan"
 # ⛔ The proof ends on `on`. Burn on the SHIPPED value: for a default-off knob
 # the burn would otherwise run the arm under test (2026-10-07, reclaim-parallel:
 # the workers reclaimed through the first 7 min of the burn).
-got=$("$B" -c "$CFG" $KNOB "$SHIPPED" 2>/dev/null | tail -1)
+got=$(knob $KNOB "$SHIPPED")
 if [ "$got" != "$SHIPPED" ]; then
     echo "FAIL: could not restore $KNOB to '$SHIPPED' before the burn (echoed '$got')" >&2
     exit 2
@@ -234,7 +251,7 @@ fi
 OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct io-worker-jsq"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
-    got=$("$B" -c "$CFG" $k 2>/dev/null | tail -1)
+    got=$(knob $k)
     if [ "$got" != on ]; then
         echo "FAIL: $k reads '$got', not the shipped 'on'" >&2
         exit 2
@@ -276,7 +293,7 @@ for seg in $SEGMENTS; do
         A*) want=on ;;
         B*) want=off ;;
     esac
-    got=$("$B" -c "$CFG" $KNOB "$want" 2>/dev/null | tail -1)
+    got=$(knob $KNOB "$want")
     if [ "$got" != "$want" ]; then
         echo "FAIL: segment $seg wanted '$want', engine echoed '$got'" >&2
         exit 2
@@ -307,7 +324,7 @@ for seg in $SEGMENTS; do
 done
 
 # ⛔ Leave the engine on the SHIPPED arm. The last segment is B (off).
-got=$("$B" -c "$CFG" $KNOB "$SHIPPED" 2>/dev/null | tail -1)
+got=$(knob $KNOB "$SHIPPED")
 echo "knob restored to '$got' after the segments" >>"$OUT/plan"
 [ "$got" = "$SHIPPED" ] || echo "⚠ FAILED to restore $KNOB to $SHIPPED (engine echoed '$got')" >&2
 
