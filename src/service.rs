@@ -2,6 +2,7 @@
 // bare/standby/active mode transitions, and config reload.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,10 @@ use crate::error::{OnyxError, OnyxResult};
 #[cfg(target_os = "linux")]
 use crate::frontend::ublk::OnyxUblkTarget;
 use crate::types::{CompressionAlgo, VolumeConfig};
+
+/// How often the control socket's listener checks its stop flag between
+/// connections (the main loop's own cadence).
+const SOCKET_POLL_MS: libc::c_int = 200;
 
 // ── Helpers for engine behind ArcSwap<Option<…>> ────────────────────────
 
@@ -120,7 +125,7 @@ impl ServiceController {
         .map_err(OnyxError::Io)?;
 
         // Start socket listener thread (always, even in bare/standby)
-        let socket_handle = self.start_socket_listener()?;
+        let (socket_handle, socket_stop) = self.start_socket_listener()?;
 
         // In active mode, open volumes and start ublk devices
         #[cfg(target_os = "linux")]
@@ -187,17 +192,6 @@ impl ServiceController {
             }
         };
 
-        // Stop socket listener
-        let _ = UnixStream::connect(&self.socket_path);
-        if let Err(e) = socket_handle.join() {
-            tracing::error!("socket listener thread panicked: {:?}", e);
-        }
-        // Do not unlink the socket path on shutdown. A previous service can
-        // still be unwinding while a new service has already bound the same
-        // pathname; unlinking here would make the new listener unreachable
-        // even though it continues to appear in `ss`. Startup already removes
-        // stale socket files before binding.
-
         // Wait for ublk device threads
         #[cfg(target_os = "linux")]
         for handle in device_handles {
@@ -209,8 +203,24 @@ impl ServiceController {
         // Record the verdict where the `stop` CLI can read it: that process has
         // no other way to learn whether the drain finished, and printing
         // "engine stopped" over an undrained ring is exactly the lie this fix
-        // removes.
+        // removes. Written BEFORE the control socket closes: `stop` reads it
+        // the moment its liveness probe is refused.
         write_shutdown_outcome(&self.socket_path, shutdown_err.as_ref());
+
+        // Only now stop the socket listener: it served through the drain, so
+        // `stop` waited on it and `status` kept answering. It polls its own
+        // flag — no wake-up `connect` through the socket path, which by now
+        // may be unlinked or bound by a successor service (either one left the
+        // join below waiting forever).
+        socket_stop.store(true, Ordering::Release);
+        if let Err(e) = socket_handle.join() {
+            tracing::error!("socket listener thread panicked: {:?}", e);
+        }
+        // Do not unlink the socket path on shutdown. A previous service can
+        // still be unwinding while a new service has already bound the same
+        // pathname; unlinking here would make the new listener unreachable
+        // even though it continues to appear in `ss`. Startup already removes
+        // stale socket files before binding.
 
         if let Some(err) = shutdown_err {
             tracing::error!(error = %err, "service stopped WITHOUT a clean shutdown");
@@ -576,7 +586,9 @@ impl ServiceController {
 
     // ── IPC socket ──────────────────────────────────────────────────────
 
-    fn start_socket_listener(&self) -> OnyxResult<JoinHandle<()>> {
+    /// The listener thread and the flag that stops it (polled every
+    /// [`SOCKET_POLL_MS`]).
+    fn start_socket_listener(&self) -> OnyxResult<(JoinHandle<()>, Arc<AtomicBool>)> {
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 OnyxError::Config(format!(
@@ -592,10 +604,14 @@ impl ServiceController {
                 self.socket_path, e
             ))
         })?;
+        // Non-blocking: the loop waits in `poll`, and a wake-up with nothing
+        // left to accept must not park the thread in `accept`.
         listener
-            .set_nonblocking(false)
+            .set_nonblocking(true)
             .map_err(|e| OnyxError::Io(e))?;
 
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener_stop = stop.clone();
         let shutdown = self.shutdown.clone();
         let dev_ids = self.dev_ids.clone();
         let socket_path = self.socket_path.clone();
@@ -607,6 +623,7 @@ impl ServiceController {
             .spawn(move || {
                 Self::socket_loop(
                     &listener,
+                    &listener_stop,
                     &shutdown,
                     &dev_ids,
                     &socket_path,
@@ -617,23 +634,48 @@ impl ServiceController {
             .map_err(|e| OnyxError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
 
         tracing::info!(path = %self.socket_path.display(), "IPC socket listening");
-        Ok(handle)
+        Ok((handle, stop))
     }
 
+    /// Accepts control connections until `stop` — NOT until `shutdown`: the
+    /// engine's shutdown drains for seconds to minutes, and `stop` learns it
+    /// finished only when this socket starts refusing connections.
     fn socket_loop(
         listener: &UnixListener,
+        stop: &AtomicBool,
         shutdown: &Arc<AtomicBool>,
         dev_ids: &Arc<Mutex<Vec<u32>>>,
         _socket_path: &Path,
         engine: &Arc<ArcSwap<Option<OnyxEngine>>>,
         reload_signal: &Arc<AtomicBool>,
     ) {
-        for stream in listener.incoming() {
-            if shutdown.load(Ordering::Relaxed) {
-                break;
+        let mut pending = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while !stop.load(Ordering::Acquire) {
+            // SAFETY: one valid `pollfd`, alive across the call.
+            let ready = unsafe { libc::poll(&mut pending, 1, SOCKET_POLL_MS) };
+            if ready == 0 {
+                continue;
             }
-            match stream {
-                Ok(stream) => {
+            if ready < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    tracing::warn!(error = %e, "socket poll error");
+                    thread::sleep(std::time::Duration::from_millis(SOCKET_POLL_MS as u64));
+                }
+                continue;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // The handler reads with a timeout on a blocking stream
+                    // (an accepted socket inherits O_NONBLOCK on some systems).
+                    if let Err(e) = stream.set_nonblocking(false) {
+                        tracing::warn!(error = %e, "IPC client socket setup failed");
+                        continue;
+                    }
                     let shutdown = Arc::clone(shutdown);
                     let dev_ids = Arc::clone(dev_ids);
                     let engine = Arc::clone(engine);
@@ -654,11 +696,11 @@ impl ServiceController {
                         tracing::warn!(error = %err, "failed to spawn IPC client handler");
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => {
-                    if shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
                     tracing::warn!(error = %e, "socket accept error");
+                    // A persistent failure (EMFILE) keeps the socket readable.
+                    thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
         }
@@ -685,6 +727,16 @@ impl ServiceController {
             };
             let cmd = line.trim().to_string();
             let parts: Vec<&str> = cmd.splitn(4, ' ').collect();
+            // The socket stays up through the shutdown drain (that is how
+            // `stop` waits for it), but nothing may change the engine under
+            // the drain: only liveness, status and a repeated stop get through.
+            if shutdown.load(Ordering::Acquire)
+                && !matches!(parts[0], "ping" | "status" | "shutdown" | "stop")
+            {
+                let _ = stream.write_all(b"error: engine is shutting down\n");
+                let _ = stream.flush();
+                continue;
+            }
             match parts[0] {
                 // ── Always-available commands ────────────────────────
                 "shutdown" | "stop" => {
@@ -2856,5 +2908,101 @@ mod shutdown_outcome_tests {
             }
             other => panic!("expected an incomplete verdict, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod socket_listener_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn ask(path: &Path, cmd: &str) -> String {
+        let mut stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(stream, "{cmd}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        line
+    }
+
+    /// `stop` learns the drain finished only when this socket refuses a
+    /// connection, so the listener must keep serving after the shutdown flag
+    /// rises (refusing anything that would change the engine), and must exit
+    /// on its own flag even when its path no longer leads to it.
+    #[test]
+    fn listener_serves_through_shutdown_and_stops_without_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("onyx.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let (stop, shutdown, path) = (stop.clone(), shutdown.clone(), path.clone());
+            thread::spawn(move || {
+                let engine: Arc<ArcSwap<Option<OnyxEngine>>> =
+                    Arc::new(ArcSwap::from_pointee(None));
+                ServiceController::socket_loop(
+                    &listener,
+                    &stop,
+                    &shutdown,
+                    &Arc::new(Mutex::new(Vec::new())),
+                    &path,
+                    &engine,
+                    &Arc::new(AtomicBool::new(false)),
+                );
+            })
+        };
+        assert_eq!(ask(&path, "ping"), "pong\n");
+
+        shutdown.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(ask(&path, "ping"), "pong\n", "listener died with the shutdown flag");
+        }
+        assert!(ask(&path, "status").starts_with("mode: bare"));
+        assert_eq!(ask(&path, "reload"), "error: engine is shutting down\n");
+
+        std::fs::remove_file(&path).unwrap();
+        let started = Instant::now();
+        stop.store(true, Ordering::Release);
+        while !handle.is_finished() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "listener did not stop with its socket path unlinked"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        handle.join().unwrap();
+    }
+
+    /// The `stop` CLI's sequence against a whole (bare) service: the wait
+    /// returns only once the service is down, and the verdict is already there.
+    #[test]
+    fn stop_returns_after_the_service_recorded_its_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("onyx.sock");
+        let mut config = OnyxConfig::default();
+        config.service.socket_path = path.clone();
+        let service = Arc::new(ServiceController::new(config, PathBuf::new()).unwrap());
+        let run = {
+            let service = service.clone();
+            thread::spawn(move || service.run(&[]))
+        };
+        let started = Instant::now();
+        while UnixStream::connect(&path).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(10), "service never listened");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        send_stop_command(&path).unwrap();
+        assert!(wait_for_service_exit(
+            &path,
+            Some(Duration::from_secs(10)),
+            |_| {}
+        ));
+        assert_eq!(read_shutdown_outcome(&path), Some(ShutdownOutcome::Clean));
+        run.join().unwrap().unwrap();
     }
 }
