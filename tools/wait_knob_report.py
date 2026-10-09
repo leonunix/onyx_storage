@@ -53,6 +53,11 @@ WATCH_BY_KNOB = {
     # Self-proof is the knob reply (redirected/s only under ON); judge on the
     # ublk split's qwait, then MiB/s.
     "io-worker-jsq": "ublk-io-worker-",
+    # Self-proof is the knob reply (exclusive/shared/unlocked per second follow
+    # the arm; partial/s must be 0 for a block-write-lock OFF arm to be valid);
+    # contended/s and wait_us/s are the lock census. Judge: fio e2e, then MiB/s.
+    "block-write-lock": "ublk-io-worker-",
+    "block-write-lock-shared": "ublk-io-worker-",
 }
 
 
@@ -60,7 +65,8 @@ WATCH_BY_KNOB = {
 # by a thread class's sched_yield rate.
 REPLY_PROOF_KNOBS = {"raw-split", "durable-self-arm", "lv3-unlocked-reads",
                      "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel",
-                     "metadb-leaf-reuse", "read-direct", "io-worker-jsq"}
+                     "metadb-leaf-reuse", "read-direct", "io-worker-jsq",
+                     "block-write-lock", "block-write-lock-shared"}
 
 
 def read_status(path):

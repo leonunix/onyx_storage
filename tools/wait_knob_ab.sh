@@ -96,6 +96,23 @@
 #                      Self-proof is the knob reply: redirected/s moves only
 #                      under ON. Judge: the report's ublk split (rd/wr qwait),
 #                      then MiB/s (= end-to-end at fixed QD), then latency.
+#   block-write-lock   a whole-block append takes its blocks' stripes in the zone
+#                      manager's 4096-stripe table (d201090), held across the
+#                      WHOLE `append_deferred` — ring backpressure and stage-permit
+#                      waits included. `off` takes none: ⛔ valid ONLY on an
+#                      aligned-only load (fio's default blockalign = min bs = 4k);
+#                      the reply's partial/s must stay 0. Default ON. Self-proof is
+#                      the knob reply: exclusive/s (or shared/s) moves only under
+#                      ON, unlocked/s only under OFF; contended/s and wait_us/s are
+#                      the lock census. Judge: fio e2e latency, then MiB/s.
+#   block-write-lock-shared  whole-block appends take those stripes SHARED (a
+#                      partial RMW still takes its block's stripe exclusively), so
+#                      two unrelated whole-block appends hashing to one stripe stop
+#                      queueing behind each other. Correct both ways. Default ON
+#                      (2026-10-09 bwl2: contended/s 0 under ON; MiB/s and fio
+#                      read mean better every pair, +0.5..+2.3 % / −0.7..−2.5 %
+#                      drift-corrected). Self-proof: shared/s moves only under
+#                      ON, exclusive/s only under OFF. Judge as block-write-lock.
 #
 # CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
 # `cpu_ledger_2_channel_spin_yield`).
@@ -137,7 +154,7 @@ ATTACH=${ATTACH:-0}
 # with partial resets) — every MiB/s or IOPS comparison between segments far
 # apart in fio time is confounded by it. FIO_EXTRA="" restores the old shape.
 FIO_EXTRA=${FIO_EXTRA---norandommap}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq|block-write-lock|block-write-lock-shared}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -248,7 +265,7 @@ fi
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct io-worker-jsq"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct io-worker-jsq block-write-lock block-write-lock-shared"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$(knob $k)

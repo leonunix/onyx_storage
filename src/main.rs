@@ -269,6 +269,20 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip the block stripes whole-block appends take (the lock that
+    /// keeps them out of a partial write's read-modify-write). Default `on`;
+    /// `off` takes none — ⛔ only valid while no partial write runs.
+    BlockWriteLock {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or flip taking whole-block appends' block stripes shared instead
+    /// of exclusive (partial writes always take theirs exclusive). Default
+    /// `on`; `off` = exclusive (the d201090 shape).
+    BlockWriteLockShared {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip splitting of uncompressed units that no free run can hold
     /// whole into one-block units. Default `on`; `off` = fail the allocation
     /// and retry (the old behaviour).
@@ -1671,6 +1685,40 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("io-worker-jsq {s}"),
                 None => "io-worker-jsq".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::BlockWriteLock { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "block-write-lock talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("block-write-lock {s}"),
+                None => "block-write-lock".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::BlockWriteLockShared { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "block-write-lock-shared talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("block-write-lock-shared {s}"),
+                None => "block-write-lock-shared".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

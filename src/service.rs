@@ -1232,6 +1232,53 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Whole-block appends' block stripes: `block-write-lock off`
+                // takes none (⛔ aligned-only loads: `partial` must not move),
+                // `block-write-lock-shared on` takes them shared. The reply's
+                // exclusive / shared / unlocked counts say which arm ran.
+                "block-write-lock" | "block-write-lock-shared" => {
+                    let knob = parts[0];
+                    let set: fn(bool) = if knob == "block-write-lock" {
+                        crate::zone::manager::set_block_write_lock_enabled
+                    } else {
+                        crate::zone::manager::set_block_write_lock_shared
+                    };
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => set(true),
+                            "off" | "false" | "0" => set(false),
+                            _ => {
+                                let _ = stream
+                                    .write_all(format!("error: usage: {knob} [on|off]\n").as_bytes());
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            locked = crate::zone::manager::block_write_lock_enabled(),
+                            shared = crate::zone::manager::block_write_lock_shared(),
+                            "whole-block appends: block stripes"
+                        );
+                    }
+                    let st = crate::zone::manager::block_lock_stats();
+                    let state = if knob == "block-write-lock" {
+                        crate::zone::manager::block_write_lock_enabled()
+                    } else {
+                        crate::zone::manager::block_write_lock_shared()
+                    };
+                    let msg = format!(
+                        "exclusive={} shared={} unlocked={} contended={} wait_us={} partial={}\n{}\nok\n",
+                        st.exclusive,
+                        st.shared,
+                        st.unlocked,
+                        st.contended,
+                        st.wait_ns / 1000,
+                        st.partial,
+                        if state { "on" } else { "off" }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Park-first receives on the foreground IO path (ublk io
                 // worker request wait, read-pool reply wait). `off` is crossbeam's own
                 // `recv`, which spins 127 PAUSE + 4 `sched_yield` before it

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(any(test, feature = "diagnostic-metrics"))]
 use std::time::Instant;
 
 use crate::buffer::flush::BufferFlusher;
@@ -187,7 +187,87 @@ const BLOCK_LOCK_STRIPES_LOG2: u32 = 12;
 
 #[repr(align(64))]
 #[derive(Default)]
-struct BlockLock(parking_lot::Mutex<()>);
+struct BlockLock(parking_lot::RwLock<()>);
+
+/// A partial write's RMW holds its block's stripe exclusively from the read to
+/// the append. A whole-block append only has to keep out of that window, not
+/// out of another whole-block append (two of those into one block are ordered
+/// by the buffer pool's append-order lock, as before the stripes existed).
+/// `false` = every append takes its stripes exclusively (the d201090 shape):
+/// two unrelated appends that hash to one stripe then queue behind each other,
+/// with the lock held across the whole `append_deferred` — ring backpressure
+/// and stage-permit waits included. `true` = whole-block appends take their
+/// stripes shared.
+///
+/// Default on. nvme-box 2026-10-09 (QD256 randrw 70/30 4k-32k, one process,
+/// 6 interleaved 180 s segments): exclusive stripes were contended ~100 times
+/// a second, but once the ring backed up each of those waited 13-18 ms (up to
+/// 1.8 s of io worker time a second); shared: zero contended. MiB/s +1.5 /
+/// +5.7 / +3.2 % and fio mean read latency −2.6 / −6.9 / −3.4 % per pair
+/// (each B against its neighbouring A segments, which cancels the run's
+/// downward drift: +2.3 / +0.5 % and −2.5 / −0.7 %). Exclusive vs no stripes
+/// at all on the same load (`block-write-lock`): −0.8 / −1.9 % MiB/s.
+static BLOCK_WRITE_LOCK_SHARED: AtomicBool = AtomicBool::new(true);
+/// `false` = whole-block appends take no stripe at all. ⛔ Correct ONLY while
+/// no partial write runs (the race d201090 fixed comes back); it exists to
+/// price the lock on an aligned-only load. `partial=` in the knob reply must
+/// not move under `off`.
+static BLOCK_WRITE_LOCK: AtomicBool = AtomicBool::new(true);
+static BLOCK_LOCK_EXCLUSIVE: AtomicU64 = AtomicU64::new(0);
+static BLOCK_LOCK_SHARED: AtomicU64 = AtomicU64::new(0);
+static BLOCK_LOCK_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Stripe acquisitions that found the stripe held, and the time they waited.
+static BLOCK_LOCK_CONTENDED: AtomicU64 = AtomicU64::new(0);
+static BLOCK_LOCK_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+/// Partial-block RMWs (each one exclusive stripe acquisition).
+static PARTIAL_BLOCK_WRITES: AtomicU64 = AtomicU64::new(0);
+
+pub fn block_write_lock_enabled() -> bool {
+    BLOCK_WRITE_LOCK.load(Ordering::Relaxed)
+}
+
+pub fn set_block_write_lock_enabled(enabled: bool) {
+    BLOCK_WRITE_LOCK.store(enabled, Ordering::Relaxed);
+}
+
+pub fn block_write_lock_shared() -> bool {
+    BLOCK_WRITE_LOCK_SHARED.load(Ordering::Relaxed)
+}
+
+pub fn set_block_write_lock_shared(enabled: bool) {
+    BLOCK_WRITE_LOCK_SHARED.store(enabled, Ordering::Relaxed);
+}
+
+/// Since process start: `(exclusive, shared, unlocked)` whole-block chunk
+/// appends, `contended` stripe acquisitions, their `wait_ns`, and `partial`
+/// block RMWs.
+pub fn block_lock_stats() -> BlockLockStats {
+    BlockLockStats {
+        exclusive: BLOCK_LOCK_EXCLUSIVE.load(Ordering::Relaxed),
+        shared: BLOCK_LOCK_SHARED.load(Ordering::Relaxed),
+        unlocked: BLOCK_LOCK_SKIPPED.load(Ordering::Relaxed),
+        contended: BLOCK_LOCK_CONTENDED.load(Ordering::Relaxed),
+        wait_ns: BLOCK_LOCK_WAIT_NS.load(Ordering::Relaxed),
+        partial: PARTIAL_BLOCK_WRITES.load(Ordering::Relaxed),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BlockLockStats {
+    pub exclusive: u64,
+    pub shared: u64,
+    pub unlocked: u64,
+    pub contended: u64,
+    pub wait_ns: u64,
+    pub partial: u64,
+}
+
+/// Held for its drop only.
+#[allow(dead_code)]
+enum BlockGuard<'a> {
+    Exclusive(parking_lot::RwLockWriteGuard<'a, ()>),
+    Shared(parking_lot::RwLockReadGuard<'a, ()>),
+}
 
 #[inline]
 fn block_lock_stripe(lba: u64) -> usize {
@@ -312,14 +392,37 @@ impl ZoneManager {
     }
 
     /// Lock the stripes of LBAs `[start, start + count)`, in stripe order so two
-    /// multi-block writers cannot deadlock.
-    fn lock_blocks(&self, start: u64, count: u64) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+    /// multi-block writers cannot deadlock (shared and exclusive alike: the
+    /// order is global and `RwLock` is task-fair, so a queued exclusive
+    /// acquisition cannot be starved by a stream of shared ones).
+    fn lock_blocks(&self, start: u64, count: u64, shared: bool) -> Vec<BlockGuard<'_>> {
         let mut stripes: Vec<usize> = (start..start + count).map(block_lock_stripe).collect();
         stripes.sort_unstable();
         stripes.dedup();
         stripes
             .into_iter()
-            .map(|stripe| self.block_locks[stripe].0.lock())
+            .map(|stripe| {
+                let lock = &self.block_locks[stripe].0;
+                let free = if shared {
+                    lock.try_read().map(BlockGuard::Shared)
+                } else {
+                    lock.try_write().map(BlockGuard::Exclusive)
+                };
+                free.unwrap_or_else(|| {
+                    let started = Instant::now();
+                    let guard = if shared {
+                        BlockGuard::Shared(lock.read())
+                    } else {
+                        BlockGuard::Exclusive(lock.write())
+                    };
+                    BLOCK_LOCK_CONTENDED.fetch_add(1, Ordering::Relaxed);
+                    BLOCK_LOCK_WAIT_NS.fetch_add(
+                        started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        Ordering::Relaxed,
+                    );
+                    guard
+                })
+            })
             .collect()
     }
 
@@ -389,11 +492,12 @@ impl ZoneManager {
             let offset_in_block = (cur % bs as u64) as usize;
             let len = (data.len() - done).min(bs - offset_in_block);
             let src = &data[done..done + len];
-            let block_lock = self.lock_blocks(lba, 1);
+            let block_lock = self.lock_blocks(lba, 1, false);
             let mut ticket = if len == bs {
                 self.buffer_pool
                     .append_deferred(vol_id, Lba(lba), 1, src, vol_created_at)?
             } else {
+                PARTIAL_BLOCK_WRITES.fetch_add(1, Ordering::Relaxed);
                 let mut block = self
                     .submit_read_with_generation(vol_id, Lba(lba), vol_created_at)?
                     .unwrap_or_default();
@@ -495,6 +599,8 @@ impl ZoneManager {
         // the same Arc, so the gauge falls only after the last ticket is
         // completed, failed, or abandoned.
         let foreground_io = self.metrics.begin_foreground_io();
+        let lock_blocks = block_write_lock_enabled();
+        let shared = block_write_lock_shared();
 
         let first_zone = start_lba.0 / self.zone_size_blocks;
         let last_lba = start_lba.0 + lba_count as u64 - 1;
@@ -514,7 +620,18 @@ impl ZoneManager {
             let chunk = payload(data_offset, byte_len)?;
             // Held across the append only: once it returns the LBA index is
             // published, so a partial write that locks next reads these bytes.
-            let blocks = self.lock_blocks(current_lba, lbas_in_this_zone);
+            let blocks = if lock_blocks {
+                let counter = if shared {
+                    &BLOCK_LOCK_SHARED
+                } else {
+                    &BLOCK_LOCK_EXCLUSIVE
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                self.lock_blocks(current_lba, lbas_in_this_zone, shared)
+            } else {
+                BLOCK_LOCK_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                Vec::new()
+            };
             let mut ticket = match chunk {
                 AppendPayload::Borrowed(bytes) => self.buffer_pool.append_deferred(
                     vol_id,

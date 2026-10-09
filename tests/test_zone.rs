@@ -820,3 +820,83 @@ fn concurrent_partial_writes_into_one_block_keep_every_sector() {
         );
     }
 }
+
+/// Partial writes into one block racing whole-block writes of it, under both
+/// stripe modes for whole-block appends (exclusive, and shared — whole-block
+/// appends then exclude only partial RMWs, not each other). The whole-block
+/// writer fills the block with version `v` and publishes `v` once its write
+/// returns; partial writers only touch sectors 0..4, so sectors 4..8 always
+/// hold whole-block bytes, and no read may see one older than a version
+/// published before it. An RMW that read the block before a whole-block write
+/// and appended after it puts exactly such an older version back.
+#[test]
+fn partial_writes_racing_whole_block_writes_never_resurrect_old_data() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use onyx_storage::zone::manager::{block_write_lock_shared, set_block_write_lock_shared};
+
+    let shipped = block_write_lock_shared();
+    for shared in [false, true] {
+        set_block_write_lock_shared(shared);
+        let zm = Arc::new(setup_zone_manager(4));
+        let lba = 40u64;
+        let completed = Arc::new(AtomicU8::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let whole = {
+            let (zm, completed) = (zm.clone(), completed.clone());
+            std::thread::spawn(move || {
+                for version in 1..=60u8 {
+                    zm.submit_write("test-vol", Lba(lba), 1, &[0x80 | version; 4096], 0)
+                        .unwrap();
+                    completed.store(version, Ordering::Release);
+                }
+            })
+        };
+        let partials: Vec<_> = (0..4u8)
+            .map(|sector| {
+                let zm = zm.clone();
+                std::thread::spawn(move || {
+                    for round in 0..40u8 {
+                        let byte = (sector << 4) | (round & 0x0f);
+                        zm.submit_write_partial(
+                            "test-vol",
+                            lba * 4096 + sector as u64 * 512,
+                            &[byte; 512],
+                            0,
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        let reader = {
+            let (zm, completed, stop) = (zm.clone(), completed.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let floor = completed.load(Ordering::Acquire);
+                    let Some(block) = zm.submit_read("test-vol", Lba(lba)).unwrap() else {
+                        continue;
+                    };
+                    for sector in 4..8 {
+                        let got = block[sector * 512] & 0x7f;
+                        assert!(
+                            got >= floor,
+                            "shared={shared}: sector {sector} holds version {got} after \
+                             version {floor} was written"
+                        );
+                    }
+                }
+            })
+        };
+        whole.join().unwrap();
+        for handle in partials {
+            handle.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        reader.join().unwrap();
+        let block = zm.submit_read("test-vol", Lba(lba)).unwrap().unwrap();
+        for sector in 4..8 {
+            assert_eq!(block[sector * 512], 0x80 | 60, "shared={shared}: sector {sector}");
+        }
+    }
+    set_block_write_lock_shared(shipped);
+}
