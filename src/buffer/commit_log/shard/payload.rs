@@ -1,4 +1,5 @@
 use super::*;
+use crate::mem::payload::Payload;
 
 impl BufferShard {
     pub(super) fn release_payload_bytes(counter: &AtomicU64, bytes: u64) {
@@ -111,18 +112,14 @@ impl BufferShard {
     pub(in crate::buffer::commit_log) fn read_payload_from_disk(
         &self,
         pending: &PendingEntry,
-    ) -> OnyxResult<Arc<[u8]>> {
+    ) -> OnyxResult<Payload> {
         let slot_bytes = pending.disk_len as usize;
         let mut buf = vec![0u8; slot_bytes];
         self.device.read_at(&mut buf, pending.disk_offset)?;
         self.decode_hydrated_payload(pending, &buf)
     }
 
-    fn decode_hydrated_payload(
-        &self,
-        pending: &PendingEntry,
-        bytes: &[u8],
-    ) -> OnyxResult<Arc<[u8]>> {
+    fn decode_hydrated_payload(&self, pending: &PendingEntry, bytes: &[u8]) -> OnyxResult<Payload> {
         let entry = BufferEntry::from_bytes(bytes).ok_or_else(|| {
             tracing::error!(
                 disk_offset = pending.disk_offset,
@@ -171,7 +168,7 @@ impl BufferShard {
         &self,
         entries: &[Arc<PendingEntry>],
         record_lookup_metrics: bool,
-    ) -> HashMap<u64, Arc<[u8]>> {
+    ) -> HashMap<u64, Payload> {
         let mut hydrated = HashMap::with_capacity(entries.len());
         if entries.is_empty() {
             return hydrated;
@@ -478,7 +475,7 @@ impl BufferShard {
                 .fetch_add(index_elapsed, Ordering::Relaxed);
         }
 
-        let mut payloads: HashMap<u64, Arc<[u8]>> = HashMap::new();
+        let mut payloads: HashMap<u64, Payload> = HashMap::new();
         let mut missing = Vec::new();
         let mut seen_missing = HashSet::new();
         for entry in indexed.iter().flatten() {
@@ -522,13 +519,13 @@ impl BufferShard {
             payload: pending
                 .payload
                 .clone()
-                .unwrap_or_else(|| Arc::from(Vec::new())),
+                .unwrap_or_else(|| Payload::from(Vec::new())),
         }
     }
 
     pub(super) fn pending_with_payload_to_buffer_entry(
         pending: &PendingEntry,
-        payload: Arc<[u8]>,
+        payload: Payload,
     ) -> BufferEntry {
         BufferEntry {
             seq: pending.seq,
@@ -708,7 +705,7 @@ impl BufferShard {
         let hydrate_started = Instant::now();
         let total_entries = entries.len() as u64;
         let mut memory_entries = 0u64;
-        let mut payloads: HashMap<u64, Arc<[u8]>> = HashMap::with_capacity(entries.len());
+        let mut payloads: HashMap<u64, Payload> = HashMap::with_capacity(entries.len());
         let mut missing = Vec::new();
         let mut seen_missing = HashSet::new();
         for entry in &entries {

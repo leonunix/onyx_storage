@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::buffer::commit_log::PendingEntry;
 use crate::buffer::entry::BufferEntry;
+use crate::mem::payload::Payload;
 use crate::meta::schema::{BlockmapValue, ContentHash, DedupEntry};
 use crate::metrics::EngineMetrics;
 use crate::space::extent::Extent;
@@ -98,7 +99,7 @@ pub struct CoalesceUnit {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RawBlockRef {
-    pub payload: Arc<[u8]>,
+    pub payload: Payload,
     pub offset: usize,
     /// Old physical extent when this block was injected by GC relocation.
     /// Dedup targets overlapping it must be treated as misses.
@@ -352,7 +353,7 @@ impl CompressedUnit {
 struct LbaSlice<'a> {
     vol_id: &'a str,
     lba: Lba,
-    payload: Arc<[u8]>,
+    payload: Payload,
     offset: usize,
     entry_seq: u64,
     vol_created_at: u64,
@@ -373,11 +374,11 @@ fn add_seq_lba(acc: &mut Vec<(u64, Lba, u32)>, seq: u64, lba: Lba) {
     }
 }
 
-fn block_payload(payload: &Arc<[u8]>, offset: usize, bs: usize) -> Arc<[u8]> {
+fn block_payload(payload: &Payload, offset: usize, bs: usize) -> Payload {
     if offset == 0 && payload.len() == bs {
-        Arc::clone(payload)
+        payload.clone()
     } else {
-        Arc::from(payload[offset..offset + bs].to_vec())
+        Payload::copy_from(&payload[offset..offset + bs])
     }
 }
 
@@ -406,7 +407,7 @@ pub fn coalesce(
                 all_slices.push(LbaSlice {
                     vol_id: &entry.vol_id,
                     lba: Lba(entry.start_lba.0 + i as u64),
-                    payload: Arc::clone(&entry.payload),
+                    payload: entry.payload.clone(),
                     offset,
                     entry_seq: entry.seq,
                     vol_created_at: entry.vol_created_at,
@@ -446,7 +447,7 @@ pub fn coalesce_pending(
                 all_slices.push(LbaSlice {
                     vol_id: &entry.vol_id,
                     lba: Lba(entry.start_lba.0 + i as u64),
-                    payload: Arc::clone(payload),
+                    payload: payload.clone(),
                     offset,
                     entry_seq: entry.seq,
                     vol_created_at: entry.vol_created_at,
@@ -608,14 +609,14 @@ mod tests {
             payload_crc32,
             flushed: false,
             vol_created_at: 0,
-            payload: Arc::from(payload),
+            payload: Payload::from(payload),
         }
     }
 
     #[test]
     fn coalesce_pending_preserves_relocation_source_per_block() {
         let source = Extent::new(crate::types::Pba(100), 2);
-        let payload: Arc<[u8]> = vec![0xA5; 2 * BLOCK_SIZE as usize].into();
+        let payload: Payload = vec![0xA5; 2 * BLOCK_SIZE as usize].into();
         let entry = Arc::new(PendingEntry::test_entry(
             7,
             "vol-a",
@@ -663,7 +664,7 @@ mod tests {
 
     #[test]
     fn coalesce_does_not_retain_large_source_payloads() {
-        let payload: Arc<[u8]> = Arc::from(vec![0xCC; 256 * BLOCK_SIZE as usize]);
+        let payload = Payload::from(vec![0xCC; 256 * BLOCK_SIZE as usize]);
         let payload_crc32 = crc32fast::hash(&payload);
         let entries = vec![BufferEntry {
             seq: 7,
@@ -673,7 +674,7 @@ mod tests {
             payload_crc32,
             flushed: false,
             vol_created_at: 0,
-            payload: Arc::clone(&payload),
+            payload: payload.clone(),
         }];
 
         let units = coalesce(&entries, BLOCK_SIZE as usize, 1, &|_| CompressionAlgo::None);
@@ -681,7 +682,7 @@ mod tests {
         drop(entries);
 
         assert_eq!(
-            Arc::strong_count(&payload),
+            Payload::ref_count(&payload),
             1,
             "coalesced 4KB units must not keep a 1MB buffer entry alive"
         );
@@ -689,6 +690,74 @@ mod tests {
             units[17].materialize_raw_data(),
             vec![0xCC; BLOCK_SIZE as usize]
         );
+    }
+
+    /// With `payload-pool` on, coalescing a large entry into 4 KiB units still
+    /// does not keep the source payload alive (the per-block copies are
+    /// independent allocations), every unit carries exactly its block's bytes
+    /// even when the per-block payloads come from the free list, and dropping
+    /// the units recycles those copies.
+    #[test]
+    fn coalesce_with_payload_pool_keeps_retention_and_bytes() {
+        use crate::mem::payload::{payload_pool_stats, set_payload_pool_enabled, SWITCH_TEST_LOCK};
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // Back to the shipped value.
+                set_payload_pool_enabled(true);
+            }
+        }
+        let _g = SWITCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore;
+        set_payload_pool_enabled(true);
+
+        let bs = BLOCK_SIZE as usize;
+        let blocks = 64usize;
+        for round in 0u8..2 {
+            let bytes: Vec<u8> = (0..blocks * bs)
+                .map(|j| {
+                    ((j / bs) as u8)
+                        .wrapping_mul(5)
+                        .wrapping_add(round * 101)
+                        .wrapping_add((j % 7) as u8)
+                })
+                .collect();
+            let payload = Payload::from(bytes.clone());
+            let entries = vec![BufferEntry {
+                seq: 3,
+                vol_id: "vol-a".to_string(),
+                start_lba: Lba(0),
+                lba_count: blocks as u32,
+                payload_crc32: crc32fast::hash(&bytes),
+                flushed: false,
+                vol_created_at: 0,
+                payload: payload.clone(),
+            }];
+            let hits_before = payload_pool_stats().hits;
+            let units = coalesce(&entries, bs, 1, &|_| CompressionAlgo::None);
+            assert_eq!(units.len(), blocks);
+            if round == 1 {
+                assert!(
+                    payload_pool_stats().hits > hits_before,
+                    "round 2 should reuse blocks recycled from round 1"
+                );
+            }
+            drop(entries);
+            assert_eq!(
+                Payload::ref_count(&payload),
+                1,
+                "coalesced 4KB units must not keep the source entry alive"
+            );
+            for (i, unit) in units.iter().enumerate() {
+                assert_eq!(
+                    unit.materialize_raw_data(),
+                    &bytes[i * bs..(i + 1) * bs],
+                    "round {round} unit {i}"
+                );
+            }
+            drop(units);
+            drop(payload);
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::io::aligned::{round_up, AlignedBuf};
 use crate::io::block_backend::{slice_backend, BlockBackend};
 use crate::io::device::RawDevice;
 use crate::io::uring::{IoUringSession, LinkedOp, LinkedSubmitOutcome, UringOp, UringOpResult};
+use crate::mem::payload::Payload;
 use crate::mem::SlabArena;
 use crate::meta::schema::MAX_VOLUME_ID_BYTES;
 use crate::metrics::{BufferShardSnapshot, EngineMetrics, ForegroundIoLease};
@@ -535,7 +536,7 @@ pub struct PendingEntry {
     pub relocation_source: Option<crate::space::extent::Extent>,
     /// Payload data. `None` for recovered entries whose payload hasn't been
     /// loaded from the buffer device yet (lazy hydration to avoid OOM).
-    pub payload: Option<Arc<[u8]>>,
+    pub payload: Option<Payload>,
     pub disk_offset: u64,
     pub disk_len: u32,
     /// In-memory residency start used for starvation diagnostics.
@@ -580,7 +581,7 @@ impl PendingEntry {
         vol_id: &str,
         start_lba: Lba,
         lba_count: u32,
-        payload: Arc<[u8]>,
+        payload: Payload,
         vol_created_at: u64,
         relocation_source: Option<crate::space::extent::Extent>,
     ) -> Self {
@@ -638,7 +639,7 @@ struct LogRecord {
 /// so the kernel's copy is the only one before the payload is in the pool.
 pub enum AppendPayload<'a> {
     Borrowed(&'a [u8]),
-    Owned(Arc<[u8]>),
+    Owned(Payload),
 }
 
 impl AppendPayload<'_> {
@@ -649,9 +650,9 @@ impl AppendPayload<'_> {
         }
     }
 
-    fn into_arc(self) -> Arc<[u8]> {
+    fn into_payload(self) -> Payload {
         match self {
-            AppendPayload::Borrowed(bytes) => Arc::from(bytes),
+            AppendPayload::Borrowed(bytes) => Payload::copy_from(bytes),
             AppendPayload::Owned(bytes) => bytes,
         }
     }
@@ -662,7 +663,7 @@ struct PreparedAppend {
     vid: Arc<str>,
     start_lba: Lba,
     lba_count: u32,
-    payload: Arc<[u8]>,
+    payload: Payload,
     payload_crc32: u32,
     payload_len: u64,
     vol_created_at: u64,
@@ -1641,7 +1642,7 @@ struct BufferShardHandle {
 #[derive(Debug, Clone)]
 struct StagedEntry {
     pending: Arc<PendingEntry>,
-    payload: Arc<[u8]>,
+    payload: Payload,
     #[cfg(any(test, feature = "diagnostic-metrics"))]
     staged_at: Instant,
 }

@@ -7,6 +7,7 @@ use onyx_storage::buffer::pool::{
 };
 use onyx_storage::error::OnyxError;
 use onyx_storage::io::device::RawDevice;
+use onyx_storage::mem::payload::Payload;
 use onyx_storage::types::{Lba, BLOCK_SIZE};
 use std::time::Duration;
 use tempfile::NamedTempFile;
@@ -33,7 +34,7 @@ fn superblock_corrupt_detected() {
 
 #[test]
 fn entry_roundtrip() {
-    let payload: Arc<[u8]> = Arc::from(vec![0xAB; 4096]);
+    let payload = Payload::from(vec![0xAB; 4096]);
     let payload_crc = crc32fast::hash(&payload);
     let entry = BufferEntry {
         seq: 42,
@@ -111,7 +112,7 @@ fn entry_direct_compact_header_roundtrip() {
 
 #[test]
 fn entry_corrupt_detected() {
-    let payload: Arc<[u8]> = Arc::from(vec![0u8; 4096]);
+    let payload = Payload::from(vec![0u8; 4096]);
     let payload_crc = crc32fast::hash(&payload);
     let entry = BufferEntry {
         seq: 1,
@@ -430,7 +431,7 @@ fn buffer_pool_capacity() {
 /// Entry with flushed=true roundtrips correctly.
 #[test]
 fn entry_flushed_flag_roundtrip() {
-    let payload: Arc<[u8]> = Arc::from(vec![0u8; 4096]);
+    let payload = Payload::from(vec![0u8; 4096]);
     let payload_crc = crc32fast::hash(&payload);
     let entry = BufferEntry {
         seq: 99,
@@ -494,7 +495,7 @@ fn superblock_has_room() {
 #[test]
 fn entry_long_vol_id_roundtrip() {
     let long_id = "v".repeat(255);
-    let payload: Arc<[u8]> = Arc::from(vec![0xDD; 4096]);
+    let payload = Payload::from(vec![0xDD; 4096]);
     let payload_crc = crc32fast::hash(&payload);
     let entry = BufferEntry {
         seq: 7,
@@ -528,7 +529,7 @@ fn pool_long_vol_id_lookup() {
 /// Corrupting the vol_id region in a serialized entry -> from_bytes returns None.
 #[test]
 fn entry_corrupt_vol_id_detected() {
-    let payload: Arc<[u8]> = Arc::from(vec![0xAA; 4096]);
+    let payload = Payload::from(vec![0xAA; 4096]);
     let payload_crc = crc32fast::hash(&payload);
     let entry = BufferEntry {
         seq: 1,
@@ -550,7 +551,7 @@ fn entry_corrupt_vol_id_detected() {
 /// Corrupting the payload region -> from_bytes returns None.
 #[test]
 fn entry_corrupt_payload_detected() {
-    let payload: Arc<[u8]> = Arc::from(vec![0xBB; 4096]);
+    let payload = Payload::from(vec![0xBB; 4096]);
     let payload_crc = crc32fast::hash(&payload);
     let entry = BufferEntry {
         seq: 1,
@@ -572,7 +573,7 @@ fn entry_corrupt_payload_detected() {
 /// Vol_id with invalid UTF-8 in the buffer -> from_bytes returns None, not empty string.
 #[test]
 fn entry_invalid_utf8_vol_id_rejected() {
-    let payload: Arc<[u8]> = Arc::from(vec![0u8; 4096]);
+    let payload = Payload::from(vec![0u8; 4096]);
     let payload_crc = crc32fast::hash(&payload);
     let entry = BufferEntry {
         seq: 1,
@@ -1097,7 +1098,7 @@ fn recovery_compacts_superseded_entry_before_requeue() {
         );
     }
 
-    let new_payload: Arc<[u8]> = Arc::from(vec![0x4B; 4096]);
+    let new_payload = Payload::from(vec![0x4B; 4096]);
     let new_entry = BufferEntry {
         seq: old_seq + 1,
         vol_id: "vol".to_string(),
@@ -1158,7 +1159,7 @@ fn guided_recovery_forward_scan_stops_at_first_gap() {
     // Inject a stale but otherwise valid entry *after* a gap beyond the
     // checkpoint head. Forward recovery must stop at the first gap and ignore
     // this reclaimed-history record.
-    let stale_payload: Arc<[u8]> = Arc::from(vec![0xCD; 4096]);
+    let stale_payload = Payload::from(vec![0xCD; 4096]);
     let stale_entry = BufferEntry {
         seq: live_seq + 1000,
         vol_id: "vol".to_string(),
@@ -1353,4 +1354,91 @@ fn uring_sync_loop_honors_failpoint_then_recovers() {
     assert_eq!(got, seq);
 
     clear_buffer_sync_failpoint();
+}
+
+static PAYLOAD_POOL_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `payload-pool` recycling never leaks old bytes: with it on, appends of 1..8
+/// block (and 32 KiB) entries with distinct patterns read back exactly through
+/// `lookup`; once `mark_flushed` releases the entries their payloads are
+/// recycled, and a second round with NEW patterns (same lengths) reads back
+/// only the new bytes while `payload_pool_stats().hits` grows.
+#[test]
+fn payload_pool_recycled_appends_never_show_old_bytes() {
+    use onyx_storage::mem::payload::{payload_pool_stats, set_payload_pool_enabled};
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // Back to the shipped value.
+            set_payload_pool_enabled(true);
+        }
+    }
+
+    let _g = PAYLOAD_POOL_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = Restore;
+    set_payload_pool_enabled(true);
+
+    let (pool, _tmp) = create_test_pool(256);
+    let bs = BLOCK_SIZE as usize;
+    let counts: Vec<u32> = (0..24).map(|i| [1, 2, 3, 4, 5, 6, 7, 8, 8, 2][i % 10]).collect();
+    let pattern = |round: u8, idx: usize, len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|j| {
+                round
+                    .wrapping_mul(97)
+                    .wrapping_add((idx as u8).wrapping_mul(13))
+                    .wrapping_add((j / 512) as u8)
+                    .wrapping_add(j as u8 & 0x0F)
+            })
+            .collect()
+    };
+
+    let run_round = |round: u8| -> Vec<(u64, Lba, u32)> {
+        let mut appended = Vec::new();
+        let mut lba = 0u64;
+        for (idx, &count) in counts.iter().enumerate() {
+            let data = pattern(round, idx, count as usize * bs);
+            let seq = pool.append("test-vol", Lba(lba), count, &data, 0).unwrap();
+            appended.push((seq, Lba(lba), count));
+            lba += count as u64 + 1;
+        }
+        // Read back every block of every entry.
+        for (idx, &(_, start, count)) in appended.iter().enumerate() {
+            let data = pattern(round, idx, count as usize * bs);
+            for b in 0..count as u64 {
+                let found = pool.lookup("test-vol", Lba(start.0 + b)).unwrap().unwrap();
+                let payload = found.payload.as_ref().unwrap();
+                let off = (start.0 + b - found.start_lba.0) as usize * bs;
+                assert_eq!(
+                    &payload[off..off + bs],
+                    &data[b as usize * bs..(b as usize + 1) * bs],
+                    "round {round} entry {idx} block {b}"
+                );
+            }
+        }
+        appended
+    };
+
+    let first = run_round(1);
+    for &(seq, lba, count) in &first {
+        pool.mark_flushed(seq, lba, count).unwrap();
+    }
+    pool.advance_tail().unwrap();
+    assert_eq!(pool.pending_count(), 0);
+
+    let hits_before = payload_pool_stats().hits;
+    let second = run_round(2);
+    assert!(
+        payload_pool_stats().hits > hits_before,
+        "second round never reused a recycled payload: {:?}",
+        payload_pool_stats()
+    );
+    for &(seq, lba, count) in &second {
+        pool.mark_flushed(seq, lba, count).unwrap();
+    }
+    pool.advance_tail().unwrap();
+
+    // Third round reads back only round-3 bytes too.
+    run_round(3);
 }

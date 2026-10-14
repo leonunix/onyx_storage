@@ -1,4 +1,5 @@
 use super::*;
+use crate::mem::payload::Payload;
 
 #[test]
 fn stalled_lease_requires_both_old_seq_and_idle_writer() {
@@ -26,7 +27,7 @@ fn compress_loop_keeps_none_payload_scattered_until_writer() {
     let raw: Vec<u8> = (0..4 * BLOCK_SIZE as usize)
         .map(|idx| (idx as u8).wrapping_mul(31))
         .collect();
-    let raw_arc: Arc<[u8]> = Arc::from(raw.clone());
+    let raw_arc = Payload::from(raw.clone());
     let raw_blocks = (0..4)
         .map(|i| crate::buffer::pipeline::RawBlockRef {
             payload: raw_arc.clone(),
@@ -77,7 +78,7 @@ fn compress_loop_bypasses_low_savings_units() {
         state ^= state << 8;
         raw.push((state & 0xff) as u8);
     }
-    let raw_arc: Arc<[u8]> = Arc::from(raw.clone());
+    let raw_arc = Payload::from(raw.clone());
     let raw_blocks = (0..8)
         .map(|i| crate::buffer::pipeline::RawBlockRef {
             payload: raw_arc.clone(),

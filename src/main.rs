@@ -205,6 +205,16 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip the LV2 write payload pool (bounded per-length free lists
+    /// instead of an allocation per write).
+    ///
+    /// `off` allocates and frees per write — the baseline arm. The self-proof
+    /// is `hits` on the reply; the judge is allocator CPU (io workers and
+    /// flushers) in a same-engine perf bracket.
+    PayloadPool {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip chunklet's per-thread reuse of its healthy read path's
     /// `Vec`s (carve, SQE build, CQ drain).
     ///
@@ -1561,6 +1571,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("read-recheck-gen {s}"),
                 None => "read-recheck-gen".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::PayloadPool { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "payload-pool talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("payload-pool {s}"),
+                None => "payload-pool".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

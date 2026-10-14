@@ -1,4 +1,5 @@
 use super::*;
+use crate::mem::payload::Payload;
 
 mod layout;
 mod open;
@@ -412,7 +413,7 @@ impl WriteBufferPool {
         vol_id: &str,
         start_lba: Lba,
         lba_count: u32,
-        payload: Arc<[u8]>,
+        payload: Payload,
         vol_created_at: u64,
     ) -> OnyxResult<BufferAppendTicket> {
         self.append_deferred_inner(

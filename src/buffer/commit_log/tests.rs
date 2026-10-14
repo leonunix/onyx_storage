@@ -1,4 +1,5 @@
 use super::*;
+use crate::mem::payload::Payload;
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 
@@ -2146,7 +2147,7 @@ fn uring_sync_batch_chunks_over_sq_depth() {
 
     let mut entries = Vec::new();
     for i in 0..10u64 {
-        let payload: Arc<[u8]> = vec![0x80u8 + i as u8; BLOCK_SIZE as usize].into();
+        let payload: Payload = vec![0x80u8 + i as u8; BLOCK_SIZE as usize].into();
         let payload_crc = crc32fast::hash(payload.as_ref());
         let encoded = BufferEntry::encode(
             i + 1,
@@ -2321,7 +2322,7 @@ fn uring_sync_fast_path_single_linked_chain() {
     let mut entries = Vec::new();
     let mut next_off = 0u64;
     for i in 0..8u64 {
-        let payload: Arc<[u8]> = vec![0x40u8 + i as u8; BLOCK_SIZE as usize].into();
+        let payload: Payload = vec![0x40u8 + i as u8; BLOCK_SIZE as usize].into();
         let payload_crc = crc32fast::hash(payload.as_ref());
         let encoded = BufferEntry::encode(
             i + 1,
@@ -2481,7 +2482,7 @@ fn hydrated_payload_is_not_reinstalled_after_flush_race() {
 
     let replacement = {
         let mut clone = pending.as_ref().clone();
-        clone.payload = Some(Arc::<[u8]>::from(vec![0xFF; BLOCK_SIZE as usize]));
+        clone.payload = Some(Payload::from(vec![0xFF; BLOCK_SIZE as usize]));
         Arc::new(clone)
     };
     assert!(

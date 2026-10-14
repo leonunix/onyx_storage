@@ -30,6 +30,9 @@
 //!   plus a TLB-shootdown IPI to all ~39 CPUs sharing the `mm`
 //!   (memory `perf_inside_engine_first_cpu_ledger`).
 //!
+//! - [`payload`] — LV2 write payloads recycled through bounded per-length free
+//!   lists (`payload-pool`): allocated on an io worker, freed on a flusher, so
+//!   jemalloc's per-thread caches never got them back.
 //! - [`scratch`] — per-thread reusable `Vec`s for the host read path
 //!   (`read-scratch`), not slabs: what a read allocates is ~40 small `Vec`s,
 //!   not buffers.
@@ -42,6 +45,7 @@ mod arena;
 mod bench;
 mod classes;
 mod fill;
+pub mod payload;
 mod registry;
 pub mod scratch;
 

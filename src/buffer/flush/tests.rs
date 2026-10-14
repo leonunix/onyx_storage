@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::MetaConfig;
 use crate::io::device::RawDevice;
+use crate::mem::payload::Payload;
 use crate::meta::store::{MetaStore, RemapCleanup};
 use crate::types::{VolumeConfig, ZoneId};
 use crate::zone::worker::ZoneWorker;
@@ -183,7 +184,7 @@ fn make_raw_unit_at(start_lba: u64, lba_count: u32, first_byte: u8, seq: u64) ->
     for (idx, block) in data.chunks_mut(BLOCK_SIZE as usize).enumerate() {
         block.fill(first_byte.wrapping_add(idx as u8));
     }
-    let raw: Arc<[u8]> = Arc::from(data.clone());
+    let raw = Payload::from(data.clone());
     let blocks = (0..lba_count as usize)
         .map(|idx| crate::buffer::pipeline::RawBlockRef {
             payload: raw.clone(),

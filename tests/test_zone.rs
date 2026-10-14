@@ -1294,3 +1294,223 @@ fn partial_writes_racing_whole_block_writes_never_resurrect_old_data() {
     }
     set_block_write_lock_shared(shipped);
 }
+
+/// `payload-pool` recycles LV2 write payloads: with it on, writes through both
+/// `submit_write` (copy-in) and `submit_write_deferred_filled` (the ublk
+/// path), reads that hit the LV2 buffer, a live flusher releasing (and so
+/// recycling) payloads, overwrites of part of the range while the rest stays
+/// live, and reads from LV3 all match the model byte for byte; no recycled
+/// buffer's old bytes ever leak into a later write.
+#[test]
+fn zone_manager_payload_pool_recycling_matches_model() {
+    use onyx_storage::buffer::flush::BufferFlusher;
+    use onyx_storage::config::FlushConfig;
+    use onyx_storage::lifecycle::VolumeLifecycleManager;
+    use onyx_storage::mem::payload::{
+        payload_pool_stats, set_payload_pool_enabled,
+    };
+    use onyx_storage::space::allocator::SpaceAllocator;
+    use std::time::Duration;
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // Back to the shipped value.
+            set_payload_pool_enabled(true);
+        }
+    }
+
+    let meta_dir = tempdir().unwrap();
+    let meta_config = MetaConfig {
+        path: Some(meta_dir.path().to_path_buf()),
+        block_cache_mb: 8,
+        memtable_budget_mb: 0,
+        index_pin_mb: 0,
+        lsm_bloom_bits_per_entry: 10,
+        checkpoint_interval_ms: 5000,
+        group_commit_timeout_us: 1,
+        wal_dir: None,
+        dedup_shards: 8,
+        dedup_cuckoo_buckets: 1_000_000,
+        dedup_l1_cache_entries: 256_000,
+        ..MetaConfig::default()
+    };
+    let meta = Arc::new(MetaStore::open(&meta_config).unwrap());
+
+    let buf_tmp = NamedTempFile::new().unwrap();
+    let buf_size = 4096 + 4096 + 1024 * 8192;
+    buf_tmp.as_file().set_len(buf_size).unwrap();
+    let buf_dev = RawDevice::open_or_create(buf_tmp.path(), buf_size).unwrap();
+    let buffer_pool = Arc::new(WriteBufferPool::open(buf_dev).unwrap());
+
+    let data_tmp = NamedTempFile::new().unwrap();
+    let data_size = 4096 * 10000;
+    data_tmp.as_file().set_len(data_size as u64).unwrap();
+    let io_engine = Arc::new(IoEngine::new(
+        RawDevice::open(data_tmp.path()).unwrap(),
+        false,
+    ));
+    let lifecycle = Arc::new(VolumeLifecycleManager::default());
+    let allocator = Arc::new(SpaceAllocator::new(data_size as u64, 0));
+    let metrics = Arc::new(onyx_storage::metrics::EngineMetrics::default());
+    std::mem::forget(meta_dir);
+    std::mem::forget(buf_tmp);
+    std::mem::forget(data_tmp);
+
+    let zm = ZoneManager::new_full(
+        1,
+        256,
+        meta.clone(),
+        buffer_pool.clone(),
+        io_engine.clone(),
+        metrics.clone(),
+        Some(allocator.clone()),
+        None,
+        None,
+    )
+    .unwrap();
+    let vol = "payload-pool";
+    meta.put_volume(&onyx_storage::types::VolumeConfig {
+        id: VolumeId(vol.to_string()),
+        size_bytes: data_size as u64,
+        block_size: 4096,
+        compression: CompressionAlgo::Lz4,
+        created_at: 0,
+        zone_count: 1,
+    })
+    .unwrap();
+
+    let _restore = Restore;
+    set_payload_pool_enabled(true);
+    let bs = BLOCK_SIZE as usize;
+    const LBAS: usize = 64;
+    let mut model: Vec<Option<Vec<u8>>> = vec![None; LBAS];
+    // Distinct, partly compressible bytes per (round, lba).
+    let block = |round: u8, lba: usize| -> Vec<u8> {
+        (0..bs)
+            .map(|j| {
+                round
+                    .wrapping_mul(61)
+                    .wrapping_add((lba as u8).wrapping_mul(7))
+                    .wrapping_add((j / 64) as u8)
+            })
+            .collect()
+    };
+
+    let write = |model: &mut Vec<Option<Vec<u8>>>, round: u8, start: usize, blocks: usize, filled: bool| {
+        let data: Vec<u8> = (start..start + blocks).flat_map(|l| block(round, l)).collect();
+        if filled {
+            let tickets = zm
+                .submit_write_deferred_filled(vol, Lba(start as u64), blocks as u32, 0, |dst, off| {
+                    for (i, d) in dst.iter_mut().enumerate() {
+                        d.write(data[off + i]);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            for t in tickets {
+                t.wait().unwrap();
+            }
+        } else {
+            zm.submit_write(vol, Lba(start as u64), blocks as u32, &data, 0)
+                .unwrap();
+        }
+        for l in start..start + blocks {
+            model[l] = Some(block(round, l));
+        }
+    };
+    let read_all = |model: &Vec<Option<Vec<u8>>>, label: &str| {
+        for start in [0usize, 5, 13, 40] {
+            let count = (LBAS - start).min(24);
+            let mut out = vec![0xEEu8; count * bs];
+            zm.submit_reads(vol, Lba(start as u64), count as u32, 0, &mut out)
+                .unwrap();
+            for i in 0..count {
+                let got = &out[i * bs..(i + 1) * bs];
+                match &model[start + i] {
+                    Some(b) => assert_eq!(got, &b[..], "{label}: lba {}", start + i),
+                    None => assert!(got.iter().all(|&x| x == 0), "{label}: hole {}", start + i),
+                }
+            }
+        }
+        for lba in 0..LBAS {
+            let got = zm.submit_read(vol, Lba(lba as u64)).unwrap();
+            match (&model[lba], got) {
+                (Some(b), Some(g)) => assert_eq!(&g[..], &b[..], "{label}: single lba {lba}"),
+                (None, None) => {}
+                (None, Some(g)) => {
+                    assert!(g.iter().all(|&x| x == 0), "{label}: hole {lba}")
+                }
+                (Some(_), None) => panic!("{label}: lba {lba} unmapped"),
+            }
+        }
+    };
+
+    // Round 1: mixed shapes, read back from the LV2 buffer (no flusher yet).
+    write(&mut model, 1, 0, 8, false);
+    write(&mut model, 1, 8, 8, true);
+    write(&mut model, 1, 16, 1, true);
+    write(&mut model, 1, 17, 3, false);
+    write(&mut model, 1, 20, 4, true);
+    write(&mut model, 1, 24, 1, false);
+    for l in 25..40 {
+        write(&mut model, 1, l, 1, l % 2 == 0);
+    }
+    read_all(&model, "round1 lv2");
+
+    let mut flusher = BufferFlusher::start(
+        buffer_pool.clone(),
+        meta.clone(),
+        lifecycle,
+        allocator,
+        io_engine,
+        &FlushConfig::default(),
+        &onyx_storage::dedup::config::DedupConfig::default(),
+    );
+    let drain = |what: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while buffer_pool.pending_count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: flush did not drain in time"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    drain("round1");
+    read_all(&model, "round1 lv3");
+
+    // Round 2: overwrite part of the range with new bytes while the flusher
+    // is live (recycled payloads feed these writes); the rest stays in LV3.
+    let hits_before = payload_pool_stats().hits;
+    write(&mut model, 2, 4, 12, true);
+    write(&mut model, 2, 20, 8, false);
+    for l in 30..36 {
+        write(&mut model, 2, l, 1, l % 2 == 1);
+    }
+    write(&mut model, 2, 48, 16, true);
+    read_all(&model, "round2 mixed");
+    drain("round2");
+    read_all(&model, "round2 lv3");
+
+    // Round 3: after more payloads were released.
+    write(&mut model, 3, 0, 8, true);
+    write(&mut model, 3, 8, 8, false);
+    write(&mut model, 3, 44, 4, true);
+    read_all(&model, "round3 mixed");
+    drain("round3");
+    flusher.stop();
+    read_all(&model, "round3 lv3");
+
+    assert!(
+        payload_pool_stats().hits > hits_before,
+        "recycled payloads were never reused: {:?}",
+        payload_pool_stats()
+    );
+    assert_eq!(
+        metrics
+            .read_crc_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}

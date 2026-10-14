@@ -2259,7 +2259,7 @@ mod span_encode_tests {
     const PAYLOAD_BYTE: u8 = 0x5A;
 
     fn staged(seq: u64, lba: u64, payload_len: usize, disk_offset: u64) -> StagedEntry {
-        let payload: Arc<[u8]> = vec![PAYLOAD_BYTE; payload_len].into();
+        let payload: crate::mem::payload::Payload = vec![PAYLOAD_BYTE; payload_len].into();
         let raw = BufferEntry::raw_size_for("span-vol", payload.len());
         let disk_len = round_up(raw, BLOCK_SIZE as usize) as u32;
         let pending = Arc::new(PendingEntry {

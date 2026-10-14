@@ -737,7 +737,7 @@ impl BufferShard {
             )));
         }
 
-        let payload = payload.into_arc();
+        let payload = payload.into_payload();
         let payload_crc32 = crc32fast::hash(&payload);
         let payload_len = payload.len() as u64;
         let vid = self.intern_vol_id(vol_id);

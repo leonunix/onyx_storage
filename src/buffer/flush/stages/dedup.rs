@@ -1325,7 +1325,7 @@ mod relocation_tests {
     #[test]
     fn relocation_rejects_any_dedup_target_overlapping_source_extent() {
         let block = RawBlockRef {
-            payload: Arc::from(vec![0x55; BLOCK_SIZE as usize]),
+            payload: crate::mem::payload::Payload::from(vec![0x55; BLOCK_SIZE as usize]),
             offset: 0,
             relocation_source: Some(Extent::new(Pba(100), 2)),
         };
@@ -1374,7 +1374,7 @@ mod relocation_tests {
             start_lba: Lba(1),
             lba_count: 1,
             raw_blocks: vec![RawBlockRef {
-                payload: Arc::from(vec![0x44; BLOCK_SIZE as usize]),
+                payload: crate::mem::payload::Payload::from(vec![0x44; BLOCK_SIZE as usize]),
                 offset: 0,
                 relocation_source: None,
             }],

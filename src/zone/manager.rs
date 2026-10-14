@@ -9,6 +9,7 @@ use crate::buffer::pool::{AppendPayload, BufferAppendTicket, WriteBufferPool};
 use crate::error::OnyxResult;
 use crate::io::engine::IoEngine;
 use crate::io::read_pool::{ForegroundDst, ForegroundRead, ReadPool};
+use crate::mem::payload::Payload;
 use crate::mem::scratch::{recycle_vec, Scratch, ScratchSet};
 use crate::meta::schema::BlockmapValue;
 use crate::meta::store::MetaStore;
@@ -714,11 +715,7 @@ impl ZoneManager {
             lba_count,
             vol_created_at,
             |offset, len| {
-                let mut payload = Arc::<[u8]>::new_uninit_slice(len);
-                let dst = Arc::get_mut(&mut payload).expect("a fresh Arc has no other owner");
-                fill(dst, offset)?;
-                // SAFETY: `fill` returned Ok, so it wrote all `len` bytes of `dst`.
-                Ok(AppendPayload::Owned(unsafe { payload.assume_init() }))
+                Payload::new_filled(len, |dst| fill(dst, offset)).map(AppendPayload::Owned)
             },
         )
     }

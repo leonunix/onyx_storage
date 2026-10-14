@@ -1,7 +1,6 @@
-use std::sync::Arc;
-
 use crate::error::{OnyxError, OnyxResult};
 use crate::io::aligned::{round_up, AlignedBuf};
+use crate::mem::payload::Payload;
 use crate::meta::schema::MAX_VOLUME_ID_BYTES;
 use crate::types::{Lba, BLOCK_SIZE};
 
@@ -174,7 +173,7 @@ pub struct BufferEntry {
     pub flushed: bool,
     /// Volume generation epoch (VolumeConfig.created_at at write time).
     pub vol_created_at: u64,
-    pub payload: Arc<[u8]>,
+    pub payload: Payload,
 }
 
 impl BufferEntry {
@@ -633,7 +632,7 @@ impl BufferEntry {
             .ok()?
             .to_string();
 
-        let payload: Arc<[u8]> = Arc::from(&buf[payload_start..payload_start + payload_len]);
+        let payload = Payload::copy_from(&buf[payload_start..payload_start + payload_len]);
 
         let payload_crc32 = u32::from_le_bytes(buf[32..36].try_into().unwrap());
         if header_version == FULL_CRC_HEADER_VERSION && crc32fast::hash(&payload) != payload_crc32 {
@@ -721,7 +720,7 @@ impl BufferEntry {
                 payload_crc32: u32::from_le_bytes(buf[32..36].try_into().unwrap()),
                 flushed: buf[30] != 0,
                 vol_created_at: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
-                payload: Arc::from(Vec::new()),
+                payload: Payload::from(Vec::new()),
             },
             slot_count,
         ))

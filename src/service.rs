@@ -1529,6 +1529,44 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // LV2 write payloads come from / go back to bounded per-length
+                // free lists instead of jemalloc. `off` allocates and frees per
+                // write again — the baseline arm. Self-proof is `hits` in the
+                // reply (moves only under `on`).
+                "payload-pool" => {
+                    use crate::mem::payload;
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => payload::set_payload_pool_enabled(true),
+                            "off" | "false" | "0" => payload::set_payload_pool_enabled(false),
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: payload-pool [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = payload::payload_pool_enabled(),
+                            "write payload pool switched"
+                        );
+                    }
+                    let st = payload::payload_pool_stats();
+                    let msg = format!(
+                        "hits={} misses={} recycled={} evicted={} pooled_bytes={}\n{}\nok\n",
+                        st.hits,
+                        st.misses,
+                        st.recycled,
+                        st.evicted,
+                        st.pooled_bytes,
+                        if payload::payload_pool_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // chunklet's healthy read path (carve, SQE build, CQ drain) runs
                 // on its thread's reused `Vec`s. `off` allocates per call again —
                 // the baseline arm. Self-proof is `pooled` in the reply (moves
@@ -1540,8 +1578,8 @@ impl ServiceController {
                             "on" | "true" | "1" => submit_scratch::set_enabled(true),
                             "off" | "false" | "0" => submit_scratch::set_enabled(false),
                             _ => {
-                                let _ = stream
-                                    .write_all(b"error: usage: chunklet-scratch [on|off]\n");
+                                let _ =
+                                    stream.write_all(b"error: usage: chunklet-scratch [on|off]\n");
                                 let _ = stream.flush();
                                 continue;
                             }
@@ -1554,7 +1592,11 @@ impl ServiceController {
                     let msg = format!(
                         "pooled={}\n{}\nok\n",
                         submit_scratch::pooled(),
-                        if submit_scratch::enabled() { "on" } else { "off" }
+                        if submit_scratch::enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
                     );
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();

@@ -493,7 +493,7 @@ fn dedup_worker_batches_hits_across_units() {
                 start_lba: lba,
                 lba_count: 1,
                 raw_blocks: vec![crate::buffer::pipeline::RawBlockRef {
-                    payload: Arc::from(source.clone()),
+                    payload: crate::mem::payload::Payload::from(source.clone()),
                     offset: 0,
                     relocation_source: None,
                 }],
@@ -604,7 +604,7 @@ fn dedup_worker_routes_relocation_self_hit_to_miss() {
             start_lba: lba,
             lba_count: 1,
             raw_blocks: vec![crate::buffer::pipeline::RawBlockRef {
-                payload: Arc::from(source),
+                payload: crate::mem::payload::Payload::from(source),
                 offset: 0,
                 relocation_source: Some(crate::space::extent::Extent::new(target.pba, 1)),
             }],
@@ -668,7 +668,7 @@ fn dedup_worker_routes_relocation_self_hit_to_miss() {
 fn dedup_worker_keeps_unsplit_all_miss_on_direct_completion_path() {
     let (meta, pool, lifecycle, allocator, _io_engine, metrics, _meta_dir, _buf_tmp, _data_tmp) =
         setup_flush_test_env();
-    let payload = Arc::<[u8]>::from(vec![0x5Au8; BLOCK_SIZE as usize * 2]);
+    let payload = crate::mem::payload::Payload::from(vec![0x5Au8; BLOCK_SIZE as usize * 2]);
     let unit = CoalesceUnit {
         shard_idx: 0,
         vol_id: "flush-race".into(),
@@ -778,7 +778,7 @@ fn dedup_worker_shared_pool_routes_miss_and_done_by_unit_shard_idx() {
     // which marks the LBA a hit unconditionally without touching
     // metadb — the simplest way to force an all-hit (no-miss) unit so
     // `finish_prepared_dedup_unit` takes the `done_route.send(...)` path.
-    let zero_payload = Arc::<[u8]>::from(vec![0u8; BLOCK_SIZE as usize]);
+    let zero_payload = crate::mem::payload::Payload::from(vec![0u8; BLOCK_SIZE as usize]);
     let unit_a = CoalesceUnit {
         shard_idx: 0,
         vol_id: "shared-pool-route-test-a".into(),
@@ -801,7 +801,7 @@ fn dedup_worker_shared_pool_routes_miss_and_done_by_unit_shard_idx() {
     // Unit B (shard 1): a unique non-zero block with no dedup_index /
     // candidate-cache entry anywhere — a fresh miss, routed through the
     // unsplit all-miss path straight to `miss_route.send(unit)`.
-    let miss_payload = Arc::<[u8]>::from(vec![0x7Cu8; BLOCK_SIZE as usize]);
+    let miss_payload = crate::mem::payload::Payload::from(vec![0x7Cu8; BLOCK_SIZE as usize]);
     let unit_b = CoalesceUnit {
         shard_idx: 1,
         vol_id: "shared-pool-route-test-b".into(),

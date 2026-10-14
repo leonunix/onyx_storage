@@ -413,7 +413,7 @@ mod tests {
         let permit = window
             .try_acquire()
             .expect("test stage window must have capacity");
-        let payload: Arc<[u8]> = vec![seq as u8; payload_len].into();
+        let payload: crate::mem::payload::Payload = vec![seq as u8; payload_len].into();
         let pending = Arc::new(PendingEntry::test_entry(
             seq,
             "stage-test",
