@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -125,6 +126,13 @@ pub struct PbaHazardGuard {
     pbas: Vec<Pba>,
     /// Pinned by `pin_batch` (group shards), else by `pin_many` (block shards).
     grouped: bool,
+    /// `pbas` goes back to this thread's [`PIN_SCRATCH`] on drop (`read-scratch`).
+    recycle: bool,
+}
+
+thread_local! {
+    /// A host read's `pin_batch` list, reused across reads (`read-scratch`).
+    static PIN_SCRATCH: Cell<Vec<Pba>> = const { Cell::new(Vec::new()) };
 }
 
 impl PbaHazards {
@@ -165,6 +173,7 @@ impl PbaHazards {
             hazards: self.clone(),
             pbas,
             grouped: false,
+            recycle: false,
         }
     }
 
@@ -175,7 +184,14 @@ impl PbaHazards {
     where
         I: IntoIterator<Item = Pba>,
     {
-        let mut pbas: Vec<Pba> = pbas.into_iter().collect();
+        let recycle = crate::mem::scratch::read_scratch_enabled();
+        let mut pbas: Vec<Pba> = if recycle {
+            let mut spare = PIN_SCRATCH.try_with(Cell::take).unwrap_or_default();
+            spare.extend(pbas);
+            spare
+        } else {
+            pbas.into_iter().collect()
+        };
         pbas.sort_unstable();
         pbas.dedup();
         let mut first = true;
@@ -195,6 +211,7 @@ impl PbaHazards {
             hazards: self.clone(),
             pbas,
             grouped: true,
+            recycle,
         }
     }
 
@@ -394,6 +411,11 @@ impl Drop for PbaHazardGuard {
                     .unpin_run(block_shard(pba), std::slice::from_ref(&pba));
             }
         }
+        if self.recycle {
+            let mut pbas = std::mem::take(&mut self.pbas);
+            pbas.clear();
+            let _ = PIN_SCRATCH.try_with(|spare| spare.set(pbas));
+        }
     }
 }
 
@@ -458,5 +480,46 @@ mod tests {
         let _g = h.pin_batch([Pba(1), Pba(2)]);
         let _m = h.pin_many([Pba(3)]);
         assert_eq!(h.read_generation(), g0 + 3);
+    }
+
+    /// With `read-scratch` on, `pin_batch`'s list is recycled through a
+    /// thread-local: pin/drop/pin again, two live guards on one thread, and a
+    /// guard dropped on another thread all pin and unpin exactly their PBAs.
+    #[test]
+    fn pin_batch_recycling_pins_and_unpins_correctly() {
+        crate::mem::scratch::set_read_scratch_enabled(true);
+        let h = PbaHazards::new();
+        for _ in 0..3 {
+            let g = h.pin_batch([Pba(3), Pba(1), Pba(3)]);
+            assert!(h.is_pinned(Pba(1)) && h.is_pinned(Pba(3)));
+            drop(g);
+            assert!(!h.is_pinned(Pba(1)) && !h.is_pinned(Pba(3)));
+        }
+        // Two guards alive at once: the second must not share the first's Vec.
+        let a = h.pin_batch([Pba(10), Pba(11)]);
+        let b = h.pin_batch([Pba(20), Pba(21)]);
+        for p in [10, 11, 20, 21] {
+            assert!(h.is_pinned(Pba(p)), "pba {p}");
+        }
+        drop(a);
+        assert!(!h.is_pinned(Pba(10)) && !h.is_pinned(Pba(11)));
+        assert!(h.is_pinned(Pba(20)) && h.is_pinned(Pba(21)));
+        let c = h.pin_batch([Pba(30)]);
+        assert!(h.is_pinned(Pba(20)) && h.is_pinned(Pba(30)));
+        drop(b);
+        drop(c);
+        for p in [20, 21, 30] {
+            assert!(!h.is_pinned(Pba(p)), "pba {p}");
+        }
+        // Dropped on a different thread than it was created on.
+        let g = h.pin_batch([Pba(40), Pba(41)]);
+        std::thread::spawn(move || drop(g)).join().unwrap();
+        assert!(!h.is_pinned(Pba(40)) && !h.is_pinned(Pba(41)));
+        let g = h.pin_batch([Pba(42)]);
+        assert!(h.is_pinned(Pba(42)) && !h.is_pinned(Pba(40)));
+        drop(g);
+        assert!(!h.is_pinned(Pba(42)));
+        // Back to the shipped value.
+        crate::mem::scratch::set_read_scratch_enabled(true);
     }
 }

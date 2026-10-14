@@ -737,6 +737,239 @@ fn zone_manager_direct_reads_match_copying_path() {
     );
 }
 
+/// `read-scratch` (per-thread reusable `Vec`s on the host read path) changes
+/// no byte: the same single-block, partial-unit, whole-unit, multi-raw-extent,
+/// hole, range-scan (32+ LBAs) and LV2-buffer-hit reads match the model with
+/// the knob off, on, on again (warm scratch), and from several threads at
+/// once; `pooled` only grows while it is on.
+#[test]
+fn zone_manager_read_scratch_matches_plain_path() {
+    use onyx_storage::buffer::flush::BufferFlusher;
+    use onyx_storage::config::FlushConfig;
+    use onyx_storage::io::aligned::AlignedBuf;
+    use onyx_storage::io::block_backend::BlockBackend;
+    use onyx_storage::io::read_pool::{set_read_direct_enabled, set_read_inline_enabled, ReadPool};
+    use onyx_storage::lifecycle::VolumeLifecycleManager;
+    use onyx_storage::mem::scratch::{read_scratch_stats, set_read_scratch_enabled};
+    use onyx_storage::space::allocator::SpaceAllocator;
+    use std::time::Duration;
+
+    let meta_dir = tempdir().unwrap();
+    let meta_config = MetaConfig {
+        path: Some(meta_dir.path().to_path_buf()),
+        block_cache_mb: 8,
+        memtable_budget_mb: 0,
+        index_pin_mb: 0,
+        lsm_bloom_bits_per_entry: 10,
+        checkpoint_interval_ms: 5000,
+        group_commit_timeout_us: 1,
+        wal_dir: None,
+        dedup_shards: 8,
+        dedup_cuckoo_buckets: 1_000_000,
+        dedup_l1_cache_entries: 256_000,
+        ..MetaConfig::default()
+    };
+    let meta = Arc::new(MetaStore::open(&meta_config).unwrap());
+
+    let buf_tmp = NamedTempFile::new().unwrap();
+    let buf_size = 4096 + 4096 + 1024 * 8192;
+    buf_tmp.as_file().set_len(buf_size).unwrap();
+    let buf_dev = RawDevice::open_or_create(buf_tmp.path(), buf_size).unwrap();
+    let buffer_pool = Arc::new(WriteBufferPool::open(buf_dev).unwrap());
+
+    let data_tmp = NamedTempFile::new().unwrap();
+    let data_size = 4096 * 10000;
+    data_tmp.as_file().set_len(data_size as u64).unwrap();
+    let io_engine = Arc::new(IoEngine::new(
+        RawDevice::open(data_tmp.path()).unwrap(),
+        false,
+    ));
+    let lifecycle = Arc::new(VolumeLifecycleManager::default());
+    let allocator = Arc::new(SpaceAllocator::new(data_size as u64, 0));
+    let metrics = Arc::new(onyx_storage::metrics::EngineMetrics::default());
+    let backend: Arc<dyn BlockBackend> = Arc::new(RawDevice::open(data_tmp.path()).unwrap());
+    let read_pool = Arc::new(
+        ReadPool::start_backend(
+            2,
+            backend,
+            onyx_storage::types::RESERVED_BLOCKS,
+            BLOCK_SIZE,
+            false,
+            metrics.clone(),
+        )
+        .unwrap(),
+    );
+    std::mem::forget(meta_dir);
+    std::mem::forget(buf_tmp);
+    std::mem::forget(data_tmp);
+
+    let zm = ZoneManager::new_full(
+        1,
+        256,
+        meta.clone(),
+        buffer_pool.clone(),
+        io_engine.clone(),
+        metrics.clone(),
+        Some(allocator.clone()),
+        None,
+        Some(read_pool),
+    )
+    .unwrap();
+    let vol = "read-scratch";
+    meta.put_volume(&onyx_storage::types::VolumeConfig {
+        id: VolumeId(vol.to_string()),
+        size_bytes: data_size as u64,
+        block_size: 4096,
+        compression: CompressionAlgo::Lz4,
+        created_at: 0,
+        zone_count: 1,
+    })
+    .unwrap();
+
+    let bs = BLOCK_SIZE as usize;
+    let mut model: Vec<Option<Vec<u8>>> = vec![None; 64];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut noise = |len: usize| {
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect::<Vec<u8>>()
+    };
+    let compressible = |lba: u64| {
+        (0..bs)
+            .map(|j| (lba as u8).wrapping_mul(3).wrapping_add((j % 11) as u8))
+            .collect::<Vec<u8>>()
+    };
+    // 0..8: one compressible write (LZ4 unit). 16..24: one incompressible
+    // write (uncompressed). 32..36: single-block incompressible writes.
+    let mut write = |start: u64, blocks: Vec<Vec<u8>>| {
+        let payload: Vec<u8> = blocks.concat();
+        zm.submit_write(vol, Lba(start), blocks.len() as u32, &payload, 0)
+            .unwrap();
+        for (i, block) in blocks.into_iter().enumerate() {
+            model[start as usize + i] = Some(block);
+        }
+    };
+    write(0, (0..8).map(compressible).collect());
+    write(16, (0..8).map(|_| noise(bs)).collect());
+    for lba in 32..36 {
+        write(lba, vec![noise(bs)]);
+    }
+
+    let mut flusher = BufferFlusher::start(
+        buffer_pool.clone(),
+        meta.clone(),
+        lifecycle,
+        allocator,
+        io_engine,
+        &FlushConfig::default(),
+        &onyx_storage::dedup::config::DedupConfig::default(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while buffer_pool.pending_count() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flush did not drain in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    flusher.stop();
+
+    // Still in the LV2 buffer (the flusher is stopped): buffer hits, one of
+    // them an overwrite of a flushed block.
+    write(44, (0..3).map(|_| noise(bs)).collect());
+    write(33, vec![noise(bs)]);
+    write(5, vec![noise(bs)]);
+
+    let ranges = [
+        (0u64, 8u32),
+        (2, 3),
+        (7, 1),
+        (16, 8),
+        (18, 2),
+        (30, 8),
+        (5, 14),
+        (33, 1),
+        (44, 3),
+        (42, 8),
+        (0, 40),
+        (0, 48),
+        (10, 40),
+    ];
+    let zm = Arc::new(zm);
+    let model = Arc::new(model);
+    let vol_s = vol.to_string();
+    let read_all = {
+        let zm = zm.clone();
+        let model = model.clone();
+        move |label: &str| {
+            for &(start, count) in &ranges {
+                let mut out = AlignedBuf::new_zeroed(count as usize * bs, false).unwrap();
+                out.as_mut_slice().fill(0xEE);
+                zm.submit_reads(&vol_s, Lba(start), count, 0, out.as_mut_slice())
+                    .unwrap();
+                for i in 0..count as usize {
+                    let lba = start as usize + i;
+                    let got = &out.as_slice()[i * bs..(i + 1) * bs];
+                    match &model[lba] {
+                        Some(block) => assert_eq!(got, &block[..], "{label}: lba {lba}"),
+                        None => assert!(got.iter().all(|&b| b == 0), "{label}: hole lba {lba}"),
+                    }
+                }
+            }
+        }
+    };
+
+    set_read_inline_enabled(true);
+    set_read_direct_enabled(true);
+    set_read_scratch_enabled(false);
+    let off0 = read_scratch_stats();
+    read_all("scratch off");
+    assert_eq!(
+        read_scratch_stats().0,
+        off0.0,
+        "pooled takes moved with the knob off"
+    );
+
+    set_read_scratch_enabled(true);
+    let on0 = read_scratch_stats();
+    read_all("scratch on");
+    let on1 = read_scratch_stats();
+    assert!(on1.0 > on0.0, "scratch never pooled: {on0:?} -> {on1:?}");
+    read_all("scratch on, warm");
+    assert!(read_scratch_stats().0 > on1.0);
+
+    let handles: Vec<_> = (0..4)
+        .map(|t| {
+            let read_all = read_all.clone();
+            std::thread::spawn(move || {
+                for round in 0..4 {
+                    read_all(&format!("scratch on, thread {t} round {round}"));
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    set_read_scratch_enabled(false);
+    read_all("scratch off again");
+    // Back to the shipped values.
+    set_read_scratch_enabled(true);
+    set_read_direct_enabled(true);
+    assert_eq!(
+        metrics
+            .read_crc_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
 /// A host read of 32+ LBAs looks its mappings up with metadb's range scan. A
 /// write the flusher has applied is gone from the LV2 index but — with the L2P
 /// buffer on — lives only in metadb's buffer until its BFG folds (the roll

@@ -247,6 +247,24 @@ pub mod read_lock {
     }
 }
 
+/// Runtime access to chunklet's per-thread reuse of the healthy read path's
+/// `Vec`s (carve output, SQE targets / entries, CQ drain lists;
+/// `onyx_chunklet::io::scratch`). `pooled` (healthy reads that ran on reused
+/// `Vec`s) moves only while it is on.
+pub mod submit_scratch {
+    pub fn enabled() -> bool {
+        onyx_chunklet::io::submit_scratch_enabled()
+    }
+
+    pub fn set_enabled(enabled: bool) {
+        onyx_chunklet::io::set_submit_scratch(enabled);
+    }
+
+    pub fn pooled() -> u64 {
+        onyx_chunklet::write_path::stats().rt_read_scratch
+    }
+}
+
 /// Runtime access to chunklet's two batched-submit knobs
 /// (`uring_coalesced_wait`, `uring_write_chunk_ops`).
 ///

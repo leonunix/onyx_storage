@@ -427,7 +427,37 @@ impl BufferShard {
             }
             return Ok(vec![None; lba_count as usize]);
         }
+        self.lookup_hydrated_range_indexed(vid, start_lba, lba_count)
+    }
 
+    /// [`Self::lookup_hydrated_range_interned`] appended to `out`: the common
+    /// no-pending-entry range costs no allocation of its own.
+    pub(in crate::buffer::commit_log) fn lookup_hydrated_range_interned_into(
+        &self,
+        vid: &Arc<str>,
+        start_lba: Lba,
+        lba_count: u32,
+        out: &mut Vec<Option<PendingEntry>>,
+    ) -> OnyxResult<()> {
+        if !self.pending_range_maybe_contains_interned(vid, start_lba, lba_count) {
+            if let Some(metrics) = self.metrics.get() {
+                metrics
+                    .buffer_lookup_index_ns
+                    .fetch_add(Self::elapsed_ns(Instant::now()), Ordering::Relaxed);
+            }
+            out.resize(out.len() + lba_count as usize, None);
+            return Ok(());
+        }
+        out.extend(self.lookup_hydrated_range_indexed(vid, start_lba, lba_count)?);
+        Ok(())
+    }
+
+    fn lookup_hydrated_range_indexed(
+        &self,
+        vid: &Arc<str>,
+        start_lba: Lba,
+        lba_count: u32,
+    ) -> OnyxResult<Vec<Option<PendingEntry>>> {
         let mut indexed = Vec::with_capacity(lba_count as usize);
         let index_started = Instant::now();
         for i in 0..lba_count {

@@ -30,6 +30,10 @@
 //!   plus a TLB-shootdown IPI to all ~39 CPUs sharing the `mm`
 //!   (memory `perf_inside_engine_first_cpu_ledger`).
 //!
+//! - [`scratch`] — per-thread reusable `Vec`s for the host read path
+//!   (`read-scratch`), not slabs: what a read allocates is ~40 small `Vec`s,
+//!   not buffers.
+//!
 //! Everything else still uses the heap; new consumers are expected to arrive
 //! with their own measurement, not on principle.
 
@@ -39,6 +43,7 @@ mod bench;
 mod classes;
 mod fill;
 mod registry;
+pub mod scratch;
 
 pub use arena::{MetricsHandle, SlabArena};
 pub use classes::ClassTable;

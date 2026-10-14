@@ -205,6 +205,25 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip chunklet's per-thread reuse of its healthy read path's
+    /// `Vec`s (carve, SQE build, CQ drain).
+    ///
+    /// `off` allocates per call — the baseline arm. The self-proof is `pooled`
+    /// on the reply; the judge is io-worker allocator CPU in a same-engine perf
+    /// bracket.
+    ChunkletScratch {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or flip the host read's per-thread scratch `Vec`s.
+    ///
+    /// `off` allocates a fresh set per read — the baseline arm. The self-proof
+    /// is `pooled` on the reply; the judge is io-worker allocator CPU in a
+    /// same-engine perf bracket, then read latency.
+    ReadScratch {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip metadb's process-wide `Page` buffer pool.
     ///
     /// `off` puts every metadb page back on a fresh 4 KiB heap buffer — the
@@ -1542,6 +1561,40 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("read-recheck-gen {s}"),
                 None => "read-recheck-gen".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::ChunkletScratch { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "chunklet-scratch talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("chunklet-scratch {s}"),
+                None => "chunklet-scratch".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::ReadScratch { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "read-scratch talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("read-scratch {s}"),
+                None => "read-scratch".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

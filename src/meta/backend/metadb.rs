@@ -858,6 +858,25 @@ impl MetadbBackend {
             .collect()
     }
 
+    /// [`Self::multi_get_mappings_raw_ord`] into `out` (cleared first), through
+    /// `raw` as metadb's result buffer: a host read keeps both across reads
+    /// (`read-scratch`).
+    pub(crate) fn multi_get_mappings_raw_ord_into(
+        &self,
+        ord: VolumeOrdinal,
+        lbas: &[onyx_metadb::Lba],
+        raw: &mut Vec<Option<L2pValue>>,
+        out: &mut Vec<Option<BlockmapValue>>,
+    ) -> OnyxResult<()> {
+        out.clear();
+        self.db.multi_get_into(ord, lbas, raw)?;
+        out.reserve(raw.len());
+        for value in raw.drain(..) {
+            out.push(value.map(decode_l2p_value).transpose()?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_mappings_range(
         &self,
         vol_id: &VolumeId,

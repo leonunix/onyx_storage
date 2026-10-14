@@ -1529,6 +1529,75 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // chunklet's healthy read path (carve, SQE build, CQ drain) runs
+                // on its thread's reused `Vec`s. `off` allocates per call again —
+                // the baseline arm. Self-proof is `pooled` in the reply (moves
+                // only under `on`).
+                "chunklet-scratch" => {
+                    use crate::chunklet_pool::submit_scratch;
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => submit_scratch::set_enabled(true),
+                            "off" | "false" | "0" => submit_scratch::set_enabled(false),
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: chunklet-scratch [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = submit_scratch::enabled(),
+                            "chunklet read scratch switched"
+                        );
+                    }
+                    let msg = format!(
+                        "pooled={}\n{}\nok\n",
+                        submit_scratch::pooled(),
+                        if submit_scratch::enabled() { "on" } else { "off" }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // A host read runs on its thread's reused `Vec`s (zone manager,
+                // inline read pool, `pin_batch`, metadb `multi_get`) instead of
+                // fresh ones. `off` allocates per read again — the baseline
+                // arm. Self-proof is `pooled` in the reply (moves only under
+                // `on`; `fresh` under `off`).
+                "read-scratch" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::mem::scratch::set_read_scratch_enabled(true)
+                            }
+                            "off" | "false" | "0" => {
+                                crate::mem::scratch::set_read_scratch_enabled(false)
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: read-scratch [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = crate::mem::scratch::read_scratch_enabled(),
+                            "host read scratch switched"
+                        );
+                    }
+                    let (pooled, fresh) = crate::mem::scratch::read_scratch_stats();
+                    let msg = format!(
+                        "pooled={} fresh={}\n{}\nok\n",
+                        pooled,
+                        fresh,
+                        if crate::mem::scratch::read_scratch_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // metadb `multi_get`: probe the L2P buffer once per slot per
                 // shard batch instead of per LBA. `off` restores the scalar
                 // walk — the baseline arm. Self-proof is `batched`/`scalar` in

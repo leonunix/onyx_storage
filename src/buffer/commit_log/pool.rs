@@ -727,8 +727,36 @@ impl WriteBufferPool {
         lba_count: u32,
     ) -> OnyxResult<Vec<Option<PendingEntry>>> {
         let mut out = Vec::with_capacity(lba_count as usize);
+        self.lookup_primary_range_append(vol_id, start_lba, lba_count, &mut out, false)?;
+        Ok(out)
+    }
+
+    /// [`Self::lookup_primary_range`] into `out` (cleared first), so a host
+    /// read can keep one `Vec` across reads (`read-scratch`).
+    pub fn lookup_primary_range_into(
+        &self,
+        vol_id: &str,
+        start_lba: Lba,
+        lba_count: u32,
+        out: &mut Vec<Option<PendingEntry>>,
+    ) -> OnyxResult<()> {
+        out.clear();
+        out.reserve(lba_count as usize);
+        self.lookup_primary_range_append(vol_id, start_lba, lba_count, out, true)
+    }
+
+    /// `reuse` = append each shard's slice to `out` without a `Vec` of its own
+    /// when the range has no pending entry.
+    fn lookup_primary_range_append(
+        &self,
+        vol_id: &str,
+        start_lba: Lba,
+        lba_count: u32,
+        out: &mut Vec<Option<PendingEntry>>,
+        reuse: bool,
+    ) -> OnyxResult<()> {
         if lba_count == 0 {
-            return Ok(out);
+            return Ok(());
         }
 
         let mut done = 0u32;
@@ -742,12 +770,16 @@ impl WriteBufferPool {
                 ((lba.0 / self.routing_zone_size_blocks) + 1) * self.routing_zone_size_blocks;
             let this_count = (lba_count - done)
                 .min(shard_end_lba.saturating_sub(lba.0).min(u32::MAX as u64) as u32);
-            out.extend(shard.lookup_hydrated_range_interned(&vid, lba, this_count)?);
+            if reuse {
+                shard.lookup_hydrated_range_interned_into(&vid, lba, this_count, out)?;
+            } else {
+                out.extend(shard.lookup_hydrated_range_interned(&vid, lba, this_count)?);
+            }
             done += this_count;
         }
 
         if let Some(metrics) = self.metrics.get() {
-            for result in &out {
+            for result in out.iter() {
                 let counter = if result.is_some() {
                     &metrics.buffer_lookup_hits
                 } else {
@@ -756,7 +788,7 @@ impl WriteBufferPool {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn pending_entry(&self, seq: u64) -> Option<BufferEntry> {

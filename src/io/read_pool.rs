@@ -34,7 +34,7 @@
 //! latency SLO and may sit in its channel for milliseconds, which drags the
 //! aggregate away from the only number the foreground path cares about.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -49,6 +49,7 @@ use crate::io::aligned::AlignedBuf;
 use crate::io::block_backend::BlockBackend;
 use crate::io::device::RawDevice;
 use crate::io::uring::{IoUringSession, UringOp};
+use crate::mem::scratch::{recycle_vec, Scratch, ScratchSet};
 use crate::meta::schema::BlockmapValue;
 use crate::metrics::{EngineMetrics, ReadPoolClass};
 use crate::types::BLOCK_SIZE;
@@ -286,7 +287,34 @@ pub fn read_direct_stats() -> (u64, u64, u64) {
     )
 }
 
+/// [`ReadPool::read_foreground_into`]'s per-call `Vec`s (`read-scratch`).
+/// `ops` borrows the host buffer, so it rests empty as `'static`.
+#[derive(Default)]
+struct IntoScratch {
+    requests: Vec<ReadRequest>,
+    sizes: Vec<usize>,
+    direct: Vec<bool>,
+    ops: Vec<(u64, &'static mut [u8])>,
+}
+
+impl ScratchSet for IntoScratch {
+    fn clear(&mut self) {
+        self.requests.clear();
+        self.sizes.clear();
+        self.direct.clear();
+        self.ops.clear();
+    }
+}
+
 thread_local! {
+    static INTO_SCRATCH: Cell<IntoScratch> = const {
+        Cell::new(IntoScratch {
+            requests: Vec::new(),
+            sizes: Vec::new(),
+            direct: Vec::new(),
+            ops: Vec::new(),
+        })
+    };
     /// The inline path's read buffers, kept per caller thread like a pool
     /// worker's `BatchScratch`.
     static INLINE_BUFS: RefCell<Vec<AlignedBuf>> = const { RefCell::new(Vec::new()) };
@@ -682,51 +710,66 @@ impl ReadPool {
     /// in part (or an unaligned destination) still stages and copies out.
     /// Stops at the first error; a failed read's destination bytes are
     /// undefined, the host IO fails as a whole.
+    ///
+    /// `reads` is borrowed, not consumed: every raw extent's mapping `Vec` is
+    /// back in its `ForegroundRead` on return, for the caller to reuse.
     pub fn read_foreground_into(
         &self,
-        reads: Vec<(ForegroundRead, ForegroundDst<'_>)>,
+        reads: &mut [(ForegroundRead, ForegroundDst<'_>)],
     ) -> OnyxResult<()> {
         let inline = self.inline.as_ref().ok_or_else(|| {
             OnyxError::Config("read_foreground_into needs the inline (chunklet) reader".into())
         })?;
+        let mut scratch = Scratch::take(&INTO_SCRATCH);
+        let s = &mut *scratch;
+        let result = self.read_foreground_into_with(inline, reads, s);
+        for (req, (read, _)) in s.requests.iter_mut().zip(reads.iter_mut()) {
+            if let (ForegroundRead::RawExtent(mappings), Some(taken)) =
+                (read, req.raw_extent.take())
+            {
+                *mappings = taken;
+            }
+        }
+        result
+    }
+
+    fn read_foreground_into_with(
+        &self,
+        inline: &InlineReader,
+        reads: &mut [(ForegroundRead, ForegroundDst<'_>)],
+        s: &mut IntoScratch,
+    ) -> OnyxResult<()> {
         let bs = inline.block_size as usize;
-        let mut requests = Vec::with_capacity(reads.len());
-        let mut dsts = Vec::with_capacity(reads.len());
-        let mut sizes = Vec::with_capacity(reads.len());
-        let mut direct = Vec::with_capacity(reads.len());
-        for (read, dst) in reads {
-            let (mapping, raw_extent) = match read {
+        s.requests.reserve(reads.len());
+        s.sizes.reserve(reads.len());
+        s.direct.reserve(reads.len());
+        for (read, dst) in reads.iter_mut() {
+            let (mapping, raw_len) = match &*read {
                 ForegroundRead::RawExtent(mappings) => {
-                    validate_raw_extent(&mappings)?;
+                    validate_raw_extent(mappings)?;
                     let first = mappings.first().copied().ok_or_else(|| {
                         OnyxError::Config(
                             "ReadPool raw extent requires at least one mapping".into(),
                         )
                     })?;
-                    (first, Some(mappings))
+                    (first, Some(mappings.len()))
                 }
-                ForegroundRead::Unit(mapping) => (mapping, None),
+                ForegroundRead::Unit(mapping) => (*mapping, None),
             };
-            let req = ReadRequest {
-                mapping,
-                reply: None,
-                #[cfg(any(test, feature = "diagnostic-metrics"))]
-                enqueued_at: Instant::now(),
-                purpose: ReadPurpose::Foreground,
-                return_unit: true,
-                raw_extent,
+            let read_size = match raw_len {
+                Some(blocks) => blocks * bs,
+                None => mapping.compressed_read_size(bs),
             };
-            let read_size = req.read_size(bs);
             if read_size == 0 {
                 return Err(OnyxError::Compress(
                     "ReadPool: zero-length compressed unit".into(),
                 ));
             }
-            let dma_into_dst = match &dst {
+            let dma_into_dst = match &*dst {
                 ForegroundDst::Whole(d) => {
-                    let decoded_len = match &req.raw_extent {
-                        Some(mappings) => mappings.len() * bs,
-                        None => req.mapping.unit_original_size as usize,
+                    let decoded_len = match raw_len {
+                        Some(blocks) => blocks * bs,
+                        None => mapping.unit_original_size as usize,
                     };
                     if d.len() != decoded_len {
                         return Err(OnyxError::Config(format!(
@@ -734,15 +777,15 @@ impl ReadPool {
                             d.len()
                         )));
                     }
-                    let raw_on_disk = req.raw_extent.is_some()
-                        || (req.mapping.is_uncompressed()
-                            && req.mapping.slot_offset == 0
-                            && req.mapping.unit_compressed_size == req.mapping.unit_original_size
+                    let raw_on_disk = raw_len.is_some()
+                        || (mapping.is_uncompressed()
+                            && mapping.slot_offset == 0
+                            && mapping.unit_compressed_size == mapping.unit_original_size
                             && read_size == decoded_len);
                     raw_on_disk && (d.as_ptr() as usize).is_multiple_of(DIRECT_DMA_ALIGN)
                 }
                 ForegroundDst::Members(_) => {
-                    if req.raw_extent.is_some() {
+                    if raw_len.is_some() {
                         return Err(OnyxError::Config(
                             "foreground raw extent needs a whole destination".into(),
                         ));
@@ -750,19 +793,31 @@ impl ReadPool {
                     false
                 }
             };
-            requests.push(req);
-            dsts.push(dst);
-            sizes.push(read_size);
-            direct.push(dma_into_dst);
+            let raw_extent = match read {
+                ForegroundRead::RawExtent(mappings) => Some(std::mem::take(mappings)),
+                ForegroundRead::Unit(_) => None,
+            };
+            s.requests.push(ReadRequest {
+                mapping,
+                reply: None,
+                #[cfg(any(test, feature = "diagnostic-metrics"))]
+                enqueued_at: Instant::now(),
+                purpose: ReadPurpose::Foreground,
+                return_unit: true,
+                raw_extent,
+            });
+            s.sizes.push(read_size);
+            s.direct.push(dma_into_dst);
         }
         INLINE_CALLS.fetch_add(1, Ordering::Relaxed);
-        INLINE_READS.fetch_add(requests.len() as u64, Ordering::Relaxed);
+        INLINE_READS.fetch_add(s.requests.len() as u64, Ordering::Relaxed);
 
         INLINE_BUFS.with(|bufs| {
             let mut bufs = bufs.borrow_mut();
-            let staged_sizes = sizes
+            let staged_sizes = s
+                .sizes
                 .iter()
-                .zip(&direct)
+                .zip(&s.direct)
                 .filter(|(_, &d)| !d)
                 .map(|(&size, _)| size);
             for (i, size) in staged_sizes.enumerate() {
@@ -774,13 +829,14 @@ impl ReadPool {
             }
             let res = {
                 let mut scratch = bufs.iter_mut();
-                let mut ops: Vec<(u64, &mut [u8])> = Vec::with_capacity(requests.len());
-                for (i, dst) in dsts.iter_mut().enumerate() {
-                    let offset = (requests[i].start_pba().0 + inline.pba_offset) * bs as u64;
-                    let buf: &mut [u8] = match (direct[i], dst) {
+                let mut ops: Vec<(u64, &mut [u8])> = recycle_vec(std::mem::take(&mut s.ops));
+                ops.reserve(s.requests.len());
+                for (i, (_, dst)) in reads.iter_mut().enumerate() {
+                    let offset = (s.requests[i].start_pba().0 + inline.pba_offset) * bs as u64;
+                    let buf: &mut [u8] = match (s.direct[i], dst) {
                         (true, ForegroundDst::Whole(d)) => d,
                         _ => match scratch.next() {
-                            Some(s) => &mut s.as_mut_slice()[..sizes[i]],
+                            Some(b) => &mut b.as_mut_slice()[..s.sizes[i]],
                             None => {
                                 return Err(OnyxError::Config(
                                     "read_foreground_into: scratch not sized".into(),
@@ -790,7 +846,9 @@ impl ReadPool {
                     };
                     ops.push((offset, buf));
                 }
-                inline.backend.read_many_at(&mut ops)
+                let res = inline.backend.read_many_at(&mut ops);
+                s.ops = recycle_vec(ops);
+                res
             };
             if let Err(e) = res {
                 return Err(OnyxError::Device {
@@ -799,17 +857,17 @@ impl ReadPool {
                 });
             }
             let mut scratch = bufs.iter();
-            for (i, dst) in dsts.iter_mut().enumerate() {
-                let req = &requests[i];
-                let staged = if direct[i] {
+            for (i, (_, dst)) in reads.iter_mut().enumerate() {
+                let req = &s.requests[i];
+                let staged = if s.direct[i] {
                     None
                 } else {
-                    scratch.next().map(|s| &s.as_slice()[..sizes[i]])
+                    scratch.next().map(|b| &b.as_slice()[..s.sizes[i]])
                 };
                 self.metrics.lv3_read_ops.fetch_add(1, Ordering::Relaxed);
                 self.metrics
                     .lv3_read_compressed_bytes
-                    .fetch_add(sizes[i] as u64, Ordering::Relaxed);
+                    .fetch_add(s.sizes[i] as u64, Ordering::Relaxed);
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 let decode_start = Instant::now();
                 let result = decode_into(&self.metrics, req, staged, dst, bs);

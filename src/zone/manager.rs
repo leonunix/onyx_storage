@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use crate::buffer::pool::{AppendPayload, BufferAppendTicket, WriteBufferPool};
 use crate::error::OnyxResult;
 use crate::io::engine::IoEngine;
 use crate::io::read_pool::{ForegroundDst, ForegroundRead, ReadPool};
+use crate::mem::scratch::{recycle_vec, Scratch, ScratchSet};
 use crate::meta::schema::BlockmapValue;
 use crate::meta::store::MetaStore;
 use crate::metrics::EngineMetrics;
@@ -48,11 +50,63 @@ enum ReadBatchOutcome {
     Retry(VolumeOrdinal),
 }
 
+/// One host read's per-call `Vec`s (`read-scratch`, see `crate::mem::scratch`),
+/// from the buffer probe to the `read_foreground_into` hand-off. `carve_out`
+/// and `with_dst` borrow the host buffer, so they rest empty as `'static`.
+#[derive(Default)]
+struct ReadScratch {
+    buffer_hits: Vec<Option<crate::buffer::commit_log::PendingEntry>>,
+    pending_lbas: Vec<u64>,
+    pending_slots: Vec<u32>,
+    l2p: Vec<Option<onyx_metadb::L2pValue>>,
+    mappings: Vec<Option<BlockmapValue>>,
+    mapped_units: Vec<(usize, BlockmapValue)>,
+    pinned_units: Vec<PinnedMapping>,
+    raw_extents: Vec<RawExtentGroup>,
+    /// Emptied raw-extent mapping `Vec`s for the next read's extents, handed
+    /// back by `ReadPool::read_foreground_into`. Kept by `clear`.
+    extent_vecs: Vec<Vec<BlockmapValue>>,
+    reads: Vec<ForegroundRead>,
+    shapes: Vec<Option<Vec<u16>>>,
+    ranges: Vec<(usize, usize)>,
+    guards: Vec<Vec<PbaHazardGuard>>,
+    carve_order: Vec<usize>,
+    carve_out: Vec<Option<&'static mut [u8]>>,
+    with_dst: Vec<(ForegroundRead, ForegroundDst<'static>)>,
+}
+
+impl ScratchSet for ReadScratch {
+    fn clear(&mut self) {
+        self.buffer_hits.clear();
+        self.pending_lbas.clear();
+        self.pending_slots.clear();
+        self.l2p.clear();
+        self.mappings.clear();
+        self.mapped_units.clear();
+        // Drops any hazard guard still held: a read's pins end with its call.
+        self.pinned_units.clear();
+        self.raw_extents.clear();
+        self.reads.clear();
+        self.shapes.clear();
+        self.ranges.clear();
+        self.guards.clear();
+        self.carve_order.clear();
+        self.carve_out.clear();
+        self.with_dst.clear();
+    }
+}
+
+thread_local! {
+    static READ_SCRATCH: Cell<ReadScratch> = Cell::new(ReadScratch::default());
+}
+
 impl RawExtentGroup {
-    fn new(slot: usize, mapping: BlockmapValue) -> Self {
+    /// `mappings` is an empty `Vec` to reuse (`ReadScratch::extent_vecs`).
+    fn new(slot: usize, mapping: BlockmapValue, mut mappings: Vec<BlockmapValue>) -> Self {
+        mappings.push(mapping);
         Self {
             start_slot: slot,
-            mappings: vec![mapping],
+            mappings,
             _hazard_guards: Vec::new(),
         }
     }
@@ -127,13 +181,29 @@ fn copy_pending_block(
 
 /// Split `buf` into the byte ranges `(start, len)` (any order), returned in
 /// the order given. `None` if two ranges overlap or one runs past the end.
+#[cfg(test)]
 fn carve_disjoint<'a>(buf: &'a mut [u8], ranges: &[(usize, usize)]) -> Option<Vec<&'a mut [u8]>> {
-    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    let mut out = Vec::new();
+    carve_disjoint_into(buf, ranges, &mut Vec::new(), &mut out)?;
+    out.into_iter().collect()
+}
+
+/// [`carve_disjoint`] into `out` (one `Some` piece per range, in the order
+/// given), sorting through `order`; both are cleared first and reusable.
+fn carve_disjoint_into<'a>(
+    buf: &'a mut [u8],
+    ranges: &[(usize, usize)],
+    order: &mut Vec<usize>,
+    out: &mut Vec<Option<&'a mut [u8]>>,
+) -> Option<()> {
+    order.clear();
+    order.extend(0..ranges.len());
     order.sort_unstable_by_key(|&i| ranges[i].0);
-    let mut out: Vec<Option<&'a mut [u8]>> = (0..ranges.len()).map(|_| None).collect();
+    out.clear();
+    out.resize_with(ranges.len(), || None);
     let mut rest = buf;
     let mut base = 0usize;
-    for i in order {
+    for &i in order.iter() {
         let (start, len) = ranges[i];
         let skip = start.checked_sub(base)?;
         if skip.checked_add(len)? > rest.len() {
@@ -145,7 +215,7 @@ fn carve_disjoint<'a>(buf: &'a mut [u8], ranges: &[(usize, usize)]) -> Option<Ve
         rest = tail;
         base = start + len;
     }
-    out.into_iter().collect()
+    Some(())
 }
 
 /// Routes IO across LBAs.
@@ -866,16 +936,27 @@ impl ZoneManager {
         // queue up for a single blockmap batch.
         #[cfg(any(test, feature = "diagnostic-metrics"))]
         let pass1_start = Instant::now();
-        let mut pending_lbas: Vec<u64> = Vec::new();
-        let mut pending_slots: Vec<u32> = Vec::new();
+        // Off `read-scratch`, a fresh set: the calls below keep their old shape.
+        let mut scratch = Scratch::take(&READ_SCRATCH);
+        let pooled = scratch.pooled();
+        let s = &mut *scratch;
         // Always consult the buffer index. `pending_count` is an aggregate
         // diagnostic counter, not a publication barrier; append publishes the
         // LBA index before bumping it, so using it as a read-path shortcut can
         // make a just-acked buffered write look like a persistent hole.
-        let buffer_hits = self
-            .buffer_pool
-            .lookup_primary_range(vol_id, start_lba, count)?;
-        for (i, hit) in buffer_hits.into_iter().enumerate() {
+        if pooled {
+            self.buffer_pool.lookup_primary_range_into(
+                vol_id,
+                start_lba,
+                count,
+                &mut s.buffer_hits,
+            )?;
+        } else {
+            s.buffer_hits = self
+                .buffer_pool
+                .lookup_primary_range(vol_id, start_lba, count)?;
+        }
+        for (i, hit) in s.buffer_hits.drain(..).enumerate() {
             let lba = start_lba.0 + i as u64;
             let slot = i;
             let dst = &mut out_buf[slot * bs..slot * bs + bs];
@@ -892,8 +973,8 @@ impl ZoneManager {
                     .fetch_add(bs as u64, Ordering::Relaxed);
             }
             if !hit {
-                pending_lbas.push(lba);
-                pending_slots.push(i as u32);
+                s.pending_lbas.push(lba);
+                s.pending_slots.push(i as u32);
             }
         }
         crate::diagnostic_metrics! {
@@ -901,7 +982,7 @@ impl ZoneManager {
                 .fetch_add(elapsed_ns(pass1_start), Ordering::Relaxed);
         }
 
-        if pending_lbas.is_empty() {
+        if s.pending_lbas.is_empty() {
             return Ok(ReadBatchOutcome::Complete);
         }
 
@@ -918,7 +999,7 @@ impl ZoneManager {
         // Pass 3 input: mapped LBAs still keyed by output slot. We sort after
         // metadata lookup so unordered range scans can still form contiguous
         // raw extents.
-        let mut mapped_units: Vec<(usize, BlockmapValue)> = Vec::with_capacity(pending_lbas.len());
+        s.mapped_units.reserve(s.pending_lbas.len());
 
         // Pass 2: for real read requests we are looking up one contiguous LBA
         // span. A range scan returns only mapped entries, which avoids paying
@@ -937,7 +1018,7 @@ impl ZoneManager {
             _ => None,
         };
         if count >= RANGE_META_LOOKUP_MIN_LBAS {
-            for &slot in &pending_slots {
+            for &slot in &s.pending_slots {
                 let slot = slot as usize;
                 out_buf[slot * bs..slot * bs + bs].fill(0);
             }
@@ -957,7 +1038,7 @@ impl ZoneManager {
                 meta_query_ns = elapsed_ns(query_start);
             }
             let mut mapped_slot = vec![false; count as usize];
-            if pending_lbas.len() == count as usize {
+            if s.pending_lbas.len() == count as usize {
                 for (lba, mapping) in mapped {
                     let slot = (lba.0 - start_lba.0) as usize;
                     if slot < count as usize {
@@ -965,14 +1046,14 @@ impl ZoneManager {
                         if mapping.is_zero() {
                             out_buf[slot * bs..slot * bs + bs].fill(0);
                         } else {
-                            mapped_units.push((slot, mapping));
+                            s.mapped_units.push((slot, mapping));
                         }
                     }
                 }
             } else {
                 let mut pending_slot_by_lba: HashMap<u64, usize> =
-                    HashMap::with_capacity(pending_lbas.len());
-                for (lba, slot) in pending_lbas.iter().zip(pending_slots.iter().copied()) {
+                    HashMap::with_capacity(s.pending_lbas.len());
+                for (lba, slot) in s.pending_lbas.iter().zip(s.pending_slots.iter().copied()) {
                     pending_slot_by_lba.insert(*lba, slot as usize);
                 }
                 for (lba, mapping) in mapped {
@@ -981,12 +1062,12 @@ impl ZoneManager {
                         if mapping.is_zero() {
                             out_buf[slot * bs..slot * bs + bs].fill(0);
                         } else {
-                            mapped_units.push((slot, mapping));
+                            s.mapped_units.push((slot, mapping));
                         }
                     }
                 }
             }
-            for (lba, slot) in pending_lbas.iter().zip(pending_slots.iter().copied()) {
+            for (lba, slot) in s.pending_lbas.iter().zip(s.pending_slots.iter().copied()) {
                 let slot = slot as usize;
                 if mapped_slot.get(slot).copied().unwrap_or(false) {
                     continue;
@@ -1009,21 +1090,30 @@ impl ZoneManager {
         } else {
             #[cfg(any(test, feature = "diagnostic-metrics"))]
             let query_start = Instant::now();
-            let mappings = if let Some(ord) = vol_ord {
-                self.meta.multi_get_mappings_raw_ord(ord, &pending_lbas)?
-            } else {
-                let pending_lbas: Vec<Lba> = pending_lbas.iter().copied().map(Lba).collect();
-                self.meta.multi_get_mappings_str(vol_id, &pending_lbas)?
-            };
+            match vol_ord {
+                Some(ord) if pooled => self.meta.multi_get_mappings_raw_ord_into(
+                    ord,
+                    &s.pending_lbas,
+                    &mut s.l2p,
+                    &mut s.mappings,
+                )?,
+                Some(ord) => {
+                    s.mappings = self.meta.multi_get_mappings_raw_ord(ord, &s.pending_lbas)?
+                }
+                None => {
+                    let pending_lbas: Vec<Lba> = s.pending_lbas.iter().copied().map(Lba).collect();
+                    s.mappings = self.meta.multi_get_mappings_str(vol_id, &pending_lbas)?;
+                }
+            }
             #[cfg(any(test, feature = "diagnostic-metrics"))]
             {
                 meta_query_ns = elapsed_ns(query_start);
             }
-            for (idx, mapping_opt) in mappings.into_iter().enumerate() {
-                let slot = pending_slots[idx] as usize;
+            for (idx, mapping_opt) in s.mappings.drain(..).enumerate() {
+                let slot = s.pending_slots[idx] as usize;
                 match mapping_opt {
                     None => {
-                        let lba = pending_lbas[idx];
+                        let lba = s.pending_lbas[idx];
                         let dst = &mut out_buf[slot * bs..slot * bs + bs];
                         if let Some(pending) = self.buffer_pool.lookup(vol_id, Lba(lba))? {
                             if copy_pending_block(&pending, lba, vol_created_at, dst) {
@@ -1045,7 +1135,7 @@ impl ZoneManager {
                             let dst = &mut out_buf[slot * bs..slot * bs + bs];
                             dst.fill(0);
                         } else {
-                            mapped_units.push((slot, mapping));
+                            s.mapped_units.push((slot, mapping));
                         }
                     }
                 }
@@ -1062,14 +1152,15 @@ impl ZoneManager {
             );
         }
 
-        if mapped_units.is_empty() {
+        if s.mapped_units.is_empty() {
             return Ok(ReadBatchOutcome::Complete);
         }
 
         // `hazard-batch`: ONE guard pins the whole read; held to the end of
         // this call, i.e. past every LV3 read below.
         let mut _read_hazard_guard: Option<PbaHazardGuard> = None;
-        let pinned_units = if let (Some(hazards), Some(ord)) = (hazards, lookup_ord) {
+        s.pinned_units.reserve(s.mapped_units.len());
+        if let (Some(hazards), Some(ord)) = (hazards, lookup_ord) {
             // Pin every PBA first, then re-check every mapping in ONE batched
             // lookup: each pin still happens before its own re-check, which is
             // all the hazard protocol needs. A point get per LBA paid metadb's
@@ -1080,14 +1171,14 @@ impl ZoneManager {
             if crate::space::hazard::hazard_batch_enabled() {
                 _read_hazard_guard = Some(
                     hazards.pin_batch(
-                        mapped_units
+                        s.mapped_units
                             .iter()
                             .flat_map(|(_, mapping)| mapping.physical_pbas(BLOCK_SIZE)),
                     ),
                 );
             } else {
-                guards.reserve(mapped_units.len());
-                for (_, mapping) in &mapped_units {
+                guards.reserve(s.mapped_units.len());
+                for (_, mapping) in &s.mapped_units {
                     guards.push(hazards.pin_many(mapping.physical_pbas(BLOCK_SIZE)));
                 }
             }
@@ -1097,40 +1188,43 @@ impl ZoneManager {
                 note_recheck(skip_recheck);
             }
             if !skip_recheck {
-                let lbas: Vec<u64> = mapped_units
+                let lbas: Vec<u64> = s
+                    .mapped_units
                     .iter()
                     .map(|(slot, _)| start_lba.0 + *slot as u64)
                     .collect();
                 let current = self.meta.multi_get_mappings_raw_ord(ord, &lbas)?;
                 if current
                     .iter()
-                    .zip(&mapped_units)
+                    .zip(&s.mapped_units)
                     .any(|(now, (_, mapping))| now.as_ref() != Some(mapping))
                 {
                     return Ok(ReadBatchOutcome::Retry(ord));
                 }
             }
             let mut guards = guards.into_iter();
-            mapped_units
-                .into_iter()
-                .map(|(slot, mapping)| PinnedMapping {
-                    slot,
-                    mapping,
-                    hazard_guard: guards.next(),
-                })
-                .collect::<Vec<_>>()
+            s.pinned_units.extend(
+                s.mapped_units
+                    .drain(..)
+                    .map(|(slot, mapping)| PinnedMapping {
+                        slot,
+                        mapping,
+                        hazard_guard: guards.next(),
+                    }),
+            );
         } else {
-            mapped_units
-                .into_iter()
-                .map(|(slot, mapping)| PinnedMapping {
-                    slot,
-                    mapping,
-                    hazard_guard: None,
-                })
-                .collect()
-        };
+            s.pinned_units.extend(
+                s.mapped_units
+                    .drain(..)
+                    .map(|(slot, mapping)| PinnedMapping {
+                        slot,
+                        mapping,
+                        hazard_guard: None,
+                    }),
+            );
+        }
 
-        if pinned_units.is_empty() {
+        if s.pinned_units.is_empty() {
             return Ok(ReadBatchOutcome::Complete);
         }
 
@@ -1139,11 +1233,9 @@ impl ZoneManager {
         //   become one extent read (4K/8K/16K/32K as one SQE);
         // - compressed/packed units stay grouped by unit identity.
         let mut groups: HashMap<ReadUnitKey, ReadUnitGroup> = HashMap::new();
-        let mut raw_extents: Vec<RawExtentGroup> = Vec::new();
-        let mut pinned_units = pinned_units;
-        pinned_units.sort_unstable_by_key(|unit| unit.slot);
+        s.pinned_units.sort_unstable_by_key(|unit| unit.slot);
         let mut current_raw: Option<RawExtentGroup> = None;
-        for pinned in pinned_units {
+        for pinned in s.pinned_units.drain(..) {
             let slot = pinned.slot;
             let mapping = pinned.mapping;
             if is_single_raw_block(&mapping) {
@@ -1157,22 +1249,24 @@ impl ZoneManager {
                     }
                 }
                 if let Some(raw) = current_raw.take() {
-                    raw_extents.push(raw);
+                    s.raw_extents.push(raw);
                 }
-                let mut raw = RawExtentGroup::new(slot, mapping);
+                // Off `read-scratch` this is the old `vec![mapping]`.
+                let mappings = s.extent_vecs.pop().unwrap_or_else(|| Vec::with_capacity(1));
+                let mut raw = RawExtentGroup::new(slot, mapping, mappings);
                 if let Some(guard) = pinned.hazard_guard {
                     raw._hazard_guards.push(guard);
                 }
                 current_raw = Some(raw);
             } else {
                 if let Some(raw) = current_raw.take() {
-                    raw_extents.push(raw);
+                    s.raw_extents.push(raw);
                 }
                 push_read_unit_group(&mut groups, slot, mapping, pinned.hazard_guard);
             }
         }
         if let Some(raw) = current_raw {
-            raw_extents.push(raw);
+            s.raw_extents.push(raw);
         }
 
         // Pass 4: fan out unit reads. Send all first, then drain — the
@@ -1185,12 +1279,12 @@ impl ZoneManager {
             .as_deref()
             .filter(|pool| pool.foreground_into_ready())
         {
-            Self::read_lv3_into(pool, raw_extents, groups, out_buf)
+            Self::read_lv3_into(pool, s, groups, out_buf)
         } else if let Some(pool) = self.read_pool.as_deref() {
-            let mut reads = Vec::with_capacity(raw_extents.len() + groups.len());
-            let mut raw_slots = Vec::with_capacity(raw_extents.len());
-            let mut _hazard_guards = Vec::with_capacity(raw_extents.len());
-            for raw in raw_extents.into_iter() {
+            let mut reads = Vec::with_capacity(s.raw_extents.len() + groups.len());
+            let mut raw_slots = Vec::with_capacity(s.raw_extents.len());
+            let mut _hazard_guards = Vec::with_capacity(s.raw_extents.len());
+            for raw in s.raw_extents.drain(..) {
                 raw_slots.push(raw.start_slot);
                 _hazard_guards.push(raw._hazard_guards);
                 reads.push(ForegroundRead::RawExtent(raw.mappings));
@@ -1233,7 +1327,7 @@ impl ZoneManager {
             // Inline fallback: no pool configured. Still benefits from unit
             // coalescing — one IoEngine read + decompress per unit.
             let mut result: OnyxResult<()> = Ok(());
-            for raw in raw_extents.into_iter() {
+            for raw in s.raw_extents.drain(..) {
                 let read_size = raw.mappings.len() * bs;
                 let raw_payload = match self.io_engine.read_blocks(raw.mappings[0].pba, read_size) {
                     Ok(r) => r,
@@ -1304,25 +1398,28 @@ impl ZoneManager {
     /// Pass 4 decoded straight into `out_buf` (`ReadPool::read_foreground_into`):
     /// each raw extent gets its run of output blocks, each unit either its
     /// whole run (every LBA wanted, in order) or one block per wanted LBA.
-    /// The hazard guards stay held until the reads return.
+    /// The hazard guards stay held until the reads return. Takes
+    /// `s.raw_extents`; their mapping `Vec`s end up in `s.extent_vecs`.
     fn read_lv3_into(
         pool: &ReadPool,
-        raw_extents: Vec<RawExtentGroup>,
+        s: &mut ReadScratch,
         groups: HashMap<ReadUnitKey, ReadUnitGroup>,
         out_buf: &mut [u8],
     ) -> OnyxResult<()> {
         let bs = BLOCK_SIZE as usize;
-        let mut reads = Vec::with_capacity(raw_extents.len() + groups.len());
+        let n = s.raw_extents.len() + groups.len();
+        s.reads.reserve(n);
         // Per read: `None` = whole, `Some(offsets_in_unit)` = members.
-        let mut shapes: Vec<Option<Vec<u16>>> = Vec::with_capacity(reads.capacity());
+        s.shapes.reserve(n);
         // `(byte start, len)` of every destination, in read order.
-        let mut ranges = Vec::with_capacity(reads.capacity());
-        let mut _hazard_guards = Vec::with_capacity(reads.capacity());
-        for raw in raw_extents {
-            ranges.push((raw.start_slot * bs, raw.mappings.len() * bs));
-            shapes.push(None);
-            _hazard_guards.push(raw._hazard_guards);
-            reads.push(ForegroundRead::RawExtent(raw.mappings));
+        s.ranges.reserve(n);
+        s.guards.reserve(n);
+        for raw in s.raw_extents.drain(..) {
+            s.ranges
+                .push((raw.start_slot * bs, raw.mappings.len() * bs));
+            s.shapes.push(None);
+            s.guards.push(raw._hazard_guards);
+            s.reads.push(ForegroundRead::RawExtent(raw.mappings));
         }
         for (_, mut group) in groups {
             group.members.sort_unstable();
@@ -1336,29 +1433,36 @@ impl ZoneManager {
                     .enumerate()
                     .all(|(k, &(slot, offset))| slot == first_slot + k && offset as usize == k);
             if whole {
-                ranges.push((first_slot * bs, lbas * bs));
-                shapes.push(None);
+                s.ranges.push((first_slot * bs, lbas * bs));
+                s.shapes.push(None);
             } else {
-                ranges.extend(group.members.iter().map(|&(slot, _)| (slot * bs, bs)));
-                shapes.push(Some(group.members.iter().map(|m| m.1).collect()));
+                s.ranges
+                    .extend(group.members.iter().map(|&(slot, _)| (slot * bs, bs)));
+                s.shapes
+                    .push(Some(group.members.iter().map(|m| m.1).collect()));
             }
-            _hazard_guards.push(group._hazard_guards);
-            reads.push(ForegroundRead::Unit(group.mapping));
+            s.guards.push(group._hazard_guards);
+            s.reads.push(ForegroundRead::Unit(group.mapping));
         }
         let buf_len = out_buf.len();
-        let pieces = carve_disjoint(out_buf, &ranges).ok_or_else(|| {
-            crate::error::OnyxError::Config(format!(
-                "foreground read destinations overlap or exceed the {buf_len}-byte buffer"
-            ))
-        })?;
-        let mut pieces = pieces.into_iter();
-        let mut with_dst = Vec::with_capacity(reads.len());
-        for (read, shape) in reads.into_iter().zip(shapes) {
+        let mut pieces: Vec<Option<&mut [u8]>> = recycle_vec(std::mem::take(&mut s.carve_out));
+        carve_disjoint_into(out_buf, &s.ranges, &mut s.carve_order, &mut pieces).ok_or_else(
+            || {
+                crate::error::OnyxError::Config(format!(
+                    "foreground read destinations overlap or exceed the {buf_len}-byte buffer"
+                ))
+            },
+        )?;
+        let mut with_dst: Vec<(ForegroundRead, ForegroundDst<'_>)> =
+            recycle_vec(std::mem::take(&mut s.with_dst));
+        with_dst.reserve(s.reads.len());
+        let mut piece_iter = pieces.drain(..).flatten();
+        for (read, shape) in s.reads.drain(..).zip(s.shapes.drain(..)) {
             let dst = match shape {
-                None => pieces.next().map(ForegroundDst::Whole),
+                None => piece_iter.next().map(ForegroundDst::Whole),
                 Some(offsets) => offsets
                     .into_iter()
-                    .map(|offset| pieces.next().map(|block| (block, offset)))
+                    .map(|offset| piece_iter.next().map(|block| (block, offset)))
                     .collect::<Option<Vec<_>>>()
                     .map(ForegroundDst::Members),
             };
@@ -1367,7 +1471,17 @@ impl ZoneManager {
             })?;
             with_dst.push((read, dst));
         }
-        pool.read_foreground_into(with_dst)
+        drop(piece_iter);
+        s.carve_out = recycle_vec(pieces);
+        let result = pool.read_foreground_into(&mut with_dst);
+        for (read, _) in with_dst.drain(..) {
+            if let ForegroundRead::RawExtent(mut mappings) = read {
+                mappings.clear();
+                s.extent_vecs.push(mappings);
+            }
+        }
+        s.with_dst = recycle_vec(with_dst);
+        result
     }
 
     /// Copy each `(slot, offset_in_unit)` member's 4 KB from the decoded unit

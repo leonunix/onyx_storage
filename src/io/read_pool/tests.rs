@@ -636,7 +636,7 @@ fn read_foreground_into_writes_every_shape_in_place() {
     {
         let (raw_dst, rest) = host.as_mut_slice().split_at_mut(2 * bs);
         let (unit_dst, lz4_dst) = rest.split_at_mut(2 * bs);
-        pool.read_foreground_into(vec![
+        pool.read_foreground_into(&mut vec![
             (
                 ForegroundRead::RawExtent(raw),
                 ForegroundDst::Whole(raw_dst),
@@ -685,7 +685,7 @@ fn read_foreground_into_partial_units_and_unaligned_destination() {
         let (head, tail) = host.as_mut_slice().split_at_mut(2 * bs);
         let (unit_block, lz4_block) = head.split_at_mut(bs);
         let raw_dst = &mut tail[512..512 + 2 * bs];
-        pool.read_foreground_into(vec![
+        pool.read_foreground_into(&mut vec![
             (
                 ForegroundRead::Unit(unit_mapping),
                 ForegroundDst::Members(vec![(unit_block, 1)]),
@@ -725,7 +725,7 @@ fn read_foreground_into_rejects_bad_crc_and_shapes() {
     {
         let (raw_dst, unit_dst) = host.as_mut_slice().split_at_mut(2 * bs);
         let err = pool
-            .read_foreground_into(vec![
+            .read_foreground_into(&mut vec![
                 (
                     ForegroundRead::RawExtent(raw.clone()),
                     ForegroundDst::Whole(raw_dst),
@@ -742,14 +742,14 @@ fn read_foreground_into_rejects_bad_crc_and_shapes() {
 
     let (a, rest) = host.as_mut_slice().split_at_mut(bs);
     let err = pool
-        .read_foreground_into(vec![(
+        .read_foreground_into(&mut vec![(
             ForegroundRead::RawExtent(raw.clone()),
             ForegroundDst::Members(vec![(a, 0)]),
         )])
         .unwrap_err();
     assert!(matches!(err, OnyxError::Config(_)), "{err:?}");
     let err = pool
-        .read_foreground_into(vec![(
+        .read_foreground_into(&mut vec![(
             ForegroundRead::RawExtent(raw),
             ForegroundDst::Whole(&mut rest[..bs]),
         )])
@@ -771,4 +771,57 @@ fn foreground_into_ready_follows_both_switches() {
     assert!(!pool.foreground_into_ready());
     set_read_inline_enabled(true);
     assert!(pool.foreground_into_ready());
+}
+
+/// `read_foreground_into` borrows its `reads`: every raw extent's mapping
+/// `Vec` is handed back into its `ForegroundRead::RawExtent` on return, on
+/// success and when a later unit in the same call fails its CRC, so the
+/// caller can reuse the `Vec` (`read-scratch`).
+#[test]
+fn read_foreground_into_hands_raw_extent_mappings_back() {
+    let _guard = READ_INLINE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (pool, _metrics, raw, unit_mapping, raw_bytes, unit, _tmp) = foreground_fixture();
+    let bs = BLOCK_SIZE as usize;
+    let mut raw_out = vec![0u8; 2 * bs];
+    let mut unit_out = vec![0u8; 2 * bs];
+    let mut reads = vec![
+        (
+            ForegroundRead::RawExtent(raw.clone()),
+            ForegroundDst::Whole(&mut raw_out[..]),
+        ),
+        (
+            ForegroundRead::Unit(unit_mapping),
+            ForegroundDst::Whole(&mut unit_out[..]),
+        ),
+    ];
+    let check = |reads: &[(ForegroundRead, ForegroundDst<'_>)]| match &reads[0].0 {
+        ForegroundRead::RawExtent(m) => assert_eq!(m, &raw, "mappings not handed back"),
+        ForegroundRead::Unit(_) => panic!("variant changed"),
+    };
+    for scratch_on in [false, true, true] {
+        crate::mem::scratch::set_read_scratch_enabled(scratch_on);
+        pool.read_foreground_into(&mut reads).unwrap();
+        check(&reads);
+        pool.read_foreground_into(&mut reads).unwrap();
+        check(&reads);
+    }
+    // Error on the later unit; the earlier extent's mappings still come back.
+    let mut bad = unit_mapping;
+    bad.crc32 = bad.crc32.wrapping_add(1);
+    reads[1].0 = ForegroundRead::Unit(bad);
+    for scratch_on in [false, true, true] {
+        crate::mem::scratch::set_read_scratch_enabled(scratch_on);
+        let err = pool.read_foreground_into(&mut reads).unwrap_err();
+        assert!(matches!(err, OnyxError::CrcMismatch { .. }), "{err:?}");
+        check(&reads);
+    }
+    // And a good call afterwards still works on the same Vec.
+    reads[1].0 = ForegroundRead::Unit(unit_mapping);
+    crate::mem::scratch::set_read_scratch_enabled(true);
+    pool.read_foreground_into(&mut reads).unwrap();
+    drop(reads);
+    assert_eq!(raw_out, raw_bytes);
+    assert_eq!(unit_out, unit);
 }

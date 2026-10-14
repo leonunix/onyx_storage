@@ -447,6 +447,19 @@ impl MetaStore {
         self.backend.multi_get_mappings_raw_ord(ord, lbas)
     }
 
+    /// [`Self::multi_get_mappings_raw_ord`] into `out`, with `raw` as metadb's
+    /// result buffer (both reusable across calls).
+    pub fn multi_get_mappings_raw_ord_into(
+        &self,
+        ord: VolumeOrdinal,
+        lbas: &[onyx_metadb::Lba],
+        raw: &mut Vec<Option<onyx_metadb::L2pValue>>,
+        out: &mut Vec<Option<BlockmapValue>>,
+    ) -> OnyxResult<()> {
+        self.backend
+            .multi_get_mappings_raw_ord_into(ord, lbas, raw, out)
+    }
+
     pub fn delete_mapping(&self, vol_id: &VolumeId, lba: Lba) -> OnyxResult<()> {
         self.backend.delete_mapping(vol_id, lba)
     }
