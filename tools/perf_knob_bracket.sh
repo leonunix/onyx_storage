@@ -3,6 +3,8 @@
 # alternating OFF/ON segments on ONE running engine, under one fio.
 #
 #   KNOB=<ipc knob> perf_knob_bracket.sh <tag> [config]
+#   KNOB="<knob> <knob> ..." perf_knob_bracket.sh <tag>   # a bundle: A = all on,
+#                                    B = all off, each restored to its own value
 #
 # Why: an off-critical-path CPU cut does not show in CPU/GiB or MiB/s on this
 # box — the engine runs ~41 of its 44 confined CPUs and other classes soak up
@@ -35,8 +37,11 @@ if pgrep -x fio >/dev/null; then
     exit 1
 fi
 UBLK=$(ls -1 /dev/ublkb* | head -1)
-SHIPPED=$("$B" -c "$C" $KNOB 2>/dev/null | tail -1)
-case "$SHIPPED" in on|off) ;; *) echo "FAIL: $KNOB reads '$SHIPPED'" >&2; exit 2 ;; esac
+declare -A SHIPPED
+for k in $KNOB; do
+    SHIPPED[$k]=$("$B" -c "$C" $k 2>/dev/null | tail -1)
+    case "${SHIPPED[$k]}" in on|off) ;; *) echo "FAIL: $k reads '${SHIPPED[$k]}'" >&2; exit 2 ;; esac
+done
 NSEG=$(echo "$SEGMENTS" | wc -w)
 # Each segment also pays status / cpu_snapshot / perf start-up and the write of
 # flat.data (~80 s measured, 2026-10-08 zcb1): fio must outlive the LAST profile,
@@ -48,12 +53,16 @@ fio --name=bracket --filename="$UBLK" --direct=1 --ioengine=io_uring --rw=randrw
     --time_based --group_reporting --refill_buffers --norandommap \
     >"$D/fio.log" 2>&1 </dev/null &
 FIO=$!
-echo "$KNOB shipped=$SHIPPED engine=$P ublk=$UBLK segments: $SEGMENTS" >"$D/plan"
+shipped=""
+for k in $KNOB; do shipped="$shipped $k=${SHIPPED[$k]}"; done
+echo "knobs:$shipped engine=$P ublk=$UBLK segments: $SEGMENTS" >"$D/plan"
 sleep "$BURN"
 for seg in $SEGMENTS; do
     case $seg in A*) want=on ;; B*) want=off ;; esac
-    got=$("$B" -c "$C" $KNOB $want 2>/dev/null | tail -1)
-    [ "$got" = "$want" ] || { echo "FAIL $seg: echoed $got" >&2; kill $FIO; exit 2; }
+    for k in $KNOB; do
+        got=$("$B" -c "$C" $k $want 2>/dev/null | tail -1)
+        [ "$got" = "$want" ] || { echo "FAIL $seg: $k echoed $got" >&2; kill $FIO; exit 2; }
+    done
     sleep "$SETTLE"
     R=$D/$seg
     mkdir -p "$R"
@@ -61,16 +70,18 @@ for seg in $SEGMENTS; do
     "$B" -c "$C" status >"$R/status.flat.start" 2>/dev/null
     python3 "$SNAP" "$R/cpu.flat.start"
     date +%s >"$R/t.flat.start"
-    "$B" -c "$C" $KNOB 2>/dev/null >"$R/knob.start"
+    for k in $KNOB; do "$B" -c "$C" $k 2>/dev/null; done >"$R/knob.start"
     perf record -a -F 299 -o "$R/flat.data" -- sleep "$PROFILE" >"$R/perf.log" 2>&1
-    "$B" -c "$C" $KNOB 2>/dev/null >"$R/knob.end"
+    for k in $KNOB; do "$B" -c "$C" $k 2>/dev/null; done >"$R/knob.end"
     "$B" -c "$C" status >"$R/status.flat.end" 2>/dev/null
     python3 "$SNAP" "$R/cpu.flat.end"
     date +%s >"$R/t.flat.end"
     echo "$seg ($want) done $(date -Is)" | tee -a "$D/plan"
 done
-got=$("$B" -c "$C" $KNOB "$SHIPPED" 2>/dev/null | tail -1)
-echo "restored $KNOB to '$got'" | tee -a "$D/plan"
+for k in $KNOB; do
+    got=$("$B" -c "$C" $k "${SHIPPED[$k]}" 2>/dev/null | tail -1)
+    echo "restored $k to '$got' (shipped ${SHIPPED[$k]})" | tee -a "$D/plan"
+done
 kill $FIO
 wait $FIO 2>/dev/null
 echo "bracket done $(date -Is)" | tee -a "$D/plan"

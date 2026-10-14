@@ -58,6 +58,15 @@ WATCH_BY_KNOB = {
     # contended/s and wait_us/s are the lock census. Judge: fio e2e, then MiB/s.
     "block-write-lock": "ublk-io-worker-",
     "block-write-lock-shared": "ublk-io-worker-",
+    # Self-proof is the knob reply (batched/s only under ON, scalar/s only
+    # under OFF). Judge: ublk `rd worker` us/op, then fio read mean, MiB/s.
+    "metadb-read-batch": "ublk-io-worker-",
+    # Self-proof is the knob reply (batch_calls/s only under ON).
+    "hazard-batch": "ublk-io-worker-",
+    # Self-proof is the knob reply (skipped/s only under ON).
+    "read-recheck-gen": "ublk-io-worker-",
+    # Pseudo-knob (renice of the background classes); the harness proves it.
+    "bg-nice": "ublk-io-worker-",
 }
 
 
@@ -66,7 +75,8 @@ WATCH_BY_KNOB = {
 REPLY_PROOF_KNOBS = {"raw-split", "durable-self-arm", "lv3-unlocked-reads",
                      "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel",
                      "metadb-leaf-reuse", "read-direct", "io-worker-jsq",
-                     "block-write-lock", "block-write-lock-shared"}
+                     "block-write-lock", "block-write-lock-shared", "metadb-read-batch",
+                     "hazard-batch", "read-recheck-gen", "bg-nice"}
 
 
 def read_status(path):

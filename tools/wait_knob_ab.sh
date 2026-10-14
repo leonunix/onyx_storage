@@ -113,6 +113,41 @@
 #                      read mean better every pair, +0.5..+2.3 % / −0.7..−2.5 %
 #                      drift-corrected). Self-proof: shared/s moves only under
 #                      ON, exclusive/s only under OFF. Judge as block-write-lock.
+#   metadb-read-batch  metadb `multi_get` probes the L2P buffer with one lock
+#                      per ring slot per shard batch (and skips the read view
+#                      when the buffer answered the whole batch) instead of up
+#                      to three slot mutexes per LBA. Default ON. Self-proof is
+#                      the knob reply: batched/s moves only under ON, scalar/s
+#                      only under OFF. ⚠ It is on the read path (twice per host
+#                      read: lookup + post-pin re-check): the report's ublk `rd
+#                      worker` us/op is the mechanism, mean read latency THE
+#                      judge, then MiB/s.
+#   hazard-batch       a host read pins all its LV3 blocks with ONE hazard
+#                      guard (`pin_batch`, shards by 8-block group, one lock per
+#                      run) instead of one `pin_many` guard per mapped LBA (own
+#                      Vec, Arc clone, two process-wide counter RMWs, one lock
+#                      per block). Default ON. Self-proof is the knob reply:
+#                      batch_calls/s moves only under ON. Judge as
+#                      metadb-read-batch.
+#   read-recheck-gen   a host read under 32 LBAs skips its post-pin metadata
+#                      re-check (the second multi_get) when the hazard table's
+#                      free generation did not move between its lookup and its
+#                      pins. Default ON (2026-10-09 rcg: io worker time and
+#                      engine read latency lower in all 7 pairs, fio read mean
+#                      ~2 %). Self-proof is the knob
+#                      reply: skipped/s moves only under ON; free_generation/s
+#                      is the rate that forces a re-check under ON. Judge as
+#                      metadb-read-batch.
+#   bg-nice            PSEUDO-knob, no engine side (see `bg_nice` below): the
+#                      background thread classes run at nice BG_NICE (default 5)
+#                      instead of 0, so under CPU contention the ublk io workers
+#                      (which spend about as long runnable-but-waiting as on CPU)
+#                      win the runqueue; idle CPUs still go to the background.
+#                      Self-proof is the reply: reniced= equals bg= under ON, 0
+#                      under OFF. ⚠ The drain runs in those classes: judge read
+#                      AND write e2e latency, MiB/s and the ring% / regime table.
+#                      ⛔ 2026-10-09, nice 5, 7 pairs over 2 runs: no effect
+#                      (st3 MiB/s +3..5 % ON, st4 +0.6/−2.4/+1.5/+3.0 % OFF).
 #
 # CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
 # `cpu_ledger_2_channel_spin_yield`).
@@ -154,7 +189,7 @@ ATTACH=${ATTACH:-0}
 # with partial resets) — every MiB/s or IOPS comparison between segments far
 # apart in fio time is confounded by it. FIO_EXTRA="" restores the old shape.
 FIO_EXTRA=${FIO_EXTRA---norandommap}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq|block-write-lock|block-write-lock-shared}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq|block-write-lock|block-write-lock-shared|metadb-read-batch|hazard-batch|read-recheck-gen|bg-nice}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -223,7 +258,38 @@ sleep 5
 # instantly with no reply (stderr was discarded, so the cause is unknown) and
 # voided a whole restart bracket. Up to 3 tries, 5 s apart; a failed try's
 # stderr is kept in $OUT/cli_errors.log.
+# `bg-nice` is a pseudo-knob with no engine side: `on` renices every engine
+# thread of a BACKGROUND class to BG_NICE (default 5), `off` back to 0. The
+# foreground — ublk io workers, ublk queue threads, the durability dispatchers
+# and the LV2 commit-log lanes (`persistent-slot`, on the write ack path) — is
+# never touched. Reply: `reniced=` background threads at BG_NICE, `bg=` all
+# background threads, then on/off. Threads spawned after a flip keep nice 0.
+BG_CLASSES='^(flusher-|lv3-batch-|onyx-metadb-app|metaio|metadb-|gc-|dedup-scanner|read-pool|onyx-lineage)'
+bg_nice() {
+    local want=${1:-} n=${BG_NICE:-5} val task comm total=0 at=0 nice
+    if [ -n "$want" ]; then
+        case "$want" in on) val=$n ;; off) val=0 ;; *) echo "error: bg-nice [on|off]"; return ;; esac
+        for task in /proc/$ENGINE_PID/task/*; do
+            comm=$(cat "$task/comm" 2>/dev/null) || continue
+            [[ $comm =~ $BG_CLASSES ]] && renice -n "$val" -p "${task##*/}" >/dev/null 2>&1
+        done
+    fi
+    for task in /proc/$ENGINE_PID/task/*; do
+        comm=$(cat "$task/comm" 2>/dev/null) || continue
+        [[ $comm =~ $BG_CLASSES ]] || continue
+        total=$((total + 1))
+        nice=$(awk '{print $19}' "$task/stat" 2>/dev/null)
+        [ "$nice" = "$n" ] && at=$((at + 1))
+    done
+    echo "reniced=$at bg=$total"
+    if [ "$at" -gt 0 ] && [ "$at" -eq "$total" ]; then echo on; elif [ "$at" -eq 0 ]; then echo off; else echo mixed; fi
+}
+
 knob() {
+    if [ "$1" = bg-nice ]; then
+        bg_nice "${2:-}" | tail -1
+        return 0
+    fi
     local try out err
     err=$(mktemp)
     for try in 1 2 3; do
@@ -265,7 +331,7 @@ fi
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct io-worker-jsq block-write-lock block-write-lock-shared"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct io-worker-jsq block-write-lock block-write-lock-shared metadb-read-batch hazard-batch read-recheck-gen"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$(knob $k)
@@ -322,7 +388,7 @@ for seg in $SEGMENTS; do
     engine_ticks >"$OUT/ticks.$seg.start"
     machine_snapshot >"$OUT/stat.$seg.start"
     "$B" -c "$CFG" status >"$OUT/status.$seg.start" 2>/dev/null
-    "$B" -c "$CFG" $KNOB 2>/dev/null >"$OUT/knobreply.$seg.start"
+    if [ "$KNOB" = bg-nice ]; then bg_nice; else "$B" -c "$CFG" $KNOB 2>/dev/null; fi >"$OUT/knobreply.$seg.start"
     # Both perf runs sit inside the status window. Counting, not recording: at
     # ~1 M events/s a `perf record` of the tracepoint is itself the load.
     perf stat -a -x, -e syscalls:sys_enter_sched_yield,syscalls:sys_enter_futex \
@@ -333,7 +399,7 @@ for seg in $SEGMENTS; do
     THRPID=$!
     wait "$STATPID" "$THRPID" 2>/dev/null
     "$B" -c "$CFG" status >"$OUT/status.$seg.end" 2>/dev/null
-    "$B" -c "$CFG" $KNOB 2>/dev/null >"$OUT/knobreply.$seg.end"
+    if [ "$KNOB" = bg-nice ]; then bg_nice; else "$B" -c "$CFG" $KNOB 2>/dev/null; fi >"$OUT/knobreply.$seg.end"
     machine_snapshot >"$OUT/stat.$seg.end"
     engine_ticks >"$OUT/ticks.$seg.end"
     date +%s.%N >"$OUT/t.$seg.end"
