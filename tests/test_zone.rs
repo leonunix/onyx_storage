@@ -737,6 +737,167 @@ fn zone_manager_direct_reads_match_copying_path() {
     );
 }
 
+/// A host read of 32+ LBAs looks its mappings up with metadb's range scan. A
+/// write the flusher has applied is gone from the LV2 index but — with the L2P
+/// buffer on — lives only in metadb's buffer until its BFG folds (the roll
+/// timer is 30 s), so the range scan has to see it there. Before metadb laid
+/// its buffer over range scans, such a read returned zeros for a first write
+/// and spun on `Retry` (re-check against the buffer-aware multi_get) for an
+/// overwrite.
+#[test]
+fn zone_manager_range_reads_see_applied_but_unfolded_writes() {
+    use onyx_storage::buffer::flush::BufferFlusher;
+    use onyx_storage::config::FlushConfig;
+    use onyx_storage::io::aligned::AlignedBuf;
+    use onyx_storage::io::block_backend::BlockBackend;
+    use onyx_storage::io::read_pool::ReadPool;
+    use onyx_storage::lifecycle::VolumeLifecycleManager;
+    use onyx_storage::space::allocator::SpaceAllocator;
+    use std::time::Duration;
+
+    let meta_dir = tempdir().unwrap();
+    let meta_config = MetaConfig {
+        path: Some(meta_dir.path().to_path_buf()),
+        block_cache_mb: 8,
+        memtable_budget_mb: 0,
+        index_pin_mb: 0,
+        lsm_bloom_bits_per_entry: 10,
+        checkpoint_interval_ms: 600_000,
+        group_commit_timeout_us: 1,
+        wal_dir: None,
+        dedup_shards: 8,
+        dedup_cuckoo_buckets: 1_000_000,
+        dedup_l1_cache_entries: 256_000,
+        l2p_buffer_enabled: true,
+        l2p_buffer_max_interval_ms: 600_000,
+        ..MetaConfig::default()
+    };
+    let meta = Arc::new(MetaStore::open(&meta_config).unwrap());
+
+    let buf_tmp = NamedTempFile::new().unwrap();
+    let buf_size = 4096 + 4096 + 1024 * 8192;
+    buf_tmp.as_file().set_len(buf_size).unwrap();
+    let buf_dev = RawDevice::open_or_create(buf_tmp.path(), buf_size).unwrap();
+    let buffer_pool = Arc::new(WriteBufferPool::open(buf_dev).unwrap());
+
+    let data_tmp = NamedTempFile::new().unwrap();
+    let data_size = 4096 * 10000;
+    data_tmp.as_file().set_len(data_size as u64).unwrap();
+    let io_engine = Arc::new(IoEngine::new(
+        RawDevice::open(data_tmp.path()).unwrap(),
+        false,
+    ));
+    let lifecycle = Arc::new(VolumeLifecycleManager::default());
+    let allocator = Arc::new(SpaceAllocator::new(data_size as u64, 0));
+    let metrics = Arc::new(onyx_storage::metrics::EngineMetrics::default());
+    let backend: Arc<dyn BlockBackend> = Arc::new(RawDevice::open(data_tmp.path()).unwrap());
+    let read_pool = Arc::new(
+        ReadPool::start_backend(
+            2,
+            backend,
+            onyx_storage::types::RESERVED_BLOCKS,
+            BLOCK_SIZE,
+            false,
+            metrics.clone(),
+        )
+        .unwrap(),
+    );
+    std::mem::forget(meta_dir);
+    std::mem::forget(buf_tmp);
+    std::mem::forget(data_tmp);
+
+    let zm = Arc::new(
+        ZoneManager::new_full(
+            1,
+            256,
+            meta.clone(),
+            buffer_pool.clone(),
+            io_engine.clone(),
+            metrics.clone(),
+            Some(allocator.clone()),
+            None,
+            Some(read_pool),
+        )
+        .unwrap(),
+    );
+    let vol = "range-unfolded";
+    meta.put_volume(&onyx_storage::types::VolumeConfig {
+        id: VolumeId(vol.to_string()),
+        size_bytes: data_size as u64,
+        block_size: 4096,
+        compression: CompressionAlgo::None,
+        created_at: 0,
+        zone_count: 1,
+    })
+    .unwrap();
+
+    let mut flusher = BufferFlusher::start(
+        buffer_pool.clone(),
+        meta.clone(),
+        lifecycle,
+        allocator,
+        io_engine,
+        &FlushConfig::default(),
+        &onyx_storage::dedup::config::DedupConfig::default(),
+    );
+
+    let bs = BLOCK_SIZE as usize;
+    const LBAS: u64 = 64;
+    let block = |generation: u8, lba: u64| -> Vec<u8> {
+        (0..bs)
+            .map(|j| (j as u8) ^ (lba as u8).wrapping_mul(7) ^ generation.wrapping_mul(0x5b))
+            .collect()
+    };
+    let write_generation = |generation: u8| {
+        for start in (0..LBAS).step_by(8) {
+            let payload: Vec<u8> = (start..start + 8)
+                .flat_map(|lba| block(generation, lba))
+                .collect();
+            zm.submit_write(vol, Lba(start), 8, &payload, 0).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while buffer_pool.pending_count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "flush did not drain in time"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Off-thread with a deadline: the pre-fix overwrite case never returns.
+    let read_all = |generation: u8, label: &str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let zm = zm.clone();
+        std::thread::spawn(move || {
+            let mut out = AlignedBuf::new_zeroed(LBAS as usize * bs, false).unwrap();
+            let result = zm.submit_reads(vol, Lba(0), LBAS as u32, 0, out.as_mut_slice());
+            let _ = tx.send(result.map(|()| out.as_slice().to_vec()));
+        });
+        let out = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{label}: the range read never returned"))
+            .unwrap();
+        for lba in 0..LBAS {
+            let got = &out[lba as usize * bs..(lba as usize + 1) * bs];
+            assert!(
+                got == block(generation, lba).as_slice(),
+                "{label}: lba {lba}"
+            );
+        }
+    };
+
+    // First write, applied, never folded: was read back as zeros.
+    write_generation(1);
+    read_all(1, "first write");
+    // Fold it, then overwrite: the folded view holds generation 1, the buffer
+    // generation 2. Was a `Retry` spin until the BFG folded.
+    meta.sync_durable().unwrap();
+    read_all(1, "first write, folded");
+    write_generation(2);
+    read_all(2, "overwrite");
+    flusher.stop();
+}
+
 /// `submit_write_deferred_filled` asks for each zone chunk's bytes by offset
 /// into the write (here: a write across the 256-block zone boundary, so two
 /// chunks), takes the filled allocations as the payloads, and a failing fill

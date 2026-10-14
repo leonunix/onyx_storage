@@ -1309,3 +1309,82 @@ fn offline_audit_config_opens_with_delta_run_persist_on() {
         drop(db);
     }
 }
+
+/// A discard collects the blocks to clean up with a range scan. With the L2P
+/// buffer on, an LBA overwritten since the last fold has its NEW mapping only
+/// in metadb's buffer; the folded view still shows the OLD block, which the
+/// overwrite already retired (and GC may have reclaimed and reused since). The
+/// cleanup list must name the new blocks, never the old ones.
+#[test]
+fn delete_blockmap_range_cleans_up_unfolded_overwrites_not_folded_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = MetaConfig {
+        path: Some(dir.path().to_path_buf()),
+        block_cache_mb: 8,
+        memtable_budget_mb: 64,
+        index_pin_mb: 64,
+        lsm_bloom_bits_per_entry: 10,
+        checkpoint_interval_ms: 600_000,
+        group_commit_timeout_us: 1,
+        wal_dir: None,
+        dedup_shards: 1,
+        dedup_cuckoo_buckets: 1_000_000,
+        dedup_l1_cache_entries: 256_000,
+        l2p_buffer_enabled: true,
+        l2p_buffer_max_interval_ms: 600_000,
+        ..Default::default()
+    };
+    let vol = VolumeConfig {
+        id: VolumeId("vol-discard-unfolded".to_string()),
+        size_bytes: 4096 * 64,
+        block_size: 4096,
+        compression: CompressionAlgo::None,
+        created_at: 10,
+        zone_count: 1,
+    };
+    let backend = MetadbBackend::open(&meta).unwrap();
+    backend.put_volume(&vol).unwrap();
+    let value = |pba: u64| BlockmapValue {
+        pba: Pba(pba),
+        compression: 0,
+        unit_compressed_size: 4096,
+        unit_original_size: 4096,
+        unit_lba_count: 1,
+        offset_in_unit: 0,
+        crc32: pba as u32,
+        slot_offset: 0,
+        flags: 0,
+    };
+    for lba in 0..8u64 {
+        backend
+            .atomic_write_mapping(&vol.id, Lba(lba), &value(100 + lba))
+            .unwrap();
+    }
+    backend.sync_durable().unwrap();
+    // Overwrite 0..4 (unfolded); 4..8 keep their folded blocks; 8 is a first
+    // write that never folded.
+    for lba in 0..4u64 {
+        backend
+            .atomic_write_mapping(&vol.id, Lba(lba), &value(200 + lba))
+            .unwrap();
+    }
+    backend
+        .atomic_write_mapping(&vol.id, Lba(8), &value(208))
+        .unwrap();
+    assert_eq!(
+        backend.get_mapping(&vol.id, Lba(2)).unwrap().map(|m| m.pba),
+        Some(Pba(202))
+    );
+
+    let mut cleaned: Vec<u64> = backend
+        .delete_blockmap_range(&vol.id, Lba(0), Lba(16))
+        .unwrap()
+        .iter()
+        .map(|cleanup| cleanup.pba.0)
+        .collect();
+    cleaned.sort_unstable();
+    assert_eq!(cleaned, vec![104, 105, 106, 107, 200, 201, 202, 203, 208]);
+    for lba in 0..16u64 {
+        assert!(backend.get_mapping(&vol.id, Lba(lba)).unwrap().is_none());
+    }
+}

@@ -868,7 +868,7 @@ impl MetadbBackend {
             return Ok(Vec::new());
         };
         self.db
-            .range(ord, start.0..end.0)?
+            .range_current(ord, start.0..end.0)?
             .map(|item| {
                 let (lba, value) = item?;
                 Ok((Lba(lba), decode_l2p_value(value)?))
@@ -929,7 +929,10 @@ impl MetadbBackend {
             return Ok(Vec::new());
         };
         let mut pba_meta: HashMap<Pba, RemapCleanup> = HashMap::new();
-        for item in self.db.range(ord, start.0..end.0)? {
+        // ⚠ `range_current`, not `range`: the folded view still shows an
+        // overwritten-but-unfolded LBA's OLD block — retired by the overwrite,
+        // possibly reclaimed and reused since — and misses the new one.
+        for item in self.db.range_current(ord, start.0..end.0)? {
             let (_, value) = item?;
             let value = decode_l2p_value(value)?;
             if value.is_zero() {
