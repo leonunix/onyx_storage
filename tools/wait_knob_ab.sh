@@ -152,6 +152,15 @@
 #                      read latency −2.6..−7.8 % ON in 3/3 pairs, inside
 #                      spread). Self-proof is the knob reply: pooled/s moves
 #                      only under ON. Judge as read-scratch.
+#   payload-pool       LV2 write payloads come from / go back to bounded
+#                      per-length free lists (src/mem/payload.rs) instead of a
+#                      jemalloc large-class allocation on the io worker and a
+#                      free on a flusher. Default ON (2026-10-14: v1 FIFO
+#                      channel REGRESSED MiB/s 3.5-7.9 % on cold buffers; v2
+#                      warm LIFO stacks: ppb2 engine allocator −0.23 CPU,
+#                      pp3/pp4 e2e inside spread, write worker lower 6/6). Self-proof
+#                      is the knob reply: hits/s moves only under ON (evicted/s = oldest buffers dropped from a full class). Judge as
+#                      read-scratch, plus the flusher classes' allocator time.
 #   bg-nice            PSEUDO-knob, no engine side (see `bg_nice` below): the
 #                      background thread classes run at nice BG_NICE (default 5)
 #                      instead of 0, so under CPU contention the ublk io workers
@@ -203,7 +212,7 @@ ATTACH=${ATTACH:-0}
 # with partial resets) — every MiB/s or IOPS comparison between segments far
 # apart in fio time is confounded by it. FIO_EXTRA="" restores the old shape.
 FIO_EXTRA=${FIO_EXTRA---norandommap}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq|block-write-lock|block-write-lock-shared|metadb-read-batch|hazard-batch|read-recheck-gen|read-scratch|chunklet-scratch|bg-nice}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq|block-write-lock|block-write-lock-shared|metadb-read-batch|hazard-batch|read-recheck-gen|read-scratch|chunklet-scratch|payload-pool|bg-nice}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -345,7 +354,7 @@ fi
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct io-worker-jsq block-write-lock block-write-lock-shared metadb-read-batch hazard-batch read-recheck-gen read-scratch chunklet-scratch"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct io-worker-jsq block-write-lock block-write-lock-shared metadb-read-batch hazard-batch read-recheck-gen read-scratch chunklet-scratch payload-pool"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$(knob $k)
