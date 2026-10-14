@@ -138,6 +138,20 @@
 #                      reply: skipped/s moves only under ON; free_generation/s
 #                      is the rate that forces a re-check under ON. Judge as
 #                      metadb-read-batch.
+#   read-scratch       a host read runs on its thread's reused Vecs (zone
+#                      manager, inline read pool, pin_batch, metadb multi_get)
+#                      instead of ~40 fresh ones per read. Default ON (2026-10-14
+#                      rsb1: io-worker allocator −0.41 CPU; rs1: e2e inside
+#                      spread). Self-proof is the knob reply: pooled/s moves only
+#                      under ON, fresh/s only under OFF. Mechanism is the io
+#                      workers' allocator samples (perf_knob_bracket.sh); this
+#                      harness only answers "no regression": read latency, MiB/s.
+#   chunklet-scratch   chunklet's healthy read path (R6 carve, SQE build, CQ
+#                      drain lists) runs on its thread's reused Vecs. Default
+#                      ON (2026-10-14 csb1: io-worker allocator −0.19 CPU; cs1:
+#                      read latency −2.6..−7.8 % ON in 3/3 pairs, inside
+#                      spread). Self-proof is the knob reply: pooled/s moves
+#                      only under ON. Judge as read-scratch.
 #   bg-nice            PSEUDO-knob, no engine side (see `bg_nice` below): the
 #                      background thread classes run at nice BG_NICE (default 5)
 #                      instead of 0, so under CPU contention the ublk io workers
@@ -189,7 +203,7 @@ ATTACH=${ATTACH:-0}
 # with partial resets) — every MiB/s or IOPS comparison between segments far
 # apart in fio time is confounded by it. FIO_EXTRA="" restores the old shape.
 FIO_EXTRA=${FIO_EXTRA---norandommap}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq|block-write-lock|block-write-lock-shared|metadb-read-batch|hazard-batch|read-recheck-gen|bg-nice}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq|block-write-lock|block-write-lock-shared|metadb-read-batch|hazard-batch|read-recheck-gen|read-scratch|chunklet-scratch|bg-nice}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -331,7 +345,7 @@ fi
 # ⛔ Every OTHER runtime knob must be on its shipped value, or this measures
 # whatever an earlier A/B left behind (2026-10-01: a ledger nearly profiled a
 # pool-OFF engine).
-OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct io-worker-jsq block-write-lock block-write-lock-shared metadb-read-batch hazard-batch read-recheck-gen"
+OTHERS="metadb-page-pool metadb-ckpt-pool mem-arena mem-arena-lv2 coalesce-try-recv lv2-park-first read-inline raw-split durable-self-arm lv3-unlocked-reads reclaim-parallel metadb-leaf-reuse read-direct io-worker-jsq block-write-lock block-write-lock-shared metadb-read-batch hazard-batch read-recheck-gen read-scratch chunklet-scratch"
 for k in $OTHERS; do
     [ "$k" = "$KNOB" ] && continue
     got=$(knob $k)

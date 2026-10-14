@@ -65,6 +65,10 @@ WATCH_BY_KNOB = {
     "hazard-batch": "ublk-io-worker-",
     # Self-proof is the knob reply (skipped/s only under ON).
     "read-recheck-gen": "ublk-io-worker-",
+    # Self-proof is the knob reply (pooled/s only under ON, fresh/s only OFF).
+    "read-scratch": "ublk-io-worker-",
+    # Self-proof is the knob reply (pooled/s only under ON).
+    "chunklet-scratch": "ublk-io-worker-",
     # Pseudo-knob (renice of the background classes); the harness proves it.
     "bg-nice": "ublk-io-worker-",
 }
@@ -76,7 +80,7 @@ REPLY_PROOF_KNOBS = {"raw-split", "durable-self-arm", "lv3-unlocked-reads",
                      "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel",
                      "metadb-leaf-reuse", "read-direct", "io-worker-jsq",
                      "block-write-lock", "block-write-lock-shared", "metadb-read-batch",
-                     "hazard-batch", "read-recheck-gen", "bg-nice"}
+                     "hazard-batch", "read-recheck-gen", "read-scratch", "chunklet-scratch", "bg-nice"}
 
 
 def read_status(path):
