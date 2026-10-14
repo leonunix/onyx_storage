@@ -1448,6 +1448,118 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // A host read pins its LV3 blocks with ONE hazard guard
+                // (`pin_batch`) instead of one per mapped LBA. `off` restores
+                // the per-LBA `pin_many` guards — the baseline arm. Self-proof
+                // is `batch_calls` in the reply (moves only under `on`).
+                "hazard-batch" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::space::hazard::set_hazard_batch_enabled(true)
+                            }
+                            "off" | "false" | "0" => {
+                                crate::space::hazard::set_hazard_batch_enabled(false)
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: hazard-batch [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = crate::space::hazard::hazard_batch_enabled(),
+                            "read-path hazard batch pin switched"
+                        );
+                    }
+                    let hz = crate::space::hazard::PbaHazards::stats();
+                    let msg = format!(
+                        "batch_calls={} pin_calls={} pin_pbas={}\n{}\nok\n",
+                        hz.batch_calls,
+                        hz.pin_calls,
+                        hz.pin_pbas,
+                        if crate::space::hazard::hazard_batch_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // A host read (< 32 LBAs) skips its post-pin metadata re-check
+                // when the hazard table's free generation did not move between
+                // its lookup and its pins. `off` always re-checks — the
+                // baseline arm. Self-proof is `skipped` in the reply (moves
+                // only under `on`); `free_generation` is the rate that forces
+                // a re-check under `on`.
+                "read-recheck-gen" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::zone::manager::set_read_recheck_gen_enabled(true)
+                            }
+                            "off" | "false" | "0" => {
+                                crate::zone::manager::set_read_recheck_gen_enabled(false)
+                            }
+                            _ => {
+                                let _ =
+                                    stream.write_all(b"error: usage: read-recheck-gen [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = crate::zone::manager::read_recheck_gen_enabled(),
+                            "read post-pin re-check generation skip switched"
+                        );
+                    }
+                    let (skipped, rechecked) = crate::zone::manager::read_recheck_stats();
+                    let msg = format!(
+                        "skipped={} rechecked={} free_generation={}\n{}\nok\n",
+                        skipped,
+                        rechecked,
+                        crate::space::hazard::PbaHazards::stats().generation,
+                        if crate::zone::manager::read_recheck_gen_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // metadb `multi_get`: probe the L2P buffer once per slot per
+                // shard batch instead of per LBA. `off` restores the scalar
+                // walk — the baseline arm. Self-proof is `batched`/`scalar` in
+                // the reply (each moves only under its own arm).
+                "metadb-read-batch" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => onyx_metadb::set_read_batch_enabled(true),
+                            "off" | "false" | "0" => onyx_metadb::set_read_batch_enabled(false),
+                            _ => {
+                                let _ =
+                                    stream.write_all(b"error: usage: metadb-read-batch [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = onyx_metadb::read_batch_enabled(),
+                            "metadb multi_get batched buffer probe switched"
+                        );
+                    }
+                    let s = onyx_metadb::read_batch_stats();
+                    let msg = format!(
+                        "batched={} scalar={}\n{}\nok\n",
+                        s.batched,
+                        s.scalar,
+                        if s.enabled { "on" } else { "off" }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 "metadb-ckpt-pool" => {
                     if let Some(arg) = parts.get(1) {
                         match *arg {

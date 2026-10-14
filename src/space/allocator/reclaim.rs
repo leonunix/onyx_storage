@@ -177,14 +177,15 @@ impl SpaceAllocator {
             let (lane_pbas, lane_exts) = self.snapshot_lane_caches();
             // Hazard barrier outside all locks (matches the single path's
             // wait; cheap when unpinned). Shape-invalid extents are skipped
-            // here and rejected below.
-            for extent in chunk {
-                if extent.count > 0
-                    && extent.end_pba().0 <= self.total_blocks.load(Ordering::Relaxed)
-                {
-                    self.hazards.wait_extent_clear(extent.start, extent.count);
-                }
-            }
+            // here and rejected below. One wait for the chunk: one bump of the
+            // hazard table's free generation, not one per extent.
+            let total_blocks = self.total_blocks.load(Ordering::Relaxed);
+            let waitable: Vec<Extent> = chunk
+                .iter()
+                .copied()
+                .filter(|extent| extent.count > 0 && extent.end_pba().0 <= total_blocks)
+                .collect();
+            self.hazards.wait_extents_clear(&waitable);
 
             let mut chunk_freed: u64 = 0;
             let mut chunk_released: Vec<Extent> = Vec::with_capacity(chunk.len());
@@ -811,9 +812,10 @@ impl SpaceAllocator {
             // Hazard barrier over the chunk. The caller already drained readers
             // for all survivors before Gate-2; this re-check matches the
             // single-extent path's `wait_extent_clear` (cheap when unpinned).
-            for extent in chunk {
-                self.hazards.wait_extent_clear(extent.start, extent.count);
-            }
+            // ⚠ It is also the post-Gate-2 wait the readers' free-generation
+            // protocol relies on (`PbaHazards::read_generation`): it must stay
+            // AFTER Gate 2 and BEFORE any block of the chunk is freed.
+            self.hazards.wait_extents_clear(chunk);
 
             // Phase A — retired shards ONCE per group: validate containment, split
             // out the covering coalesced extent, keep the remainders retired.

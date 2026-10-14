@@ -1801,8 +1801,17 @@ impl EngineStatusSnapshot {
         let hz = crate::space::hazard::PbaHazards::stats();
         let _ = writeln!(
             out,
-            "hazard: wait_calls={} wait_blocks={} wait_ns={} wait_ns_max={} pin_calls={} pin_pbas={}",
-            hz.wait_calls, hz.wait_blocks, hz.wait_ns, hz.wait_ns_max, hz.pin_calls, hz.pin_pbas
+            "hazard: wait_calls={} wait_blocks={} wait_ns={} wait_ns_max={} pin_calls={} pin_pbas={} \
+             batch_calls={} batch_pbas={} free_generation={}",
+            hz.wait_calls,
+            hz.wait_blocks,
+            hz.wait_ns,
+            hz.wait_ns_max,
+            hz.pin_calls,
+            hz.pin_pbas,
+            hz.batch_calls,
+            hz.batch_pbas,
+            hz.generation
         );
         let _ = writeln!(
             out,

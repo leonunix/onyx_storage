@@ -685,6 +685,12 @@ impl SpaceAllocator {
     pub fn hazards(&self) -> PbaHazards {
         self.hazards.clone()
     }
+
+    /// [`Self::hazards`] without the `Arc` clone (a shared line every
+    /// foreground read would otherwise write twice).
+    pub fn hazards_ref(&self) -> &PbaHazards {
+        &self.hazards
+    }
 }
 
 /// `0..count` starting at `start` and wrapping — every index exactly once.

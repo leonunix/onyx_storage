@@ -177,6 +177,34 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip metadb's batched L2P buffer probe in `multi_get`.
+    ///
+    /// `off` probes the L2P buffer LBA by LBA again (up to three slot mutexes
+    /// each) — the baseline arm. The self-proof is `batched`/`scalar` on the
+    /// reply; the judge is the ublk read worker time, then read latency.
+    MetadbReadBatch {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or flip the foreground read's single hazard guard per host read.
+    ///
+    /// `off` pins each mapped LBA's blocks with its own guard again — the
+    /// baseline arm. The self-proof is `batch_calls` on the reply; the judge
+    /// is the ublk read worker time, then read latency.
+    HazardBatch {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or flip the free-generation skip of a host read's post-pin
+    /// metadata re-check.
+    ///
+    /// `off` re-checks every read — the baseline arm. The self-proof is
+    /// `skipped` on the reply; the judge is the ublk read worker time, then
+    /// read latency.
+    ReadRecheckGen {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip metadb's process-wide `Page` buffer pool.
     ///
     /// `off` puts every metadb page back on a fresh 4 KiB heap buffer — the
@@ -1480,6 +1508,57 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("metadb-leaf-reuse {s}"),
                 None => "metadb-leaf-reuse".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::HazardBatch { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "hazard-batch talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("hazard-batch {s}"),
+                None => "hazard-batch".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::ReadRecheckGen { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "read-recheck-gen talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("read-recheck-gen {s}"),
+                None => "read-recheck-gen".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::MetadbReadBatch { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "metadb-read-batch talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("metadb-read-batch {s}"),
+                None => "metadb-read-batch".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

@@ -300,8 +300,13 @@ impl SpaceAllocator {
     /// also call this after allocation and before overwriting the physical
     /// blocks, because a reader may have pinned a just-freed PBA after it was
     /// reallocated but before the new payload is written.
+    /// Wait out in-flight readers of blocks that are NOT about to be freed
+    /// (a writer's freshly allocated target, GC's pre-Gate-2 drain): it does
+    /// not count as the pre-free wait of the readers' free-generation protocol
+    /// (`PbaHazards::read_generation`). ⛔ Free paths use the hazard table's
+    /// `wait_extent_clear` / `wait_extents_clear`.
     pub fn wait_for_readers(&self, start: Pba, count: u32) {
-        self.hazards.wait_extent_clear(start, count);
+        self.hazards.wait_extent_clear_unfreed(start, count);
     }
 
     pub(super) fn track_alloc(&self, extent: Extent, context: &'static str) -> OnyxResult<()> {

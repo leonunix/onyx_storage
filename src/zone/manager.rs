@@ -262,6 +262,80 @@ pub struct BlockLockStats {
     pub partial: u64,
 }
 
+/// A host read's post-pin re-check (the second metadata lookup, after the
+/// hazard pins) is skipped when the hazard table's free generation did not
+/// move between the first lookup and the pins (`PbaHazards::read_generation`):
+/// no wait that may precede a free started in that window, so no block the
+/// lookup returned can be freed under the read. `false` = always re-check.
+///
+/// Only the `multi_get` lookup qualifies: it is buffer-aware and takes the L2P
+/// buffer before the read view (metadb `multi_get_ordered`), so what it returns
+/// was current when it ran. The range scan reads the folded view only and can
+/// return a mapping already superseded in metadb's L2P buffer — there the
+/// re-check is what catches it, so reads of RANGE_META_LOOKUP_MIN_LBAS or more
+/// always re-check.
+///
+/// Default on. nvme-box 2026-10-09 (QD256 randrw 70/30 4k-32k, one process,
+/// interleaved segments, 3 x 120 s then 4 x 180 s): 99.9 % of reads skipped
+/// the re-check (the generation moves ~17 times a second); every one of the 7
+/// pairs had less io worker time per read (each OFF segment against its
+/// neighbouring ON segments: +25 / +55 / +41 and +37 / +28 / +18 / +1 us) and
+/// lower engine-side read latency (+13 / +25 / +13, +12 / +21 / +4 / +2 % OFF).
+/// fio's own read mean moved less (5 of 7 pairs better, ~2 %): part of the
+/// saved wait re-queues on the kernel / fio side.
+static READ_RECHECK_GEN: AtomicBool = AtomicBool::new(true);
+
+pub fn read_recheck_gen_enabled() -> bool {
+    READ_RECHECK_GEN.load(Ordering::Relaxed)
+}
+
+pub fn set_read_recheck_gen_enabled(enabled: bool) {
+    READ_RECHECK_GEN.store(enabled, Ordering::Relaxed);
+}
+
+/// Per-thread-slot `(skipped, rechecked)` counts of host reads that pinned
+/// LV3 blocks — the knob's self-proof. Slots so the count is not one more
+/// line every io worker writes on every read.
+#[repr(align(64))]
+struct RecheckSlot {
+    skipped: AtomicU64,
+    rechecked: AtomicU64,
+}
+
+const RECHECK_SLOTS: usize = 64;
+static RECHECK_COUNTS: [RecheckSlot; RECHECK_SLOTS] = [const {
+    RecheckSlot {
+        skipped: AtomicU64::new(0),
+        rechecked: AtomicU64::new(0),
+    }
+}; RECHECK_SLOTS];
+
+thread_local! {
+    static RECHECK_SLOT: usize = {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed) % RECHECK_SLOTS
+    };
+}
+
+fn note_recheck(skipped: bool) {
+    let slot = &RECHECK_COUNTS[RECHECK_SLOT.with(|s| *s)];
+    if skipped {
+        slot.skipped.fetch_add(1, Ordering::Relaxed);
+    } else {
+        slot.rechecked.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Since process start: `(skipped, rechecked)` post-pin re-checks.
+pub fn read_recheck_stats() -> (u64, u64) {
+    RECHECK_COUNTS.iter().fold((0, 0), |(s, r), slot| {
+        (
+            s + slot.skipped.load(Ordering::Relaxed),
+            r + slot.rechecked.load(Ordering::Relaxed),
+        )
+    })
+}
+
 /// Held for its drop only.
 #[allow(dead_code)]
 enum BlockGuard<'a> {
@@ -831,7 +905,7 @@ impl ZoneManager {
             return Ok(ReadBatchOutcome::Complete);
         }
 
-        let hazards = self.allocator.as_ref().map(|allocator| allocator.hazards());
+        let hazards = self.allocator.as_deref().map(SpaceAllocator::hazards_ref);
         let lookup_ord = if hazards.is_some() {
             match vol_ord {
                 Some(ord) => Some(ord),
@@ -854,6 +928,14 @@ impl ZoneManager {
         let pass2_start = Instant::now();
         #[cfg(any(test, feature = "diagnostic-metrics"))]
         let meta_query_ns;
+        // Sampled BEFORE the lookup whose mappings get pinned — see
+        // READ_RECHECK_GEN for why only the multi_get lookup qualifies.
+        let free_gen_before = match hazards {
+            Some(hazards) if count < RANGE_META_LOOKUP_MIN_LBAS && read_recheck_gen_enabled() => {
+                Some(hazards.read_generation())
+            }
+            _ => None,
+        };
         if count >= RANGE_META_LOOKUP_MIN_LBAS {
             for &slot in &pending_slots {
                 let slot = slot as usize;
@@ -984,34 +1066,57 @@ impl ZoneManager {
             return Ok(ReadBatchOutcome::Complete);
         }
 
-        let pinned_units = if let (Some(hazards), Some(ord)) = (hazards.as_ref(), lookup_ord) {
+        // `hazard-batch`: ONE guard pins the whole read; held to the end of
+        // this call, i.e. past every LV3 read below.
+        let mut _read_hazard_guard: Option<PbaHazardGuard> = None;
+        let pinned_units = if let (Some(hazards), Some(ord)) = (hazards, lookup_ord) {
             // Pin every PBA first, then re-check every mapping in ONE batched
             // lookup: each pin still happens before its own re-check, which is
             // all the hazard protocol needs. A point get per LBA paid metadb's
             // epoch pin, volume lookup, read-view acquire and a tree walk each
             // time; the batch pays them once and walks a contiguous read's
             // leaf once.
-            let mut guards = Vec::with_capacity(mapped_units.len());
-            let mut lbas = Vec::with_capacity(mapped_units.len());
-            for (slot, mapping) in &mapped_units {
-                guards.push(hazards.pin_many(mapping.physical_pbas(BLOCK_SIZE)));
-                lbas.push(start_lba.0 + *slot as u64);
+            let mut guards = Vec::new();
+            if crate::space::hazard::hazard_batch_enabled() {
+                _read_hazard_guard = Some(
+                    hazards.pin_batch(
+                        mapped_units
+                            .iter()
+                            .flat_map(|(_, mapping)| mapping.physical_pbas(BLOCK_SIZE)),
+                    ),
+                );
+            } else {
+                guards.reserve(mapped_units.len());
+                for (_, mapping) in &mapped_units {
+                    guards.push(hazards.pin_many(mapping.physical_pbas(BLOCK_SIZE)));
+                }
             }
-            let current = self.meta.multi_get_mappings_raw_ord(ord, &lbas)?;
-            if current
-                .iter()
-                .zip(&mapped_units)
-                .any(|(now, (_, mapping))| now.as_ref() != Some(mapping))
-            {
-                return Ok(ReadBatchOutcome::Retry(ord));
+            let skip_recheck =
+                free_gen_before.is_some_and(|before| before == hazards.read_generation());
+            if free_gen_before.is_some() {
+                note_recheck(skip_recheck);
             }
+            if !skip_recheck {
+                let lbas: Vec<u64> = mapped_units
+                    .iter()
+                    .map(|(slot, _)| start_lba.0 + *slot as u64)
+                    .collect();
+                let current = self.meta.multi_get_mappings_raw_ord(ord, &lbas)?;
+                if current
+                    .iter()
+                    .zip(&mapped_units)
+                    .any(|(now, (_, mapping))| now.as_ref() != Some(mapping))
+                {
+                    return Ok(ReadBatchOutcome::Retry(ord));
+                }
+            }
+            let mut guards = guards.into_iter();
             mapped_units
                 .into_iter()
-                .zip(guards)
-                .map(|((slot, mapping), guard)| PinnedMapping {
+                .map(|(slot, mapping)| PinnedMapping {
                     slot,
                     mapping,
-                    hazard_guard: Some(guard),
+                    hazard_guard: guards.next(),
                 })
                 .collect::<Vec<_>>()
         } else {
