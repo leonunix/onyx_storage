@@ -1540,10 +1540,14 @@ impl ServiceController {
                         );
                     }
                     let s = onyx_metadb::leaf_unit_stats();
+                    // `seq_clamps`: live L2P seqs raised to a saturated leaf
+                    // base (a leaf's live seqs spanning >= 2^32; metadb
+                    // `leaf_compact::saturating_seq_base`).
                     let msg = format!(
-                        "in_place={} compactions={}\n{}\nok\n",
+                        "in_place={} compactions={} seq_clamps={}\n{}\nok\n",
                         s.in_place_reuses,
                         s.compactions,
+                        s.seq_clamps,
                         if s.reuse_enabled { "on" } else { "off" }
                     );
                     let _ = stream.write_all(msg.as_bytes());
