@@ -1284,6 +1284,107 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Idle ublk io workers park on their group's cascade parker
+                // (`on`) or inside the crossbeam channel (`off`). The reply's
+                // `parks` moves only under `on`; `sender_wakes` vs
+                // `worker_wakes` says who paid for the wakes.
+                "io-cascade-wake" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::frontend::ublk::set_io_cascade_wake_enabled(true);
+                                tracing::info!("ublk io workers: cascade wake");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::frontend::ublk::set_io_cascade_wake_enabled(false);
+                                tracing::info!("ublk io workers: channel wake");
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: io-cascade-wake [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (sender_wakes, worker_wakes, parks) =
+                        crate::worker_queue::cascade_stats();
+                    let msg = format!(
+                        "sender_wakes={sender_wakes} worker_wakes={worker_wakes} parks={parks}\n{}\nok\n",
+                        if crate::frontend::ublk::io_cascade_wake_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // The shared io worker pool served at its spawned width
+                // (`ublk.io_workers_wide`, `on`) or at `io_workers` (`off`). The
+                // reply's `wide` count moves only under `on`.
+                "io-workers-wide" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::frontend::ublk::set_io_workers_wide_enabled(true);
+                                tracing::info!("ublk io workers: spawned width");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::frontend::ublk::set_io_workers_wide_enabled(false);
+                                tracing::info!("ublk io workers: io_workers width");
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: io-workers-wide [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (routed, wide) = crate::frontend::ublk::io_workers_wide_stats();
+                    let msg = format!(
+                        "routed={routed} wide={wide}\n{}\nok\n",
+                        if crate::frontend::ublk::io_workers_wide_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // Non-READ ublk requests on the separate write pool (`on`) or
+                // the shared io worker pool (`off`). The reply's `write_pool`
+                // count moves only under `on`.
+                "io-write-pool" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::frontend::ublk::set_io_write_pool_enabled(true);
+                                tracing::info!("ublk writes: separate write pool");
+                            }
+                            "off" | "false" | "0" => {
+                                crate::frontend::ublk::set_io_write_pool_enabled(false);
+                                tracing::info!("ublk writes: shared io worker pool");
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"error: usage: io-write-pool [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (routed, write_pool) = crate::frontend::ublk::io_write_pool_stats();
+                    let msg = format!(
+                        "routed={routed} write_pool={write_pool}\n{}\nok\n",
+                        if crate::frontend::ublk::io_write_pool_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Whole-block appends' block stripes: `block-write-lock off`
                 // takes none (⛔ aligned-only loads: `partial` must not move),
                 // `block-write-lock-shared on` takes them shared. The reply's

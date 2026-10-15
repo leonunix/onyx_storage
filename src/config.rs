@@ -2328,6 +2328,17 @@ pub struct UblkConfig {
     /// per queue, matching pre-existing behavior exactly.
     #[serde(default)]
     pub durability_dispatchers: usize,
+    /// Size of the separate WRITE pool when `shared_io_workers` is set.
+    /// 0 = 8. The pool always exists in shared mode; the runtime switch
+    /// `io-write-pool` decides whether writes use it or the shared pool
+    /// (`frontend::ublk::IO_WRITE_POOL`).
+    #[serde(default)]
+    pub write_io_workers: usize,
+    /// Spawned size of the shared pool when larger than `io_workers`: the
+    /// extra workers sit parked until the runtime switch `io-workers-wide`
+    /// routes to them (`frontend::ublk::IO_WORKERS_WIDE`). 0 = no extra.
+    #[serde(default)]
+    pub io_workers_wide: usize,
 }
 
 impl Default for UblkConfig {
@@ -2340,6 +2351,8 @@ impl Default for UblkConfig {
             shared_io_workers: default_shared_io_workers(),
             io_workers: 0,
             durability_dispatchers: 0,
+            write_io_workers: 0,
+            io_workers_wide: 0,
         }
     }
 }

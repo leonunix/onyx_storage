@@ -326,6 +326,28 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip the separate ublk write pool: every non-READ request
+    /// goes to `ublk.write_io_workers` threads of its own instead of the
+    /// shared io worker pool, so a read never queues behind a write.
+    /// Default `off`.
+    IoWritePool {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or flip the width the shared ublk io worker pool serves at: all
+    /// `ublk.io_workers_wide` workers it was spawned with (`on`) or the first
+    /// `io_workers` of them (`off`, default).
+    IoWorkersWide {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or flip cascade wakes for the ublk io workers: an idle worker parks
+    /// on its group's parker and the worker that takes an item wakes the next,
+    /// instead of every queue-thread send waking a parked worker. Default `off`.
+    IoCascadeWake {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip the block stripes whole-block appends take (the lock that
     /// keeps them out of a partial write's read-modify-write). Default `on`;
     /// `off` takes none — ⛔ only valid while no partial write runs.
@@ -1844,6 +1866,57 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("io-worker-jsq {s}"),
                 None => "io-worker-jsq".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::IoCascadeWake { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "io-cascade-wake talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("io-cascade-wake {s}"),
+                None => "io-cascade-wake".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::IoWorkersWide { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "io-workers-wide talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("io-workers-wide {s}"),
+                None => "io-workers-wide".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::IoWritePool { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "io-write-pool talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("io-write-pool {s}"),
+                None => "io-write-pool".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

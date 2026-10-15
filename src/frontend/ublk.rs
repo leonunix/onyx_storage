@@ -121,14 +121,126 @@ pub fn io_worker_jsq_stats() -> (u64, u64) {
     )
 }
 
+/// Runtime switch `io-write-pool`: every request that is not a READ goes to a
+/// separate pool of `ublk.write_io_workers` threads (`ublk-io-wr-<i>`) instead
+/// of the shared io worker pool, so a host read never queues behind a write.
+/// Off = one pool for both, as before. The write pool exists either way (shared
+/// mode only), so the switch can flip on a live device.
+///
+/// Why: a WRITE runs on its io worker until its LV2 append is reserved, and a
+/// full shard ring parks it there (`reserve_append`, ring-space wait) — while
+/// reads queue FIFO behind it in the same groups. nvme-box 2026-10-15 (QD256
+/// randrw 70/30): ring-space waits held 0.7-3.8 of the 32 workers on average,
+/// 4.3-8.8 once the foreground ran SCHED_RR (`tools/fg_sched.py`) and the
+/// drain got less CPU; write throttle and stage-window waits were 0. The
+/// separate pool also bounds how many appenders can park on a full ring.
+static IO_WRITE_POOL: AtomicBool = AtomicBool::new(false);
+/// Requests sent to the write pool.
+static WRITE_POOL_ROUTED: AtomicU64 = AtomicU64::new(0);
+
+const DEFAULT_WRITE_IO_WORKERS: usize = 8;
+
+pub fn io_write_pool_enabled() -> bool {
+    IO_WRITE_POOL.load(Ordering::Relaxed)
+}
+
+pub fn set_io_write_pool_enabled(enabled: bool) {
+    IO_WRITE_POOL.store(enabled, Ordering::Relaxed);
+}
+
+/// `(routed, write_pool)` since start — the switch's self-proof: `write_pool`
+/// moves only under `on`.
+pub fn io_write_pool_stats() -> (u64, u64) {
+    (
+        IO_ROUTED.load(Ordering::Relaxed),
+        WRITE_POOL_ROUTED.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether a request of `op` belongs on the write pool.
+fn routes_to_write_pool(op: u32, enabled: bool) -> bool {
+    enabled && op != sys::UBLK_IO_OP_READ
+}
+
+/// Runtime switch `io-workers-wide`: the shared io worker pool serves with all
+/// `ublk.io_workers_wide` workers it was spawned with instead of the first
+/// `io_workers` of them (rounded up to whole groups of
+/// `worker_queue::MAX_RECEIVERS_PER_CHANNEL`). Off = `io_workers`, as before.
+///
+/// Why: the pool's 32 workers run ~90 % busy at QD256 and a read waits for one
+/// longer than it is served (2026-10-15: rd qwait 1.1 ms, worker 0.46 ms at
+/// j32d8). X stayed at ~77k IOPS whatever was freed outside the pool — client
+/// threads, a third ublk queue thread, SCHED_RR for the foreground, or 8 fewer
+/// engine CPUs — which is what a pool whose capacity is workers / service time
+/// would do. `io_workers = 32` was set as a floor before read-inline and user
+/// copy moved LV3 reads and data copies onto the worker.
+static IO_WORKERS_WIDE: AtomicBool = AtomicBool::new(false);
+/// Requests the shared pool routed past its `io_workers` groups (switch on).
+static WIDE_ROUTED: AtomicU64 = AtomicU64::new(0);
+
+pub fn io_workers_wide_enabled() -> bool {
+    IO_WORKERS_WIDE.load(Ordering::Relaxed)
+}
+
+pub fn set_io_workers_wide_enabled(enabled: bool) {
+    IO_WORKERS_WIDE.store(enabled, Ordering::Relaxed);
+}
+
+/// `(routed, wide)` since start — the switch's self-proof: `wide` moves only
+/// under `on`, and only on a pool spawned wider than `io_workers`.
+pub fn io_workers_wide_stats() -> (u64, u64) {
+    (
+        IO_ROUTED.load(Ordering::Relaxed),
+        WIDE_ROUTED.load(Ordering::Relaxed),
+    )
+}
+
+/// Runtime switch `io-cascade-wake`: an idle ublk io worker parks on its
+/// group's `worker_queue::GroupParker` instead of inside the crossbeam
+/// channel, so the queue thread's send stops paying a futex wake (and the
+/// scheduler's idle-CPU search) per request. A queue thread wakes at most one
+/// worker per group while no wake is in flight; a worker that takes an item
+/// wakes as many more as the backlog behind it needs
+/// (`LoadTicket::recv_cascade`). Off = crossbeam's own receive, as before.
+///
+/// Why: with `io-workers-wide` the pool has idle workers, and nvme-box
+/// 2026-10-15 measured the two busy queue threads spending ~20 % of their
+/// cycles waking them (perf, `/root/perfrun/qperf`), saturating at 0.79 CPU
+/// each and cutting IOPS 3-9 % although a read's queue wait fell 50-88 %.
+static IO_CASCADE_WAKE: AtomicBool = AtomicBool::new(false);
+
+pub fn io_cascade_wake_enabled() -> bool {
+    IO_CASCADE_WAKE.load(Ordering::Relaxed)
+}
+
+pub fn set_io_cascade_wake_enabled(enabled: bool) {
+    IO_CASCADE_WAKE.store(enabled, Ordering::Relaxed);
+}
+
+/// The groups a pool routes over: `base` normally, `total` when widened.
+fn active_groups(base: usize, total: usize, wide: bool) -> usize {
+    if wide {
+        total
+    } else {
+        base.min(total)
+    }
+}
+
+/// Route `item` within the first `active` groups of `queue`; a pick at or past
+/// `base` counts as a widened route.
 fn route_io(
     queue: &WorkerQueue<QueuedIo>,
     item: QueuedIo,
+    active: usize,
+    base: usize,
 ) -> Result<(), crossbeam_channel::SendError<QueuedIo>> {
-    let redirected = queue.send_routed(item, io_worker_jsq_enabled())?;
+    let (group, redirected) = queue.send_routed_in(item, io_worker_jsq_enabled(), active)?;
     IO_ROUTED.fetch_add(1, Ordering::Relaxed);
     if redirected {
         JSQ_REDIRECTS.fetch_add(1, Ordering::Relaxed);
+    }
+    if group >= base {
+        WIDE_ROUTED.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -653,7 +765,11 @@ fn spawn_io_workers(
                         affinity_base + worker_idx,
                     );
                     let mut buf = WorkerBuf::default();
-                    while let Ok(req) = crate::wait::io_recv(&rx) {
+                    while let Ok(req) = if io_cascade_wake_enabled() {
+                        ticket.recv_cascade(&rx)
+                    } else {
+                        crate::wait::io_recv(&rx)
+                    } {
                         let sinks = req.sinks.clone();
                         let tx = &sinks.completion_tx;
                         let durable_tx = &sinks.durability_tx;
@@ -1117,12 +1233,17 @@ impl OnyxUblkTarget {
         // the difference is purely *reachability*: see UblkConfig docs for the
         // measured skew that makes private pools bound concurrency at 3-4
         // queues' worth of threads.
+        let shared_total = if self.config.io_workers > 0 {
+            self.config.io_workers
+        } else {
+            queue_workers * nr_queues as usize
+        };
+        // Spawned width vs served width of the shared pool (`io-workers-wide`).
+        let shared_spawned = self.config.io_workers_wide.max(shared_total);
+        let shared_base_groups = group_sizes(shared_total).len();
+        let shared_total_groups = group_sizes(shared_spawned).len();
         let shared_pool = if self.config.shared_io_workers {
-            let total = if self.config.io_workers > 0 {
-                self.config.io_workers
-            } else {
-                queue_workers * nr_queues as usize
-            };
+            let total = shared_spawned;
             let (queue, receivers) = WorkerQueue::<QueuedIo>::build_load_aware(total, None);
             let groups = queue.groups();
             let handles = spawn_io_workers(
@@ -1133,7 +1254,9 @@ impl OnyxUblkTarget {
             );
             tracing::info!(
                 workers = total,
+                serving = shared_total,
                 groups,
+                serving_groups = shared_base_groups,
                 receivers_per_group = crate::worker_queue::MAX_RECEIVERS_PER_CHANNEL,
                 nr_queues,
                 "ublk shared io worker pool started (every queue served by every worker)"
@@ -1143,6 +1266,34 @@ impl OnyxUblkTarget {
             None
         };
         let shared_tx = shared_pool.as_ref().map(|(queue, _)| queue.clone());
+
+        // The write pool (shared mode only); `io-write-pool` decides per request
+        // whether a non-READ goes here or to the shared pool above.
+        let write_pool = if self.config.shared_io_workers {
+            let total = if self.config.write_io_workers > 0 {
+                self.config.write_io_workers
+            } else {
+                DEFAULT_WRITE_IO_WORKERS
+            };
+            let (queue, receivers) = WorkerQueue::<QueuedIo>::build_load_aware(total, None);
+            let groups = queue.groups();
+            let handles = spawn_io_workers(
+                "ublk-io-wr-".to_string(),
+                shared_total,
+                worker_ctx.clone(),
+                receivers,
+            );
+            tracing::info!(
+                workers = total,
+                groups,
+                enabled = io_write_pool_enabled(),
+                "ublk write pool started (non-READ requests when io-write-pool is on)"
+            );
+            Some((Arc::new(queue), handles))
+        } else {
+            None
+        };
+        let write_tx = write_pool.as_ref().map(|(queue, _)| queue.clone());
 
         // Same shared-vs-private split as the IO worker pool above, for the
         // durability dispatcher: see UblkConfig::durability_dispatchers.
@@ -1240,6 +1391,8 @@ impl OnyxUblkTarget {
                 (None, Some(queue)) => queue.clone(),
                 (None, None) => unreachable!("one of the two pools is always present"),
             };
+            let write_submit_tx = write_tx.clone();
+            let serves_shared_pool = private_tx.is_none();
             let sinks_for_io = sinks.clone();
             let io_handler = move |q: &UblkQueue, tag: u16, _io: &UblkIOCtx| {
                 if !queue_thread_bound.get() {
@@ -1328,7 +1481,26 @@ impl OnyxUblkTarget {
                     queued_at,
                     sinks: sinks_for_io.clone(),
                 };
-                if route_io(&submit_tx, queued).is_err() {
+                // (queue, groups to route over, groups at or past which a route
+                // counts as widened). Only the shared pool is ever served
+                // narrower than it was spawned.
+                let (target, active, base) = match write_submit_tx.as_ref() {
+                    Some(write_queue) if routes_to_write_pool(op, io_write_pool_enabled()) => {
+                        WRITE_POOL_ROUTED.fetch_add(1, Ordering::Relaxed);
+                        (write_queue, usize::MAX, usize::MAX)
+                    }
+                    _ if serves_shared_pool => (
+                        &submit_tx,
+                        active_groups(
+                            shared_base_groups,
+                            shared_total_groups,
+                            io_workers_wide_enabled(),
+                        ),
+                        shared_base_groups,
+                    ),
+                    _ => (&submit_tx, usize::MAX, usize::MAX),
+                };
+                if route_io(target, queued, active, base).is_err() {
                     tracing::warn!(qid, tag, "ublk queue workers stopped");
                     if let Err(err) = q.complete_io_cmd_unified(
                         tag,
@@ -1394,7 +1566,8 @@ impl OnyxUblkTarget {
 
         // Every queue handler is finished, so the last request senders are gone
         // with the handler closure; draining the shared pools now is bounded.
-        if let Some((tx, handles)) = shared_pool {
+        for pool in [shared_pool, write_pool].into_iter().flatten() {
+            let (tx, handles) = pool;
             drop(tx);
             for handle in handles {
                 let _ = handle.join();
@@ -1440,6 +1613,39 @@ mod tests {
             cdev_fd: -1,
         });
         (sinks, completion_rx, handles)
+    }
+
+    /// `io-write-pool` moves everything but READs, and nothing while off: a
+    /// read must never land behind a write in the write pool.
+    #[test]
+    fn write_pool_takes_every_non_read_and_only_when_on() {
+        for op in [
+            sys::UBLK_IO_OP_WRITE,
+            sys::UBLK_IO_OP_FLUSH,
+            sys::UBLK_IO_OP_DISCARD,
+            sys::UBLK_IO_OP_WRITE_ZEROES,
+        ] {
+            assert!(routes_to_write_pool(op, true), "op {op} with the switch on");
+            assert!(!routes_to_write_pool(op, false), "op {op} with the switch off");
+        }
+        assert!(!routes_to_write_pool(sys::UBLK_IO_OP_READ, true));
+        assert!(!routes_to_write_pool(sys::UBLK_IO_OP_READ, false));
+    }
+
+    /// `io-workers-wide` serves the spawned width only when on, and never
+    /// narrows a pool spawned no wider than `io_workers`.
+    #[test]
+    fn wide_switch_picks_the_served_groups() {
+        assert_eq!(active_groups(4, 8, false), 4);
+        assert_eq!(active_groups(4, 8, true), 8);
+        assert_eq!(active_groups(4, 4, true), 4);
+        assert_eq!(active_groups(4, 4, false), 4);
+        assert_eq!(
+            group_sizes(32).len(),
+            4,
+            "the default pool must stay 4 groups of 8"
+        );
+        assert_eq!(group_sizes(64)[..4], [8, 8, 8, 8], "widened pool keeps the base groups whole");
     }
 
     /// The user-copy helpers address `(qid, tag, offset)` the way

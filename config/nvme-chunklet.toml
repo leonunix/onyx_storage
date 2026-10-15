@@ -476,6 +476,12 @@ shared_io_workers = true
 # drain speeding up. Wanting it smaller means making the worker stop blocking
 # (async completion), not picking a smaller number.
 io_workers = 32
+# Spawned width for the `io-workers-wide` runtime switch: 64 workers exist, the
+# first 32 (4 groups) serve until the switch routes to all 8 groups. Off = the
+# 32 above, exactly. 2026-10-15: X held at ~77k IOPS whatever was freed outside
+# this pool (client, ublk queue threads, SCHED_RR, 36..48 engine CPUs) while a
+# read waited 1.1 ms for a worker that served it in 0.46 ms.
+io_workers_wide = 64
 
 [flush]
 # ── Shared stage pools: one pool per stage instead of one per buffer shard ──
