@@ -6,10 +6,11 @@
 //! happens to default to.  See [`MAX_RECEIVERS_PER_CHANNEL`] for why the bound
 //! exists and what it cost when it did not.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, SendError, Sender, TrySendError};
+use crossbeam_channel::{Receiver, RecvError, SendError, Sender, TryRecvError, TrySendError};
 
 /// Receivers allowed to park on ONE crossbeam channel.
 ///
@@ -92,6 +93,128 @@ pub struct WorkerQueue<T> {
     /// Items sent to each group and not yet [`LoadTicket::done`] — queued plus
     /// in service. `Some` only for [`WorkerQueue::build_load_aware`].
     load: Option<Arc<[GroupCount]>>,
+    /// Each group's workers parked by [`LoadTicket::recv_cascade`]; same
+    /// lifetime as `load`.
+    parkers: Option<Arc<[GroupParker]>>,
+}
+
+impl<T> Drop for WorkerQueue<T> {
+    /// The senders are gone with `self`: wake every cascade-parked worker so
+    /// it sees the disconnect now instead of at its park timeout.
+    fn drop(&mut self) {
+        if let Some(parkers) = self.parkers.as_ref() {
+            for parker in parkers.iter() {
+                let _guard = parker.state.lock();
+                parker.cv.notify_all();
+            }
+        }
+    }
+}
+
+/// How long a cascade-parked worker sleeps before re-checking its channel on
+/// its own. A safety net only: every enqueue that finds a sleeper wakes one.
+const CASCADE_PARK_TIMEOUT: Duration = Duration::from_millis(50);
+/// `spin_loop` rounds (~3 µs) a cascade receiver polls an empty channel
+/// before it parks — catches the next item of a burst without a wake.
+const CASCADE_SPINS: u32 = 64;
+
+/// Wakes issued by senders, wakes issued by workers, and parks, across every
+/// cascade queue — the `io-cascade-wake` reply's counters.
+static CASCADE_SENDER_WAKES: AtomicU64 = AtomicU64::new(0);
+static CASCADE_WORKER_WAKES: AtomicU64 = AtomicU64::new(0);
+static CASCADE_PARKS: AtomicU64 = AtomicU64::new(0);
+
+/// `(sender_wakes, worker_wakes, parks)` since start.
+pub fn cascade_stats() -> (u64, u64, u64) {
+    (
+        CASCADE_SENDER_WAKES.load(Ordering::Relaxed),
+        CASCADE_WORKER_WAKES.load(Ordering::Relaxed),
+        CASCADE_PARKS.load(Ordering::Relaxed),
+    )
+}
+
+/// One group's sleeping workers for the cascade receive.
+///
+/// Why it exists: a crossbeam `send` that finds a parked receiver wakes it in
+/// the SENDER's context — the futex wake plus the scheduler's search for an
+/// idle CPU for the wakee. For the ublk io pool the sender is a queue thread,
+/// a serial stage, and a pool with idle workers pays that once per request:
+/// nvme-box 2026-10-15 measured ~20 % of the queue thread's cycles in it with
+/// 64 workers (`select_idle_cpu` / `available_idle_cpu` 9 %, futex / ttwu 4 %,
+/// task_work lock 6 %), enough to saturate the two busy queue threads and cut
+/// IOPS 3-9 %. Here a sender wakes at most ONE worker per group while no wake
+/// is in flight, and every worker that takes an item wakes as many more as
+/// the backlog it leaves behind needs — the cost moves onto the pool.
+#[repr(align(128))]
+#[derive(Default)]
+pub struct GroupParker {
+    state: parking_lot::Mutex<ParkState>,
+    cv: parking_lot::Condvar,
+    /// Lock-free mirror of `state.sleepers` for the enqueue fast path.
+    sleepers_hint: AtomicUsize,
+}
+
+#[derive(Default)]
+struct ParkState {
+    /// Workers waiting on `cv`.
+    sleepers: usize,
+    /// Workers notified that have not run yet.
+    pending: usize,
+}
+
+impl GroupParker {
+    /// Enqueue side, after the item is in the channel: wake one sleeper if
+    /// there is one and no wake is already on its way.
+    fn on_enqueue(&self) {
+        // Pairs with the fence in `park`: either the sender sees the sleeper,
+        // or the sleeper sees the item before it waits.
+        fence(Ordering::SeqCst);
+        if self.sleepers_hint.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut st = self.state.lock();
+        if st.pending == 0 && st.sleepers > 0 && self.cv.notify_one() {
+            st.pending += 1;
+            CASCADE_SENDER_WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Dequeue side: `backlog` items are still queued; wake enough sleepers
+    /// for them, net of wakes already on their way.
+    fn on_dequeue(&self, backlog: usize) {
+        if backlog == 0 || self.sleepers_hint.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut st = self.state.lock();
+        let want = backlog
+            .saturating_sub(st.pending)
+            .min(st.sleepers.saturating_sub(st.pending));
+        for _ in 0..want {
+            if !self.cv.notify_one() {
+                break;
+            }
+            st.pending += 1;
+            CASCADE_WORKER_WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Sleep until woken, the timeout, or `rx` turning out non-empty after
+    /// registering as a sleeper.
+    fn park<T>(&self, rx: &Receiver<T>) {
+        let mut st = self.state.lock();
+        st.sleepers += 1;
+        self.sleepers_hint.store(st.sleepers, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        if rx.is_empty() {
+            CASCADE_PARKS.fetch_add(1, Ordering::Relaxed);
+            let woken = !self.cv.wait_for(&mut st, CASCADE_PARK_TIMEOUT).timed_out();
+            if woken {
+                st.pending = st.pending.saturating_sub(1);
+            }
+        }
+        st.sleepers -= 1;
+        self.sleepers_hint.store(st.sleepers, Ordering::Relaxed);
+    }
 }
 
 /// One group's outstanding-item count, on its own cache line: the producers
@@ -106,12 +229,40 @@ pub struct GroupCount(AtomicUsize);
 #[derive(Clone)]
 pub struct LoadTicket {
     load: Arc<[GroupCount]>,
+    parkers: Arc<[GroupParker]>,
     group: usize,
 }
 
 impl LoadTicket {
     pub fn done(&self) {
         self.load[self.group].0.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Receive on this worker's group channel without parking INSIDE the
+    /// channel: poll, spin briefly, then park on the group's [`GroupParker`].
+    /// Taking an item wakes sleepers for whatever backlog is left. Use it for
+    /// every receive of a worker, or mix freely with `rx.recv()` — an enqueue
+    /// wakes both kinds of sleeper.
+    pub fn recv_cascade<T>(&self, rx: &Receiver<T>) -> Result<T, RecvError> {
+        let parker = &self.parkers[self.group];
+        loop {
+            match rx.try_recv() {
+                Ok(item) => {
+                    parker.on_dequeue(rx.len());
+                    return Ok(item);
+                }
+                Err(TryRecvError::Disconnected) => return Err(RecvError),
+                Err(TryRecvError::Empty) => {}
+            }
+            let mut spins = 0;
+            while spins < CASCADE_SPINS && rx.is_empty() {
+                std::hint::spin_loop();
+                spins += 1;
+            }
+            if spins == CASCADE_SPINS {
+                parker.park(rx);
+            }
+        }
     }
 }
 
@@ -142,6 +293,7 @@ impl<T> WorkerQueue<T> {
                 groups,
                 rotor: AtomicUsize::new(0),
                 load: None,
+                parkers: None,
             },
             receivers,
         )
@@ -164,6 +316,9 @@ impl<T> WorkerQueue<T> {
         let load: Arc<[GroupCount]> = (0..queue.groups.len())
             .map(|_| GroupCount::default())
             .collect();
+        let parkers: Arc<[GroupParker]> = (0..queue.groups.len())
+            .map(|_| GroupParker::default())
+            .collect();
         let sizes = group_sizes(workers);
         let tickets = sizes
             .iter()
@@ -171,10 +326,12 @@ impl<T> WorkerQueue<T> {
             .flat_map(|(group, &size)| std::iter::repeat_n(group, size))
             .map(|group| LoadTicket {
                 load: load.clone(),
+                parkers: parkers.clone(),
                 group,
             });
         let paired = receivers.into_iter().zip(tickets).collect();
         queue.load = Some(load);
+        queue.parkers = Some(parkers);
         (queue, paired)
     }
 
@@ -185,10 +342,24 @@ impl<T> WorkerQueue<T> {
     /// flipped at runtime without skewing the counts. Returns whether the
     /// least-loaded pick differed from the rotor's.
     pub fn send_routed(&self, item: T, least_loaded: bool) -> Result<bool, SendError<T>> {
+        self.send_routed_in(item, least_loaded, self.groups.len())
+            .map(|(_, redirected)| redirected)
+    }
+
+    /// [`Self::send_routed`] over the first `active` groups only (clamped to
+    /// `1..=groups`), returning `(group, redirected)`. The groups past `active`
+    /// get nothing, so their workers stay parked: a pool can be spawned wider
+    /// than it serves and widened at runtime without touching a channel.
+    pub fn send_routed_in(
+        &self,
+        item: T,
+        least_loaded: bool,
+        active: usize,
+    ) -> Result<(usize, bool), SendError<T>> {
         let Some(load) = self.load.as_ref() else {
-            return self.send(item).map(|()| false);
+            return self.send(item).map(|()| (0, false));
         };
-        let groups = self.groups.len();
+        let groups = active.clamp(1, self.groups.len());
         let start = self.rotor.fetch_add(1, Ordering::Relaxed) % groups;
         let mut pick = start;
         if least_loaded {
@@ -207,7 +378,10 @@ impl<T> WorkerQueue<T> {
             let group = (pick + offset) % groups;
             load[group].0.fetch_add(1, Ordering::Relaxed);
             match self.groups[group].try_send(item) {
-                Ok(()) => return Ok(pick != start),
+                Ok(()) => {
+                    self.wake_group(group);
+                    return Ok((group, pick != start));
+                }
                 Err(TrySendError::Full(returned)) => item = returned,
                 Err(TrySendError::Disconnected(returned)) => {
                     load[group].0.fetch_sub(1, Ordering::Relaxed);
@@ -219,10 +393,20 @@ impl<T> WorkerQueue<T> {
         load[pick].0.fetch_add(1, Ordering::Relaxed);
         self.groups[pick]
             .send(item)
-            .map(|()| pick != start)
+            .map(|()| {
+                self.wake_group(pick);
+                (pick, pick != start)
+            })
             .inspect_err(|_| {
                 load[pick].0.fetch_sub(1, Ordering::Relaxed);
             })
+    }
+
+    /// A cascade-parked worker of `group` may be asleep on an item just sent.
+    fn wake_group(&self, group: usize) {
+        if let Some(parkers) = self.parkers.as_ref() {
+            parkers[group].on_enqueue();
+        }
     }
 
     /// Outstanding items per group (load-aware queues; empty otherwise).
@@ -382,6 +566,152 @@ mod tests {
         assert_eq!(queue.group_loads(), vec![3, 4]);
         assert_eq!(workers[8].0.try_iter().count(), 4);
         assert_eq!(workers[0].0.try_iter().count(), 3);
+    }
+
+    /// Routing within `active` groups never touches the rest, and widening
+    /// `active` at runtime lets the next items reach them.
+    #[test]
+    fn active_groups_bound_the_routing_and_can_widen() {
+        let (queue, workers) = WorkerQueue::<u32>::build_load_aware(32, None);
+        assert_eq!(queue.groups(), 4);
+        for item in 0..40u32 {
+            let (group, _) = queue.send_routed_in(item, true, 2).unwrap();
+            assert!(group < 2, "item {item} routed to inactive group {group}");
+        }
+        assert_eq!(queue.group_loads()[2..], [0, 0]);
+        assert_eq!(workers[16].0.try_iter().count() + workers[24].0.try_iter().count(), 0);
+        // Widened: least-loaded now prefers the idle groups 2 and 3.
+        let (group, _) = queue.send_routed_in(99, true, 4).unwrap();
+        assert!(group >= 2, "widening must open the idle groups, got {group}");
+        // An `active` past the pool is clamped, never out of bounds.
+        assert!(queue.send_routed_in(100, false, 99).unwrap().0 < 4);
+        assert!(queue.send_routed_in(101, false, 0).unwrap().0 < 4);
+    }
+
+    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Cascade receivers park between bursts and still get every item, and
+    /// leave once the queue (all its senders) is gone.
+    #[test]
+    fn cascade_delivers_every_item_and_exits_on_disconnect() {
+        use std::sync::atomic::AtomicUsize;
+        let (queue, workers) = WorkerQueue::<u32>::build_load_aware(16, None);
+        let got = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = workers
+            .into_iter()
+            .map(|(rx, ticket)| {
+                let got = got.clone();
+                std::thread::spawn(move || {
+                    while ticket.recv_cascade(&rx).is_ok() {
+                        got.fetch_add(1, Ordering::Relaxed);
+                        ticket.done();
+                    }
+                })
+            })
+            .collect();
+        let parkers = queue.parkers.clone().unwrap();
+        for burst in 0..200u32 {
+            for item in 0..100u32 {
+                queue.send_routed(burst * 100 + item, true).unwrap();
+            }
+            if burst % 20 == 0 {
+                // Let the whole pool fall asleep, so the next burst lands on
+                // parked workers only.
+                wait_until("the pool to park", || {
+                    parkers.iter().map(|p| p.sleepers_hint.load(Ordering::Relaxed)).sum::<usize>()
+                        == 16
+                });
+            }
+        }
+        wait_until("every item", || got.load(Ordering::Relaxed) == 20_000);
+        drop(queue);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(got.load(Ordering::Relaxed), 20_000);
+    }
+
+    /// A burst onto a fully parked group must fan out: 8 slow items start in
+    /// parallel, not one after another behind the single worker the sender
+    /// woke.
+    #[test]
+    fn cascade_fans_a_burst_out_over_parked_workers() {
+        let (queue, workers) = WorkerQueue::<std::time::Instant>::build_load_aware(8, None);
+        let (start_tx, start_rx) = crossbeam_channel::unbounded();
+        let handles: Vec<_> = workers
+            .into_iter()
+            .map(|(rx, ticket)| {
+                let start_tx = start_tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(sent) = ticket.recv_cascade(&rx) {
+                        start_tx.send(sent.elapsed()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        ticket.done();
+                    }
+                })
+            })
+            .collect();
+        drop(start_tx);
+        let parker = &queue.parkers.as_ref().unwrap()[0];
+        wait_until("all 8 to park", || parker.sleepers_hint.load(Ordering::Relaxed) == 8);
+        for _ in 0..8 {
+            queue.send_routed(std::time::Instant::now(), false).unwrap();
+        }
+        let started: Vec<_> = (0..8).map(|_| start_rx.recv().unwrap()).collect();
+        let slowest = started.iter().max().unwrap();
+        assert!(
+            *slowest < std::time::Duration::from_millis(40),
+            "the 8th item started {slowest:?} after it was sent — the burst was serialised"
+        );
+        drop(queue);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    /// Workers blocked inside the channel and cascade-parked workers can share
+    /// one group (the runtime switch flips per receive): nothing is lost.
+    #[test]
+    fn cascade_mixes_with_channel_receivers() {
+        use std::sync::atomic::AtomicUsize;
+        let (queue, workers) = WorkerQueue::<u32>::build_load_aware(8, None);
+        let got = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = workers
+            .into_iter()
+            .enumerate()
+            .map(|(i, (rx, ticket))| {
+                let got = got.clone();
+                std::thread::spawn(move || loop {
+                    let item = if i % 2 == 0 {
+                        ticket.recv_cascade(&rx)
+                    } else {
+                        rx.recv()
+                    };
+                    if item.is_err() {
+                        break;
+                    }
+                    got.fetch_add(1, Ordering::Relaxed);
+                    ticket.done();
+                })
+            })
+            .collect();
+        for item in 0..5_000u32 {
+            queue.send_routed(item, true).unwrap();
+            if item % 500 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        wait_until("every item", || got.load(Ordering::Relaxed) == 5_000);
+        drop(queue);
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 
     /// Plain queues route exactly as before and report no loads.
