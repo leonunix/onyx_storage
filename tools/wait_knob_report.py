@@ -71,8 +71,18 @@ WATCH_BY_KNOB = {
     "chunklet-scratch": "ublk-io-worker-",
     # Self-proof is the knob reply (hits/s only under ON).
     "payload-pool": "ublk-io-worker-",
+    # Self-proof is the knob reply (parks/s only under ON).
+    "io-cascade-wake": "ublk-io-worker-",
+    # Self-proof is the knob reply (wide/s only under ON).
+    "io-workers-wide": "ublk-io-worker-",
+    # Self-proof is the knob reply (write_pool/s only under ON).
+    "io-write-pool": "ublk-io-worker-",
     # Pseudo-knob (renice of the background classes); the harness proves it.
     "bg-nice": "ublk-io-worker-",
+    # Pseudo-knobs on the foreground classes' scheduling class; the proof is
+    # the reply (set= vs fg=) and the schedstat table (foreground runqueue).
+    "fg-rt": "ublk-io-worker-",
+    "fg-slice": "ublk-io-worker-",
 }
 
 
@@ -82,7 +92,9 @@ REPLY_PROOF_KNOBS = {"raw-split", "durable-self-arm", "lv3-unlocked-reads",
                      "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel",
                      "metadb-leaf-reuse", "read-direct", "io-worker-jsq",
                      "block-write-lock", "block-write-lock-shared", "metadb-read-batch",
-                     "hazard-batch", "read-recheck-gen", "read-scratch", "chunklet-scratch", "payload-pool", "bg-nice"}
+                     "hazard-batch", "read-recheck-gen", "read-scratch", "chunklet-scratch", "payload-pool", "bg-nice",
+                     "fg-rt", "fg-slice", "io-write-pool",
+                     "io-workers-wide", "io-cascade-wake"}
 
 
 def read_status(path):
@@ -107,6 +119,14 @@ def read_status(path):
                 out[f"split_{op}_{key}"] = int(value)
         elif line.startswith("buffer_physical_fill_pct:"):
             out["ring_fill_pct"] = int(line.split(":")[1])
+        elif line.startswith("front_write_ns:"):
+            m = re.search(r"\bappend_backpressure_wait=(\d+)", line)
+            if m:
+                out["ring_wait_ns"] = int(m.group(1))
+        elif line.startswith("buffer:"):
+            m = re.search(r"\bappends=(\d+)", line)
+            if m:
+                out["appends"] = int(m.group(1))
         elif line.startswith("flush:"):
             for key in ("units", "written_units", "errors"):
                 m = re.search(rf"\b{key}=(\d+)", line)
@@ -286,6 +306,36 @@ def fio_e2e(lat, hist, lo_ms, hi_ms, interval_ms=5000):
     return out
 
 
+def sched_classes(run, seg):
+    """`schedsnap.py` start/end of a segment -> {class: (onCPU thr, runq thr, slices/s)}."""
+    def load(path):
+        out = {}
+        for line in open(path):
+            f = line.split()
+            if len(f) == 5:
+                out[f[0]] = (f[1], int(f[2]), int(f[3]), int(f[4]))
+        return out
+
+    a_path, b_path = os.path.join(run, f"sched.{seg}.start"), os.path.join(run, f"sched.{seg}.end")
+    t0, t1 = read_float(os.path.join(run, f"t.{seg}.start")), read_float(os.path.join(run, f"t.{seg}.end"))
+    if not (os.path.exists(a_path) and os.path.exists(b_path)) or t0 is None or t1 is None:
+        return {}
+    a, b, wall = load(a_path), load(b_path), t1 - t0
+    agg = defaultdict(lambda: [0, 0, 0])
+    for tid, (comm, run_ns, rq_ns, slices) in b.items():
+        if tid in a:
+            g = agg[re.sub(r"[-_]?\d+$", "", comm) or comm]
+            g[0] += run_ns - a[tid][1]
+            g[1] += rq_ns - a[tid][2]
+            g[2] += slices - a[tid][3]
+    return {c: (g[0] / 1e9 / wall, g[1] / 1e9 / wall, g[2] / wall) for c, g in agg.items()}
+
+
+def is_foreground(cls):
+    """`affinity::name_uses_foreground_set`: ublk + LV2 commit-log lanes."""
+    return cls.startswith(("ublk-", "persistent-slot", "ckuring-fg-"))
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -367,6 +417,8 @@ def main():
             "depth_m": end["gc_retired_depth"] / 1e6 if "gc_retired_depth" in end else None,
             "gc_cyc_min": 60 * delta("gc_cycles") / wall,
             "iops": (delta("ops_read") + delta("ops_write")) / wall,
+            "ring_wait_us": delta("ring_wait_ns") / delta("appends") / 1e3 if delta("appends") else None,
+            "sched": sched_classes(run, seg),
             "rd_kib_op": delta("bytes_read") / delta("ops_read") / 1024 if delta("ops_read") else None,
         })
 
@@ -488,6 +540,24 @@ def main():
         return [r[key] for r in rows if r["seg"].startswith(prefix) and r.get(key) is not None]
 
     mean = lambda xs: sum(xs) / len(xs) if xs else None  # noqa: E731
+    # Who waits for a CPU, per segment (thread-seconds per second). Foreground
+    # = ublk + LV2 commit-log lanes. `us/w` = runqueue wait per slice.
+    if any(r["sched"] for r in rows):
+        print(f"\n{'seg':>4} {'knob':>4} {'FG cpu':>7} {'FG runq':>7} {'BG cpu':>7} {'BG runq':>7} "
+              f"{'iow cpu':>7} {'iow runq':>8} {'iow us/w':>8} {'lv2 us/w':>8} {'ring us/ap':>10}")
+        for r in rows:
+            sc = r["sched"]
+            if not sc:
+                continue
+            fg = [sum(v[i] for c, v in sc.items() if is_foreground(c)) for i in range(2)]
+            bg = [sum(v[i] for c, v in sc.items() if not is_foreground(c)) for i in range(2)]
+            per_wait = lambda c: 1e6 * sc[c][1] / sc[c][2] if c in sc and sc[c][2] else None  # noqa: E731
+            iow = sc.get("ublk-io-worker-", (None, None, None))
+            r["fg_runq"], r["bg_runq"], r["iow_us_w"] = fg[1], bg[1], per_wait("ublk-io-worker-")
+            print(f"{r['seg']:>4} {r['knob']:>4} {fg[0]:7.2f} {fg[1]:7.2f} {bg[0]:7.2f} {bg[1]:7.2f} "
+                  f"{fmt(iow[0], '7.2f')} {fmt(iow[1], '8.2f')} {fmt(per_wait('ublk-io-worker-'), '8.1f')} "
+                  f"{fmt(per_wait('persistent-slot'), '8.1f')} {fmt(r['ring_wait_us'], '10.1f')}")
+
     print("\n-- arm means (A = on, B = baseline), with each arm's own spread")
     for key, label, better in (
         ("coal_s", "watched y/s", "lower"),
@@ -508,6 +578,10 @@ def main():
         ("lv3_grp_thr", "LV3 grp thr", "lower"),
         ("lv3_lock_thr", "LV3 lock thr", "lower"),
         ("lv3_ms", "LV3 ms/call", "lower"),
+        ("fg_runq", "FG runq thr", "lower"),
+        ("bg_runq", "BG runq thr", "lower"),
+        ("iow_us_w", "io-wk runq/sl", "lower"),
+        ("ring_wait_us", "ring us/app", "lower"),
     ):
         a, b = arm("A", key), arm("B", key)
         if not a or not b:

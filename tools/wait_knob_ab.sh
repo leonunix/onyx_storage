@@ -161,6 +161,29 @@
 #                      pp3/pp4 e2e inside spread, write worker lower 6/6). Self-proof
 #                      is the knob reply: hits/s moves only under ON (evicted/s = oldest buffers dropped from a full class). Judge as
 #                      read-scratch, plus the flusher classes' allocator time.
+#   io-write-pool      every non-READ ublk request goes to a separate pool of
+#                      `ublk.write_io_workers` threads (`ublk-io-wr-*`, default
+#                      8) instead of the shared io worker pool, so a read never
+#                      queues behind a write parked on a full LV2 ring.
+#                      Default OFF. Self-proof is the knob reply: write_pool/s
+#                      moves only under ON. Judge: the report's ublk split (rd
+#                      qwait first, wr qwait second), then fio read AND write
+#                      e2e latency, then MiB/s.
+#   io-workers-wide    the shared ublk io worker pool serves with all
+#                      `ublk.io_workers_wide` workers it was spawned with
+#                      instead of the first `io_workers` (rounded up to groups
+#                      of 8). Default OFF; needs io_workers_wide > io_workers in
+#                      the config. Self-proof is the knob reply: wide/s moves
+#                      only under ON. Judge: MiB/s (= e2e at fixed QD) and the
+#                      ublk split rd qwait, then fio read/write e2e.
+#   io-cascade-wake    an idle ublk io worker parks on its group's cascade parker
+#                      instead of inside the crossbeam channel; the queue thread
+#                      wakes at most one worker per group while no wake is in
+#                      flight and the worker that takes an item wakes the next
+#                      ones the backlog needs. Default OFF. Self-proof is the
+#                      knob reply: parks/s moves only under ON (sender_wakes vs
+#                      worker_wakes says who paid). Judge: the ublk queue
+#                      threads' CPU (schedstat), MiB/s, rd qwait, fio e2e.
 #   bg-nice            PSEUDO-knob, no engine side (see `bg_nice` below): the
 #                      background thread classes run at nice BG_NICE (default 5)
 #                      instead of 0, so under CPU contention the ublk io workers
@@ -171,6 +194,24 @@
 #                      AND write e2e latency, MiB/s and the ring% / regime table.
 #                      ⛔ 2026-10-09, nice 5, 7 pairs over 2 runs: no effect
 #                      (st3 MiB/s +3..5 % ON, st4 +0.6/−2.4/+1.5/+3.0 % OFF).
+#   fg-rt              PSEUDO-knob, no engine side (`tools/fg_sched.py`): the
+#                      foreground classes (FG_CLASSES: ublk io workers, queue
+#                      threads, durability dispatchers, LV2 commit-log lanes —
+#                      `affinity::name_uses_foreground_set`) run SCHED_RR at
+#                      FG_RT_PRIO (default 1) instead of SCHED_OTHER, so a woken
+#                      foreground thread preempts a background one on another
+#                      CPU instead of queueing behind whatever its own CPU runs.
+#                      Self-proof is the reply: set= equals fg= under ON, 0 under
+#                      OFF; mechanism is the per-segment schedstat
+#                      (`sched.<seg>.*`): foreground runqueue wait collapses
+#                      under ON. ⚠ The background (the drain) loses the CPU the
+#                      foreground gains: judge read AND write e2e latency, MiB/s
+#                      and ring%, and the write worker's ring-space wait.
+#   fg-slice           PSEUDO-knob, same classes: SCHED_OTHER with an EEVDF
+#                      custom slice of FG_SLICE_US (default 100; Linux >= 6.12)
+#                      instead of the 3 ms default, so PREEMPT_SHORT lets a woken
+#                      foreground thread preempt a long-slice one on ITS CPU.
+#                      Self-proof and judge as fg-rt.
 #
 # CPU ledger #2 (2026-10-01) counted 1.17 M sched_yield/s machine-wide (memory
 # `cpu_ledger_2_channel_spin_yield`).
@@ -212,7 +253,7 @@ ATTACH=${ATTACH:-0}
 # with partial resets) — every MiB/s or IOPS comparison between segments far
 # apart in fio time is confounded by it. FIO_EXTRA="" restores the old shape.
 FIO_EXTRA=${FIO_EXTRA---norandommap}
-KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq|block-write-lock|block-write-lock-shared|metadb-read-batch|hazard-batch|read-recheck-gen|read-scratch|chunklet-scratch|payload-pool|bg-nice}
+KNOB=${KNOB:?set KNOB=coalesce-try-recv|lv2-park-first|io-park-first|read-inline|raw-split|durable-self-arm|lv3-unlocked-reads|lane-affine-regions|lv3-exact-locks|reclaim-parallel|metadb-leaf-reuse|read-direct|io-worker-jsq|block-write-lock|block-write-lock-shared|metadb-read-batch|hazard-batch|read-recheck-gen|read-scratch|chunklet-scratch|payload-pool|io-write-pool|io-workers-wide|io-cascade-wake|bg-nice|fg-rt|fg-slice}
 
 mkdir -p "$OUT"
 echo "$MEASURE" >"$OUT/measure"
@@ -308,11 +349,27 @@ bg_nice() {
     if [ "$at" -gt 0 ] && [ "$at" -eq "$total" ]; then echo on; elif [ "$at" -eq 0 ]; then echo off; else echo mixed; fi
 }
 
+# `fg-rt` / `fg-slice`: pseudo-knobs on the foreground classes' scheduling
+# class (`tools/fg_sched.py`, which prints `set=<n> fg=<m>` then on/off/mixed).
+FG_CLASSES='^(ublk-|persistent-slot|ckuring-fg-)'
+fg_sched() {
+    local mode
+    case "$KNOB" in
+        fg-rt) mode="rr:${FG_RT_PRIO:-1}" ;;
+        fg-slice) mode="slice:${FG_SLICE_US:-100}" ;;
+    esac
+    python3 /root/onyx_storage/tools/fg_sched.py "$ENGINE_PID" "$FG_CLASSES" "$mode" ${1:+"$1"}
+}
+
 knob() {
     if [ "$1" = bg-nice ]; then
         bg_nice "${2:-}" | tail -1
         return 0
     fi
+    case "$1" in fg-rt|fg-slice)
+        fg_sched "${2:-}" | tail -1
+        return 0 ;;
+    esac
     local try out err
     err=$(mktemp)
     for try in 1 2 3; do
@@ -365,6 +422,15 @@ for k in $OTHERS; do
 done
 echo "other knobs read back on: $OTHERS (minus $KNOB)" >>"$OUT/plan"
 
+# The knob's full reply (counters, not just on/off) for the report.
+knob_reply() {
+    case "$KNOB" in
+        bg-nice) bg_nice ;;
+        fg-rt|fg-slice) fg_sched ;;
+        *) "$B" -c "$CFG" $KNOB 2>/dev/null ;;
+    esac
+}
+
 NSEG=$(echo "$SEGMENTS" | wc -w)
 RUNTIME=$((BURN + NSEG * (SETTLE + MEASURE + 60) + 300))
 # fio's log timestamps are ms since its start: the report maps segments onto
@@ -411,7 +477,10 @@ for seg in $SEGMENTS; do
     engine_ticks >"$OUT/ticks.$seg.start"
     machine_snapshot >"$OUT/stat.$seg.start"
     "$B" -c "$CFG" status >"$OUT/status.$seg.start" 2>/dev/null
-    if [ "$KNOB" = bg-nice ]; then bg_nice; else "$B" -c "$CFG" $KNOB 2>/dev/null; fi >"$OUT/knobreply.$seg.start"
+    knob_reply >"$OUT/knobreply.$seg.start"
+    # Per-thread schedstat (on-CPU / runqueue ns): the mechanism of any knob
+    # that moves who waits for a CPU. Milliseconds, not the ~27 s of a shell loop.
+    python3 /root/onyx_storage/tools/offcpu/schedsnap.py "$ENGINE_PID" "$OUT/sched.$seg.start"
     # Both perf runs sit inside the status window. Counting, not recording: at
     # ~1 M events/s a `perf record` of the tracepoint is itself the load.
     perf stat -a -x, -e syscalls:sys_enter_sched_yield,syscalls:sys_enter_futex \
@@ -422,7 +491,8 @@ for seg in $SEGMENTS; do
     THRPID=$!
     wait "$STATPID" "$THRPID" 2>/dev/null
     "$B" -c "$CFG" status >"$OUT/status.$seg.end" 2>/dev/null
-    if [ "$KNOB" = bg-nice ]; then bg_nice; else "$B" -c "$CFG" $KNOB 2>/dev/null; fi >"$OUT/knobreply.$seg.end"
+    python3 /root/onyx_storage/tools/offcpu/schedsnap.py "$ENGINE_PID" "$OUT/sched.$seg.end"
+    knob_reply >"$OUT/knobreply.$seg.end"
     machine_snapshot >"$OUT/stat.$seg.end"
     engine_ticks >"$OUT/ticks.$seg.end"
     date +%s.%N >"$OUT/t.$seg.end"
