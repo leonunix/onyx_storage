@@ -1227,7 +1227,12 @@ impl DedupScanner {
             match allocator.retire_one(pba) {
                 Ok(newly) => retired = newly > 0,
                 Err(e) => {
-                    tracing::warn!(pba = pba.0, error = %e, "orphan dedup reclaim: retire_one failed");
+                    tracing::warn!(
+                        pba = pba.0,
+                        error = %e,
+                        trail = crate::space::free_trace::describe_pba(pba).as_deref().unwrap_or("-"),
+                        "orphan dedup reclaim: retire_one failed"
+                    );
                 }
             }
         }
