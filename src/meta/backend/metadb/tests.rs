@@ -1238,7 +1238,6 @@ fn meta_store_exposes_terminal_durable_reclaim() {
 fn offline_audit_config_disables_continuous_mutators() {
     let cfg = MetaConfig {
         dedup_shards: 8,
-        dedup_drainer_enabled: true,
         refcount_drainer_enabled: true,
         l2p_writeback_enabled: true,
         l2p_buffer_enabled: true,
@@ -1258,7 +1257,6 @@ fn offline_audit_config_disables_continuous_mutators() {
     assert_eq!(audit.parallel_l2p_drain_workers, 4);
     assert!(!audit.l2p_checkpoint_pipeline_enabled);
     assert!(!audit.l2p_writeback_enabled);
-    assert!(!audit.dedup_drainer_enabled);
     assert!(!audit.refcount_drainer_enabled);
     assert!(!audit.async_reclaim_enabled);
     assert_eq!(audit.livelist_condense_min_segments, 0);

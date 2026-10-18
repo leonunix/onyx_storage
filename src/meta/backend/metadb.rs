@@ -1730,7 +1730,7 @@ impl MetadbBackend {
     }
 
     pub(crate) fn memory_stats(&self) -> OnyxResult<MetaMemorySnapshot> {
-        Ok(MetaMemorySnapshot::from_metadb(
+        let mut snapshot = MetaMemorySnapshot::from_metadb(
             self.db.last_applied_lsn_best_effort(),
             self.db.high_water(),
             self.db.free_list_len() as u64,
@@ -1738,7 +1738,9 @@ impl MetadbBackend {
             self.db.cache_stats(),
             self.db.metrics_snapshot(),
             self.db.pending_state_best_effort(),
-        ))
+        );
+        snapshot.meta_capacity_pages = self.db.page_capacity().unwrap_or(0);
+        Ok(snapshot)
     }
 
     pub(crate) fn scan_dedup_skipped(
@@ -2539,6 +2541,297 @@ pub fn census_pba_conflicts(
     })
 }
 
+/// Pool-wide refcount-vs-claims audit produced by [`audit_refcounts_vs_claims`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MetaDbRcAudit {
+    pub volumes_scanned: usize,
+    /// Live snapshots. With any, a suppressed decref legitimately keeps rc
+    /// above the live-claim count, so `over` is not evidence of a leak.
+    pub snapshots: usize,
+    pub l2p_entries_scanned: u64,
+    pub dedup_entries_scanned: u64,
+    /// Distinct head PBAs claimed by an L2P entry or a dedup_index entry.
+    pub head_pbas: u64,
+    pub matching: u64,
+    /// rc below the claim count: a reclaim trusting rc frees a live block.
+    pub under: u64,
+    /// rc above the claim count: leaked (never reclaimed) unless snapshots.
+    pub over: u64,
+    pub under_with_dedup: u64,
+    /// `(claims − rc, blocks)` over under-counted head PBAs (key capped at 16).
+    pub under_by: Vec<(u64, u64)>,
+    /// `(rc − claims, blocks)` over over-counted head PBAs (key capped at 16).
+    pub over_by: Vec<(u64, u64)>,
+    /// Under-counted blocks by the NEWEST L2P claim's commit seq, split at the
+    /// caller's boundaries: entry `i` counts seqs in `[b[i-1], b[i])`, the last
+    /// one everything at or above the last boundary; dedup-only blocks (no L2P
+    /// claim) are counted in `under_dedup_only`.
+    pub seq_boundaries: Vec<u64>,
+    pub under_by_seq_bucket: Vec<u64>,
+    pub under_dedup_only: u64,
+    pub under_sample: Vec<MetaDbRcAuditSample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MetaDbRcAuditSample {
+    pub pba: u64,
+    pub rc: u32,
+    pub l2p_claims: u32,
+    pub dedup_claims: u32,
+    pub oldest_seq: u64,
+    pub newest_seq: u64,
+}
+
+/// Offline audit of the refcount ledger against the live claims on it.
+///
+/// Under `rc_authoritative` a block's rc must equal the number of live L2P
+/// entries whose head PBA it is (zero-flag values excepted) plus one per
+/// dedup_index entry on it (`DedupPut` increfs its head; see metadb
+/// `apply_dedup_put_with_rc`). Reclaim then trusts rc alone — Gate 2 is a
+/// consistent rc re-read, not a blockmap scan — so a head PBA whose rc is
+/// BELOW its claims is freed while still referenced once enough of its
+/// sharers are overwritten. That is what this counts.
+///
+/// One `tree ∪ l2p_buffer` scan per volume plus one dedup scan into a
+/// 24-byte record per claim (~1.6 GiB at 68 M claims), then fold-consistent
+/// rc reads in batches of 65,536 head PBAs.
+pub fn audit_refcounts_vs_claims(
+    config: &MetaConfig,
+    meta_backend: Arc<crate::io::block_backend::ChunkletBackend>,
+    seq_boundaries: &[u64],
+    sample_limit: usize,
+) -> OnyxResult<MetaDbRcAudit> {
+    struct Rec {
+        pba: u64,
+        seq: u64,
+        dedup: bool,
+    }
+    struct Head {
+        pba: u64,
+        l2p: u32,
+        dedup: u32,
+        oldest: u64,
+        newest: u64,
+    }
+
+    let db = open_meta_ld_for_offline_audit(config, meta_backend)?;
+    let mut recs: Vec<Rec> = Vec::new();
+    let mut l2p_entries_scanned: u64 = 0;
+    let volumes = db.manifest().volumes;
+    for volume in &volumes {
+        // `scan_l2p_live_consistent` is a SUPERSET walk (tree, then buffer: an
+        // LBA in both is visited twice). Collect the LBAs, then read each
+        // one's current value through the buffer-aware point lookup.
+        let mut lbas: Vec<u64> = Vec::new();
+        db.scan_l2p_live_consistent(volume.ord, |lba, _raw| {
+            lbas.push(lba);
+            Ok(())
+        })?;
+        lbas.sort_unstable();
+        lbas.dedup();
+        for chunk in lbas.chunks(65_536) {
+            for raw in db.multi_get(volume.ord, chunk)?.into_iter().flatten() {
+                l2p_entries_scanned += 1;
+                let value = decode_l2p_value(raw)?;
+                if value.is_zero() {
+                    continue;
+                }
+                let seq = u64::from_be_bytes(
+                    raw.0[L2P_SEQ_OFFSET..L2P_BIRTH_OFFSET]
+                        .try_into()
+                        .expect("MetaDB L2P seq field has fixed length"),
+                );
+                recs.push(Rec {
+                    pba: value.pba.0,
+                    seq,
+                    dedup: false,
+                });
+            }
+        }
+    }
+
+    let mut dedup_entries_scanned: u64 = 0;
+    let mut cursor = onyx_metadb::DedupScanCursor::default();
+    loop {
+        let batch = db.scan_dedup_from(cursor, 4096)?;
+        let empty = batch.entries.is_empty();
+        for (_hash, raw) in batch.entries {
+            dedup_entries_scanned += 1;
+            let value = decode_dedup_value(raw)?.to_blockmap_value();
+            recs.push(Rec {
+                pba: value.pba.0,
+                seq: 0,
+                dedup: true,
+            });
+        }
+        cursor = batch.next;
+        if batch.wrapped || empty {
+            break;
+        }
+    }
+    recs.sort_unstable_by_key(|rec| rec.pba);
+
+    let mut report = MetaDbRcAudit {
+        volumes_scanned: volumes.len(),
+        snapshots: db.snapshots().len(),
+        l2p_entries_scanned,
+        dedup_entries_scanned,
+        head_pbas: 0,
+        matching: 0,
+        under: 0,
+        over: 0,
+        under_with_dedup: 0,
+        under_by: Vec::new(),
+        over_by: Vec::new(),
+        seq_boundaries: seq_boundaries.to_vec(),
+        under_by_seq_bucket: vec![0; seq_boundaries.len() + 1],
+        under_dedup_only: 0,
+        under_sample: Vec::new(),
+    };
+    let mut under_by: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut over_by: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+
+    let mut check = |heads: &mut Vec<Head>, report: &mut MetaDbRcAudit| -> OnyxResult<()> {
+        if heads.is_empty() {
+            return Ok(());
+        }
+        let pbas: Vec<u64> = heads.iter().map(|h| h.pba).collect();
+        let rcs = db.multi_get_refcount_consistent(&pbas)?;
+        for (head, rc) in heads.iter().zip(rcs) {
+            report.head_pbas += 1;
+            let claims = head.l2p + head.dedup;
+            match rc.cmp(&claims) {
+                std::cmp::Ordering::Equal => report.matching += 1,
+                std::cmp::Ordering::Greater => {
+                    report.over += 1;
+                    *over_by.entry(u64::from(rc - claims).min(16)).or_default() += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    report.under += 1;
+                    *under_by.entry(u64::from(claims - rc).min(16)).or_default() += 1;
+                    if head.dedup > 0 {
+                        report.under_with_dedup += 1;
+                    }
+                    if head.l2p == 0 {
+                        report.under_dedup_only += 1;
+                    } else {
+                        let bucket = seq_boundaries.partition_point(|&b| b <= head.newest);
+                        report.under_by_seq_bucket[bucket] += 1;
+                    }
+                    if report.under_sample.len() < sample_limit {
+                        report.under_sample.push(MetaDbRcAuditSample {
+                            pba: head.pba,
+                            rc,
+                            l2p_claims: head.l2p,
+                            dedup_claims: head.dedup,
+                            oldest_seq: head.oldest,
+                            newest_seq: head.newest,
+                        });
+                    }
+                }
+            }
+        }
+        heads.clear();
+        Ok(())
+    };
+
+    let mut heads: Vec<Head> = Vec::with_capacity(65_536);
+    let mut idx = 0usize;
+    while idx < recs.len() {
+        let pba = recs[idx].pba;
+        let mut head = Head {
+            pba,
+            l2p: 0,
+            dedup: 0,
+            oldest: u64::MAX,
+            newest: 0,
+        };
+        while idx < recs.len() && recs[idx].pba == pba {
+            let rec = &recs[idx];
+            if rec.dedup {
+                head.dedup += 1;
+            } else {
+                head.l2p += 1;
+                head.oldest = head.oldest.min(rec.seq);
+                head.newest = head.newest.max(rec.seq);
+            }
+            idx += 1;
+        }
+        if head.l2p == 0 {
+            head.oldest = 0;
+        }
+        heads.push(head);
+        if heads.len() == 65_536 {
+            check(&mut heads, &mut report)?;
+        }
+    }
+    check(&mut heads, &mut report)?;
+    report.under_by = under_by.into_iter().collect();
+    report.over_by = over_by.into_iter().collect();
+    Ok(report)
+}
+
+/// Offline refcount repair: open the meta LD, set every PBA's rc to its claims
+/// (metadb [`onyx_metadb::Db::repair_refcounts`]: one per live L2P mapping under
+/// `rc_authoritative`, one per dedup_index entry), publish it with a checkpoint,
+/// and re-audit. `dry_run` only audits.
+///
+/// The repair checkpoint COW-rewrites every touched refcount page and frees the
+/// superseded ones after its publish — into deferred-free, which the persisted
+/// free bitmap only learns about on a LATER publish. Exiting right after the
+/// repair orphaned them (box 2026-10-16: 245,150 pages), so end with the same
+/// terminal reclaim drain the engine's clean stop runs.
+pub fn repair_refcounts_offline(
+    config: &MetaConfig,
+    meta_backend: Arc<crate::io::block_backend::ChunkletBackend>,
+    dry_run: bool,
+    sample_limit: usize,
+) -> OnyxResult<onyx_metadb::RefcountRepair> {
+    let db = open_meta_ld_for_offline_audit(config, meta_backend)?;
+    let repair = db.repair_refcounts(dry_run, sample_limit)?;
+    if !dry_run {
+        db.drain_deferred_reclaim_durable()?;
+    }
+    Ok(repair)
+}
+
+/// Result of [`rebuild_free_list_offline`]. The bitmap-only and scanned counts
+/// are in metadb's open log ("free list rebuilt from bitmap + full scan").
+#[derive(Debug, Clone, Copy)]
+pub struct MetaDbFreeListRebuild {
+    /// Free pages after the scan rebuild, the publish and the terminal drain.
+    pub free_pages: usize,
+    pub high_water: u64,
+}
+
+/// Offline free-list rebuild: open with metadb's `device_free_list_scan_on_open`
+/// — the persisted bitmap plus every Free-stamped / all-zero page below the
+/// frontier that it lost (reclaimed after the last bitmap publish, then an
+/// unclean stop) — and persist the result with a forced checkpoint + the
+/// terminal drain. Pages that are neither free nor reachable (orphans) are not
+/// touched. Also the way back from `CapacityExhausted` at open: a bitmap-only
+/// open of such a pool cannot even finish its own recovery checkpoint.
+pub fn rebuild_free_list_offline(
+    config: &MetaConfig,
+    meta_backend: Arc<crate::io::block_backend::ChunkletBackend>,
+) -> OnyxResult<MetaDbFreeListRebuild> {
+    let label = config
+        .path()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("<meta-ld>"));
+    let mut db_config = metadb_config_for_offline_audit(&label, config);
+    db_config.device_free_list_scan_on_open = true;
+    let db = meta_ld::open_for_offline_audit(meta_backend, db_config, config.page_write_workers)?;
+    // A forced flush selects every shard, so it always publishes a manifest
+    // and with it a bitmap carrying the rebuilt list.
+    db.flush()?;
+    db.drain_deferred_reclaim_durable()?;
+    Ok(MetaDbFreeListRebuild {
+        free_pages: db.free_list_len(),
+        high_water: db.high_water(),
+    })
+}
+
 /// Physical unit identity digest: equal iff two claims name the same unit.
 fn unit_digest(value: &BlockmapValue) -> u64 {
     let mut hash = value.pba.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -2638,7 +2931,6 @@ pub(super) fn sanitize_offline_audit_config(cfg: &mut MetaDbConfig) {
     cfg.parallel_l2p_drain_enabled = false;
     cfg.l2p_checkpoint_pipeline_enabled = false;
     cfg.l2p_writeback_enabled = false;
-    cfg.dedup_drainer_enabled = false;
     // The current refcount fold is inline, but keep the legacy/configured
     // drainer disabled so a future implementation cannot silently re-arm it.
     cfg.refcount_drainer_enabled = false;
@@ -2674,11 +2966,6 @@ fn metadb_config_from_onyx(path: &Path, config: &MetaConfig) -> MetaDbConfig {
     cfg.refcount_drainer_max_entries_per_cycle = config.refcount_drainer_max_entries_per_cycle;
     cfg.refcount_drainer_alloc_run_size = config.refcount_drainer_alloc_run_size;
     cfg.refcount_drainer_backpressure_pages = config.refcount_drainer_backpressure_pages;
-    cfg.dedup_drainer_enabled = config.dedup_drainer_enabled;
-    cfg.dedup_drainer_interval_ms = config.dedup_drainer_interval_ms;
-    cfg.dedup_drainer_threshold_entries = config.dedup_drainer_threshold_entries;
-    cfg.dedup_drainer_max_entries_per_cycle = config.dedup_drainer_max_entries_per_cycle;
-    cfg.dedup_drainer_backpressure_entries = config.dedup_drainer_backpressure_entries;
     // L2P streaming writeback: continuously seal dirty L2P pages and
     // write them through metadb's IoSubmitter outside `apply_gate.write()`.
     // Onyx defaults this on so checkpoint sample's gate-hold stays

@@ -56,6 +56,7 @@ impl MetaMemorySnapshot {
             last_applied_lsn: sub!(last_applied_lsn),
             high_water_pages: sub!(high_water_pages),
             free_list_pages: sub!(free_list_pages),
+            meta_capacity_pages: self.meta_capacity_pages,
             dedup_index_ssts: sub!(dedup_index_ssts),
             dedup_index_records: sub!(dedup_index_records),
             dedup_l0_distinct_fps: sub!(dedup_l0_distinct_fps),
@@ -471,6 +472,7 @@ impl MetaMemorySnapshot {
             flush_rc_segment_dir_pages: sub!(flush_rc_segment_dir_pages),
             flush_rc_segment_overlay_entries_max: self.flush_rc_segment_overlay_entries_max,
             flush_rc_segment_condenses: sub!(flush_rc_segment_condenses),
+            flush_rc_condense_deferred_headroom: sub!(flush_rc_condense_deferred_headroom),
             rc_read_underflow_floored_total: sub!(rc_read_underflow_floored_total),
             rc_mutation_underflow_clamped_total: sub!(rc_mutation_underflow_clamped_total),
             rc_staged_overlay_hits_total: sub!(rc_staged_overlay_hits_total),
@@ -584,6 +586,19 @@ impl MetaMemorySnapshot {
             pending_rc_pagebuf_total: self.pending_rc_pagebuf_total,
             pending_rc_pagebuf_dirty: self.pending_rc_pagebuf_dirty,
         }
+    }
+
+    /// Unallocated + free share of the fixed meta device, in percent (`None`
+    /// on a growable file backend).
+    pub fn meta_headroom_pct(&self) -> Option<f64> {
+        if self.meta_capacity_pages == 0 {
+            return None;
+        }
+        let headroom = self
+            .meta_capacity_pages
+            .saturating_sub(self.high_water_pages)
+            .saturating_add(self.free_list_pages);
+        Some(headroom as f64 * 100.0 / self.meta_capacity_pages as f64)
     }
 
     pub fn total_estimate_bytes(&self) -> Option<u64> {

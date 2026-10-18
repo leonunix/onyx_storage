@@ -550,6 +550,40 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Offline refcount audit: compare every head PBA's rc with the live claims
+    /// on it (L2P entries + dedup_index entries). Under `rc_authoritative` an
+    /// rc below its claims is a premature free waiting to happen. Offline-only,
+    /// read-only beyond the open's own recovery.
+    MetadbRcAudit {
+        /// Commit-seq boundaries for bucketing under-counted blocks by their
+        /// newest L2P claim; repeat or comma-separate.
+        #[arg(long, value_delimiter = ',')]
+        seq_boundary: Vec<u64>,
+        /// How many under-counted head PBAs to list.
+        #[arg(long, default_value_t = 64)]
+        sample: usize,
+        /// Print the report as JSON instead of debug text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offline refcount REPAIR: set every PBA's rc to the claims on it (one
+    /// per live L2P mapping under `rc_authoritative`, one per dedup_index
+    /// entry), publish it with a checkpoint, then re-audit. Refuses pools with
+    /// snapshots or clones. Offline-only; `--dry-run` only audits.
+    MetadbRcRepair {
+        /// Audit and report what would change, without writing.
+        #[arg(long)]
+        dry_run: bool,
+        /// How many mismatching PBAs to list.
+        #[arg(long, default_value_t = 64)]
+        sample: usize,
+    },
+    /// Offline: rebuild the metadb page free list by scanning the whole meta
+    /// LD, returning Free-stamped / zero pages the persisted bitmap lost
+    /// (reclaimed after its last publish, then an unclean stop), and persist it.
+    /// Reads the entire meta region once. Requires `[meta] backend = "chunklet"`
+    /// and a stopped engine.
+    MetadbRebuildFreeList,
     /// Offline reverse lookup: which L2P / dedup_index entries physically claim
     /// the given PBAs? Discriminates a foreground `CRC mismatch` on a mapped LBA
     /// between a double allocation (two overlapping units on one block) and a
@@ -1434,6 +1468,104 @@ fn main() -> anyhow::Result<()> {
             } else {
                 print!("{}", format_metadb_probe_human(&report));
             }
+        }
+        Command::MetadbRcAudit {
+            seq_boundary,
+            sample,
+            json,
+        } => {
+            if config.meta.backend != onyx_storage::config::MetaBackendKind::Chunklet {
+                anyhow::bail!("metadb-rc-audit requires [meta] backend = \"chunklet\"");
+            }
+            let mut boundaries = seq_boundary;
+            boundaries.sort_unstable();
+            let (_pool, meta_backend) = onyx_storage::chunklet_pool::open_role_backend(
+                &config.chunklet,
+                onyx_storage::chunklet_pool::LdRoleSel::Meta,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "{err} — metadb-rc-audit is offline-only; stop the engine first \
+                     so it can acquire the chunklet pool lock"
+                )
+            })?;
+            let report = onyx_storage::meta::backend::metadb::audit_refcounts_vs_claims(
+                &config.meta,
+                meta_backend,
+                &boundaries,
+                sample,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{report:#?}");
+            }
+        }
+        Command::MetadbRcRepair { dry_run, sample } => {
+            if config.meta.backend != onyx_storage::config::MetaBackendKind::Chunklet {
+                anyhow::bail!("metadb-rc-repair requires [meta] backend = \"chunklet\"");
+            }
+            let (_pool, meta_backend) = onyx_storage::chunklet_pool::open_role_backend(
+                &config.chunklet,
+                onyx_storage::chunklet_pool::LdRoleSel::Meta,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "{err} — metadb-rc-repair is offline-only; stop the engine first \
+                     so it can acquire the chunklet pool lock"
+                )
+            })?;
+            let repair = onyx_storage::meta::backend::metadb::repair_refcounts_offline(
+                &config.meta,
+                meta_backend,
+                dry_run,
+                sample,
+            )?;
+            println!(
+                "before: pbas={} matching={} under={} over={}",
+                repair.before.pbas, repair.before.matching, repair.before.under, repair.before.over
+            );
+            for (pba, rc, claims) in &repair.before.samples {
+                println!("  mismatch pba={pba} rc={rc} claims={claims}");
+            }
+            if dry_run {
+                println!("dry run: nothing written");
+            } else {
+                println!(
+                    "repaired {} PBAs; after: pbas={} matching={} under={} over={}",
+                    repair.repaired,
+                    repair.after.pbas,
+                    repair.after.matching,
+                    repair.after.under,
+                    repair.after.over
+                );
+                if !repair.after.is_clean() {
+                    anyhow::bail!("refcount ledger still mismatches after repair");
+                }
+            }
+        }
+        Command::MetadbRebuildFreeList => {
+            if config.meta.backend != onyx_storage::config::MetaBackendKind::Chunklet {
+                anyhow::bail!("metadb-rebuild-free-list requires [meta] backend = \"chunklet\"");
+            }
+            let (_pool, meta_backend) = onyx_storage::chunklet_pool::open_role_backend(
+                &config.chunklet,
+                onyx_storage::chunklet_pool::LdRoleSel::Meta,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "{err} — metadb-rebuild-free-list is offline-only; stop the engine \
+                     first so it can acquire the chunklet pool lock"
+                )
+            })?;
+            let rebuild = onyx_storage::meta::backend::metadb::rebuild_free_list_offline(
+                &config.meta,
+                meta_backend,
+            )?;
+            println!(
+                "free pages after rebuild: {} high_water={}",
+                rebuild.free_pages, rebuild.high_water
+            );
         }
         Command::MetadbClaims {
             pba,

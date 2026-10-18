@@ -401,6 +401,9 @@ pub struct EngineStatusSnapshot {
     pub metrics: EngineMetricsSnapshot,
 }
 
+/// `META_HEADROOM_LOW` threshold: unallocated + free share of the meta device.
+const META_HEADROOM_LOW_PCT: f64 = 10.0;
+
 impl EngineStatusSnapshot {
     pub fn render_text(&self) -> String {
         let mut out = String::new();
@@ -618,9 +621,26 @@ impl EngineStatusSnapshot {
             }
             let _ = writeln!(
                 out,
-                "metadb_state: last_applied_lsn={} high_water_pages={} free_list_pages={}",
-                metadb.last_applied_lsn, metadb.high_water_pages, metadb.free_list_pages
+                "metadb_state: last_applied_lsn={} high_water_pages={} free_list_pages={} capacity_pages={}",
+                metadb.last_applied_lsn,
+                metadb.high_water_pages,
+                metadb.free_list_pages,
+                metadb.meta_capacity_pages
             );
+            if let Some(headroom_pct) = metadb
+                .meta_headroom_pct()
+                .filter(|pct| *pct < META_HEADROOM_LOW_PCT)
+            {
+                // Copy-on-write checkpoints allocate before they free; below
+                // this the refcount condenses start being postponed and the
+                // next burst can end in CapacityExhausted (= META_FENCED).
+                let _ = writeln!(
+                    out,
+                    "META_HEADROOM_LOW: {headroom_pct:.1}% of the meta device is unallocated or free \
+                     (condenses postponed: {})",
+                    metadb.flush_rc_condense_deferred_headroom
+                );
+            }
             let _ = writeln!(
                 out,
                 "metadb_dedup_lsm: index_ssts={} index_records={}",
@@ -834,9 +854,10 @@ impl EngineStatusSnapshot {
             // whether every forced flush is folding the whole base array anyway.
             let _ = writeln!(
                 out,
-                "metadb_flush_rc_segments: appends={} condenses={} pages={} bytes={} dir_pages={} overlay_entries_max={}",
+                "metadb_flush_rc_segments: appends={} condenses={} condenses_postponed_headroom={} pages={} bytes={} dir_pages={} overlay_entries_max={}",
                 metadb.flush_rc_segment_appends,
                 metadb.flush_rc_segment_condenses,
+                metadb.flush_rc_condense_deferred_headroom,
                 metadb.flush_rc_segment_pages,
                 metadb.flush_rc_segment_bytes,
                 metadb.flush_rc_segment_dir_pages,
@@ -2329,5 +2350,34 @@ mod tests {
         assert!(status.render_text().contains(
             "chunklet_io_execution: enabled=true foreground_workers=8 background_workers=12 foreground_cpus=[0, 2, 4, 6] background_cpus=[1, 3, 5, 7] cpu_sets_disjoint=true"
         ));
+    }
+
+    #[test]
+    fn meta_headroom_low_is_reported_only_below_the_threshold() {
+        let with_headroom = |high_water_pages, free_list_pages| EngineStatusSnapshot {
+            metadb_memory: Some(MetaMemorySnapshot {
+                meta_capacity_pages: 1_000,
+                high_water_pages,
+                free_list_pages,
+                flush_rc_condense_deferred_headroom: 3,
+                ..MetaMemorySnapshot::default()
+            }),
+            ..EngineStatusSnapshot::default()
+        };
+        // 1000 - 990 + 40 = 50 pages = 5 %.
+        let low = with_headroom(990, 40).render_text();
+        assert!(low.contains("capacity_pages=1000"), "{low}");
+        assert!(
+            low.contains("META_HEADROOM_LOW: 5.0% of the meta device is unallocated or free (condenses postponed: 3)"),
+            "{low}"
+        );
+        // 1000 - 900 + 100 = 200 pages = 20 %.
+        assert!(!with_headroom(900, 100).render_text().contains("META_HEADROOM_LOW"));
+        // A growable file backend has no fixed capacity.
+        let file = EngineStatusSnapshot {
+            metadb_memory: Some(MetaMemorySnapshot::default()),
+            ..EngineStatusSnapshot::default()
+        };
+        assert!(!file.render_text().contains("META_HEADROOM_LOW"));
     }
 }

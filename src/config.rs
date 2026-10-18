@@ -743,12 +743,10 @@ pub struct MetaConfig {
     #[serde(default = "default_refcount_drainer_backpressure_pages")]
     pub refcount_drainer_backpressure_pages: usize,
 
-    /// Move the dedup-index cuckoo insert off the commit/apply critical
-    /// path: a per-dedup-shard background drainer absorbs staged
-    /// `(hash → value)` mutations into the on-disk cuckoo table. Ships
-    /// default-off (behind a flag, like `parallel_l2p_drain_enabled`)
-    /// until the soak gate passes — flag off is byte-identical to the
-    /// eager path. The paired `rc.stage(±1)` stays inline regardless.
+    /// IGNORED (kept so existing configs still parse). metadb now always
+    /// stages dedup-index mutations per BFG and drains them in the BFG's
+    /// checkpoint, atomically with its refcount deltas — the background
+    /// drainer and its `dedup_drainer_*` knobs are gone.
     #[serde(default = "default_dedup_drainer_enabled")]
     pub dedup_drainer_enabled: bool,
     #[serde(default = "default_dedup_drainer_interval_ms")]
@@ -2904,7 +2902,13 @@ fn default_metadb_async_reclaim_enabled() -> bool {
     true
 }
 fn default_metadb_async_reclaim_max_pages_per_cycle() -> u64 {
-    4_096
+    // 4 096 (559ceff, a tail-latency pass) capped reclaim at ~26-30k pages/s
+    // (~56 ms per cycle + the 50 ms park). Since every refcount condense became
+    // copy-on-write (~400k pages superseded per condense on top of the L2P
+    // churn), that cap let the deferred backlog empty the free list and the
+    // meta LD hit CapacityExhausted (box 2026-10-16). The per-cycle O(n) cost it
+    // was guarding against is gone (V12 free stack).
+    65_536
 }
 fn default_metadb_async_reclaim_idle_interval_ms() -> u64 {
     50

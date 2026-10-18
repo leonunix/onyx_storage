@@ -1027,19 +1027,17 @@ impl OnyxEngine {
 
         // 2b. Recovery branch based on clean/dirty shutdown marker.
         //
-        // Refcount durability is owned by metadb's WAL/BFG recovery (the
-        // refcount paged-array + per-shard deltas are replayed when
-        // `MetaStore::open` brings metadb up). There is no separate
-        // blockmap-walking rebuild on the onyx side — historically this
-        // branch logged "rebuilding refcount" and called a no-op stub,
-        // which was misleading. We now just record that recovery already
-        // happened and (cheaply) validate it.
+        // metadb has no commit WAL: `MetaStore::open` brings back the last
+        // published checkpoint, in which L2P, the refcount ledger and the
+        // dedup index are one consistent cut (every page change is COW'd and
+        // published with the manifest). Everything after it is re-derived by
+        // the LV2 buffer replay below. There is no onyx-side rebuild.
         if superblock.is_clean_shutdown() {
             tracing::info!("clean shutdown marker present");
         } else {
             tracing::info!(
-                "dirty startup detected — refcount was restored by metadb WAL/BFG recovery \
-                 (no separate onyx-side rebuild)"
+                "dirty startup detected — metadb reopened at its last published checkpoint; \
+                 LV2 replay re-derives the rest (no onyx-side refcount rebuild)"
             );
             meta.recover_or_validate_refcount()?;
         }

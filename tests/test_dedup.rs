@@ -1772,6 +1772,9 @@ fn promote_dedup_entry(
     pool.append(vol, Lba(lba_b), 1, content, 1000).unwrap();
     assert!(wait_flushed(pool, 10000), "promote flush timeout");
     flusher.stop();
+    // The promote is staged in metadb until a checkpoint drains it into the
+    // on-disk cuckoo; the orphan sweep scans the on-disk table, so publish it.
+    meta.sync_durable().unwrap();
     meta.get_dedup_entry(&hash)
         .unwrap()
         .expect("second matching write should promote into dedup_index")

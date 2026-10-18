@@ -72,6 +72,10 @@ pub struct MetaMemorySnapshot {
     pub last_applied_lsn: u64,
     pub high_water_pages: u64,
     pub free_list_pages: u64,
+    /// Fixed meta-device capacity in pages (0 = growable file backend):
+    /// `capacity - high_water + free_list` is the headroom left for
+    /// copy-on-write checkpoints.
+    pub meta_capacity_pages: u64,
     pub dedup_index_ssts: u64,
     pub dedup_index_records: u64,
     pub dedup_l0_distinct_fps: u64,
@@ -448,6 +452,7 @@ pub struct MetaMemorySnapshot {
     pub flush_rc_segment_dir_pages: u64,
     pub flush_rc_segment_overlay_entries_max: u64,
     pub flush_rc_segment_condenses: u64,
+    pub flush_rc_condense_deferred_headroom: u64,
     pub rc_read_underflow_floored_total: u64,
     pub rc_mutation_underflow_clamped_total: u64,
     pub rc_staged_overlay_hits_total: u64,
