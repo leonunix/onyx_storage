@@ -137,7 +137,7 @@ read_pool_workers = 8
 device = "/dev/vg0/onyx-buffer"
 capacity_mb = 16384
 flush_watermark_pct = 80
-group_commit_wait_us = 500          # batching window for buffer write thread
+group_commit_wait_us = 0            # LV2 lane batching window (0 = write at once)
 shards = 4                          # ring shards (1 flush lane per shard)
 
 [flush]

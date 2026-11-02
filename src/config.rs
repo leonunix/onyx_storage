@@ -2103,7 +2103,8 @@ pub struct BufferConfig {
     /// Flush watermark percentage (default 80)
     #[serde(default = "default_flush_watermark_pct")]
     pub flush_watermark_pct: u8,
-    /// Max time to wait for a batched durable sync before forcing a commit (default 250us)
+    /// Max time an LV2 write lane keeps collecting batches after the first one
+    /// before it writes (default 0 = write at once)
     #[serde(default = "default_group_commit_wait_us")]
     pub group_commit_wait_us: u64,
     /// Number of internal journal shards inside the buffer device (default 1)
@@ -2973,7 +2974,9 @@ fn default_flush_watermark_pct() -> u8 {
     80
 }
 fn default_group_commit_wait_us() -> u64 {
-    500 // 500µs batching window — good balance for group commit
+    // Under load the next batch builds up while the lane writes; at low load a
+    // window only adds latency (box 2026-10-26: QD1 write 245 -> 100 us).
+    0
 }
 fn default_buffer_shards() -> usize {
     4

@@ -365,14 +365,17 @@ prewait_ring_space_outside_order = false
 # the chunklet path (the ring sizes from the LD capacity).
 capacity_mb = 32768
 flush_watermark_pct = 80
-# ⚠ Do NOT lower this to chase append latency. Arm `gcw20` (2026-08-01, with
-# lv2_checkpoint_epoch_interval = 8): 100 -> 20 us halved the ack latency again
-# (append_wait_durable 1333 -> 604 us, every stage duty down: lane 67 -> 41 %,
-# coord 40 -> 30 %) and made every USER-VISIBLE number worse — total user IOPS
-# 49487 -> 42389, read latency 3666 -> 4361 us, LV3 213.7 vs 246.0 MB/s. The
-# front end is not the constraint any more, so buying front-end latency with more
-# device ops is a net loss. See memory lv2_epoch_pipeline_handoff.
-group_commit_wait_us = 100
+# How long an LV2 write lane keeps collecting prepared batches after the first
+# one. 0 = write as soon as one arrives. Box A/B 2026-10-26 (`/root/perfrun/gcab`,
+# `gcab2`, 100 vs 0, restart per arm, two pairs): at QD1 the window collected
+# nothing (1.00 entry per fdatasync) and was pure delay — fio write latency
+# 245 -> 100 us, IOPS 4.1k -> 9.9k; at QD256 the next batch builds up while the
+# lane is writing anyway (9.4 vs 9.2 entries per fdatasync), pure write IOPS
+# +2.5 / +0.8 %, 70/30 MiB/s -1.3 / +0.03 %, engine CPU equal. The older `gcw20`
+# rejection (2026-08-01, 100 -> 20 us cost 14 % user IOPS) predates the shared
+# io pool `086a47a`: the per-queue worker funnel turned a faster ack into more
+# queue wait (memory ublk_per_queue_worker_funnel_pins_demand).
+group_commit_wait_us = 0
 # Durability epochs per LV2 packed-checkpoint page write. The page is a recovery
 # START POINT (only pool open reads it), so this trades a little replay distance
 # for coordinator capacity. Box-accepted 2026-08-01 (arm `ckpt8`): the single
