@@ -45,7 +45,9 @@ impl LineageFreedPbaDrainHandle {
                     std::thread::sleep(interval);
                 }
                 // Final drain so PBAs the GC emitted right before
-                // shutdown still make it back to the allocator.
+                // shutdown still make it back to the allocator; rc-async
+                // stages still on metadb's lanes land first.
+                meta.wait_apply_idle();
                 Self::drain_once(&meta, &pba_lifecycle);
             })
             .expect("spawn lineage drain thread");
@@ -56,6 +58,14 @@ impl LineageFreedPbaDrainHandle {
     }
 
     fn drain_once(meta: &Arc<MetaStore>, pba_lifecycle: &PbaLifecycle) {
+        // rc-async commits report the extents their refcount stages drove to
+        // zero here instead of in the commit outcome. They are exactly the
+        // writer's post-commit cleanup set, so they take its path: retire
+        // (candidate-evict inside), then GcRunner's gated reclaim.
+        let rc_freed = meta.drain_rc_freed_extents();
+        if !rc_freed.is_empty() {
+            pba_lifecycle.retire_committed_batch("rc_async_freed", &rc_freed);
+        }
         let pbas = meta.drain_lineage_freed_pbas();
         if pbas.is_empty() {
             return;
@@ -120,5 +130,78 @@ impl LineageFreedPbaDrainHandle {
 impl Drop for LineageFreedPbaDrainHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MetaConfig;
+    use crate::dedup::CandidateCache;
+    use crate::meta::schema::BlockmapValue;
+    use crate::metrics::EngineMetrics;
+    use crate::space::allocator::SpaceAllocator;
+    use crate::types::{CompressionAlgo, Lba, Pba, VolumeConfig, VolumeId};
+
+    /// rc-async commits report their freed extents through metadb's rc-freed
+    /// sink; the drain retires the whole extent of the replaced mapping, as the
+    /// writer's post-commit cleanup would have.
+    #[test]
+    fn drain_retires_rc_async_freed_extents_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MetaConfig {
+            path: Some(dir.path().to_path_buf()),
+            dedup_shards: 1,
+            dedup_cuckoo_buckets: 1_000_000,
+            dedup_l1_cache_entries: 256_000,
+            rc_authoritative_reclaim: true,
+            ..MetaConfig::default()
+        };
+        let meta = Arc::new(MetaStore::open(&cfg).unwrap());
+        meta.set_rc_async_override(Some(true));
+        let vol = VolumeConfig {
+            id: VolumeId("vol-drain".to_string()),
+            size_bytes: 4096 * 64,
+            block_size: 4096,
+            compression: CompressionAlgo::Lz4,
+            created_at: 10,
+            zone_count: 4,
+        };
+        meta.put_volume(&vol).unwrap();
+        let allocator = Arc::new(SpaceAllocator::new(4096 * 4096, 0));
+        let metrics = Arc::new(EngineMetrics::default());
+        let lifecycle = PbaLifecycle::new(allocator.clone(), CandidateCache::new(1, 1), metrics);
+
+        let old_extent = allocator.allocate_extent(3).unwrap();
+        let new_extent = allocator.allocate_extent(3).unwrap();
+        let unit = |pba| BlockmapValue {
+            pba,
+            compression: 1,
+            unit_compressed_size: 9000,
+            unit_original_size: 32768,
+            unit_lba_count: 8,
+            offset_in_unit: 0,
+            crc32: 1,
+            slot_offset: 0,
+            flags: 0,
+        };
+        meta.atomic_batch_write(&vol.id, &[(Lba(0), unit(old_extent.start))], 1)
+            .unwrap();
+        let cleanups = meta
+            .atomic_batch_write(&vol.id, &[(Lba(0), unit(new_extent.start))], 1)
+            .unwrap();
+        assert!(cleanups.is_empty(), "rc-async reports nothing in the outcome");
+        assert!(meta.rc_async_stats().commits >= 2);
+
+        meta.wait_apply_idle();
+        LineageFreedPbaDrainHandle::drain_once(&meta, &lifecycle);
+        for off in 0..3 {
+            assert!(
+                allocator.is_retired(Pba(old_extent.start.0 + off)),
+                "block {off} of the freed unit retired"
+            );
+            assert!(!allocator.is_retired(Pba(new_extent.start.0 + off)));
+        }
+        assert_eq!(allocator.retired_block_count_exact(), 3);
     }
 }

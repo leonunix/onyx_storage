@@ -1873,6 +1873,143 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // metadb seals the L2P shards' dirty pages on its checkpoint pool
+                // instead of one shard after another on the sync thread. Default
+                // off. Self-proof is `runs` on the reply (moves only under `on`,
+                // once per checkpoint). Safe at any moment: read per checkpoint.
+                "metadb-parallel-seal" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => onyx_metadb::set_parallel_seal_enabled(true),
+                            "off" | "false" | "0" => onyx_metadb::set_parallel_seal_enabled(false),
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: metadb-parallel-seal [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = onyx_metadb::parallel_seal_enabled(),
+                            "metadb parallel checkpoint seal switched"
+                        );
+                    }
+                    let msg = format!(
+                        "runs={}\n{}\nok\n",
+                        onyx_metadb::parallel_seal_runs(),
+                        if onyx_metadb::parallel_seal_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // metadb commits without dedup ops return once their L2P work
+                // is applied; the refcount stages finish on the RC lanes in the
+                // same LSN order and report freed PBAs through a sink that the
+                // lineage drain retires. Default off. Self-proof is `commits=`
+                // (moves only under `on`); `lag_*` is commit return -> last RC
+                // stage, `waits=` counts rc readers that had to wait.
+                "metadb-rc-async" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => onyx_metadb::set_rc_async_enabled(true),
+                            "off" | "false" | "0" => onyx_metadb::set_rc_async_enabled(false),
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: metadb-rc-async [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    if parts.get(1).is_some() {
+                        // A Db follows the switch only under its apply gate's
+                        // write side; latch now rather than at the next
+                        // checkpoint.
+                        if let Some(e) = opt.as_ref() {
+                            e.meta().latch_rc_async_switch();
+                        }
+                        tracing::info!(
+                            enabled = onyx_metadb::rc_async_enabled(),
+                            "metadb rc-async commit switched"
+                        );
+                    }
+                    let stats = opt
+                        .as_ref()
+                        .map(|e| {
+                            let s = e.meta().rc_async_stats();
+                            format!(
+                                "commits={} sync_fallbacks={} outstanding={} outstanding_max={} \
+                                 lag_us={} lag_max_us={} freed_pbas={} waits={} wait_us={} \
+                                 failures={}\n",
+                                s.commits,
+                                s.sync_fallbacks,
+                                s.outstanding,
+                                s.outstanding_max,
+                                s.lag_us,
+                                s.lag_max_us,
+                                s.freed_pbas,
+                                s.waits,
+                                s.wait_us,
+                                s.failures
+                            )
+                        })
+                        .unwrap_or_default();
+                    let msg = format!(
+                        "{stats}{}\nok\n",
+                        if onyx_metadb::rc_async_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // A refcount condense builds its pages before taking the shard's
+                // fold lock; only the publish + clears hold it, so commits' RC
+                // stages on that shard stop parking behind a whole-table rewrite
+                // (~2 s per shard every 8th checkpoint). Default off. Self-proof
+                // is `runs=` (moves only under `on`, once per condensed shard).
+                "metadb-condense-outside" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                onyx_metadb::set_condense_build_outside_fold_enabled(true)
+                            }
+                            "off" | "false" | "0" => {
+                                onyx_metadb::set_condense_build_outside_fold_enabled(false)
+                            }
+                            _ => {
+                                let _ = stream.write_all(
+                                    b"error: usage: metadb-condense-outside [on|off]\n",
+                                );
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = onyx_metadb::condense_build_outside_fold_enabled(),
+                            "metadb condense build outside the fold lock switched"
+                        );
+                    }
+                    let msg = format!(
+                        "runs={}\n{}\nok\n",
+                        onyx_metadb::condense_builds_outside_fold(),
+                        if onyx_metadb::condense_build_outside_fold_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 "metadb-ckpt-pool" => {
                     if let Some(arg) = parts.get(1) {
                         match *arg {
@@ -2301,6 +2438,77 @@ impl ServiceController {
                         }
                     }
                     let msg = format!("{}\nok\n", uring_submit::write_window_sqes());
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // chunklet's wave waits spin on the CQ for up to `uring-spin-us`
+                // before sleeping, so a completion that lands within the budget
+                // costs no wake and no runqueue wait. `on` = every IO class, or a
+                // comma list of `foreground,drain_data,drain_meta,maintenance`;
+                // `off` (shipped) sleeps at once. Self-proof is `hits` per class
+                // on the reply (moves only while that class spins). Safe mid-IO:
+                // read once per wait.
+                #[cfg(target_os = "linux")]
+                "uring-spin" => {
+                    use crate::chunklet_pool::uring_submit;
+                    if let Some(arg) = parts.get(1) {
+                        match parse_spin_classes(arg) {
+                            Some(mask) => {
+                                uring_submit::set_spin_classes(mask);
+                                tracing::info!(
+                                    classes = %spin_class_names(mask),
+                                    spin_us = uring_submit::spin_us(),
+                                    "chunklet CQ spin-before-sleep set"
+                                );
+                            }
+                            None => {
+                                let _ = stream.write_all(
+                                    b"error: usage: uring-spin [on|off|<foreground,drain_data,drain_meta,maintenance>]\n",
+                                );
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let mask = uring_submit::spin_classes();
+                    let wp = onyx_chunklet::write_path_stats();
+                    let mut msg = format!(
+                        "classes={} spin_us={}",
+                        spin_class_names(mask),
+                        uring_submit::spin_us()
+                    );
+                    for (class, c) in onyx_chunklet::io::IoClass::ALL.iter().zip(wp.submit.iter()) {
+                        msg.push_str(&format!(
+                            " {}=hits:{},misses:{},spin_ms:{}",
+                            crate::metrics::chunklet_io_class_label(*class),
+                            c.spin_hits,
+                            c.spin_misses,
+                            c.spin_ns / 1_000_000
+                        ));
+                    }
+                    msg.push_str(if mask != 0 { "\non\nok\n" } else { "\noff\nok\n" });
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                #[cfg(target_os = "linux")]
+                "uring-spin-us" => {
+                    use crate::chunklet_pool::uring_submit;
+                    if let Some(arg) = parts.get(1) {
+                        match arg.parse::<u64>() {
+                            // `0` restores chunklet's default budget.
+                            Ok(us) => {
+                                let effective = uring_submit::set_spin_us(us);
+                                tracing::info!(requested = us, effective, "chunklet CQ spin budget set");
+                            }
+                            Err(_) => {
+                                let _ = stream
+                                    .write_all(b"error: usage: uring-spin-us [<us, 0 = default>]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let msg = format!("{}\nok\n", uring_submit::spin_us());
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
@@ -3171,7 +3379,39 @@ pub fn send_chunklet_command(socket_path: &Path, command: &str) -> OnyxResult<Ve
     Ok(lines.into_iter().filter(|l| l != "ok").collect())
 }
 
+/// `uring-spin` argument -> chunklet IO class mask: `on` / `off`, or a comma
+/// list of class labels as `status` prints them (`foreground,drain_data`).
+#[cfg(target_os = "linux")]
+fn parse_spin_classes(arg: &str) -> Option<u8> {
+    use crate::chunklet_pool::uring_submit;
+    match arg {
+        "on" | "true" | "1" | "all" => return Some(uring_submit::SPIN_ALL_CLASSES),
+        "off" | "false" | "0" | "none" => return Some(0),
+        _ => {}
+    }
+    let mut mask = 0u8;
+    for name in arg.split(',') {
+        let class = onyx_chunklet::io::IoClass::ALL
+            .iter()
+            .find(|c| crate::metrics::chunklet_io_class_label(**c) == name)?;
+        mask |= 1u8 << (*class as u8);
+    }
+    Some(mask)
+}
 
+#[cfg(target_os = "linux")]
+fn spin_class_names(mask: u8) -> String {
+    let names: Vec<&str> = onyx_chunklet::io::IoClass::ALL
+        .iter()
+        .filter(|c| mask & (1u8 << (**c as u8)) != 0)
+        .map(|c| crate::metrics::chunklet_io_class_label(*c))
+        .collect();
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(",")
+    }
+}
 
 /// Parse the `ok <value>` terminator from an IPC reply.
 fn ok_suffix(lines: &[String]) -> Option<&str> {

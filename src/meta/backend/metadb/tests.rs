@@ -1386,3 +1386,87 @@ fn delete_blockmap_range_cleans_up_unfolded_overwrites_not_folded_blocks() {
         assert!(backend.get_mapping(&vol.id, Lba(lba)).unwrap().is_none());
     }
 }
+
+/// rc-async: the overwrite's commit returns before its refcount stages, so the
+/// cleanup it returns is empty, and the freed extent — sized from the replaced
+/// mapping, exactly as the synchronous `newly_zeroed` sizes it — arrives
+/// through the rc-freed drain instead.
+#[test]
+fn rc_async_freed_extents_match_the_synchronous_cleanup() {
+    fn run(rc_async: bool) -> (Vec<Extent>, Vec<Extent>) {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = MetaConfig {
+            path: Some(dir.path().to_path_buf()),
+            dedup_shards: 1,
+            dedup_cuckoo_buckets: 1_000_000,
+            dedup_l1_cache_entries: 256_000,
+            rc_authoritative_reclaim: true,
+            ..Default::default()
+        };
+        let vol = VolumeConfig {
+            id: VolumeId("vol-rc-async".to_string()),
+            size_bytes: 4096 * 64,
+            block_size: 4096,
+            compression: CompressionAlgo::Lz4,
+            created_at: 10,
+            zone_count: 4,
+        };
+        let backend = MetadbBackend::open(&meta).unwrap();
+        backend.db.set_rc_async_override(Some(rc_async));
+        backend.put_volume(&vol).unwrap();
+
+        // One compressed 8-LBA unit spanning 3 blocks; two LBAs reference it.
+        let old = BlockmapValue {
+            pba: Pba(100),
+            compression: 1,
+            unit_compressed_size: 9000,
+            unit_original_size: 32768,
+            unit_lba_count: 8,
+            offset_in_unit: 0,
+            crc32: 1,
+            slot_offset: 0,
+            flags: 0,
+        };
+        let old1 = BlockmapValue {
+            offset_in_unit: 1,
+            ..old
+        };
+        backend
+            .atomic_batch_write(&vol.id, &[(Lba(0), old), (Lba(1), old1)], 2)
+            .unwrap();
+        assert_eq!(backend.get_refcount(Pba(100)).unwrap(), 2);
+
+        let new = BlockmapValue {
+            pba: Pba(200),
+            crc32: 2,
+            ..old
+        };
+        let new1 = BlockmapValue {
+            offset_in_unit: 1,
+            ..new
+        };
+        let cleanups = backend
+            .atomic_batch_write(&vol.id, &[(Lba(0), new), (Lba(1), new1)], 2)
+            .unwrap();
+        assert_eq!(backend.get_refcount(Pba(100)).unwrap(), 0);
+        assert_eq!(backend.get_refcount(Pba(200)).unwrap(), 2);
+        let mut returned: Vec<Extent> = cleanups
+            .values()
+            .filter(|cleanup| cleanup.pba_freed)
+            .map(|cleanup| Extent::new(cleanup.pba, cleanup.blocks))
+            .collect();
+        returned.sort_unstable_by_key(|extent| extent.start);
+        backend.wait_apply_idle();
+        let drained = backend.drain_rc_freed_extents();
+        let stats = backend.rc_async_stats();
+        assert_eq!(stats.commits > 0, rc_async, "{stats:?}");
+        (returned, drained)
+    }
+
+    let (sync_returned, sync_drained) = run(false);
+    assert_eq!(sync_returned, vec![Extent::new(Pba(100), 3)]);
+    assert!(sync_drained.is_empty());
+    let (async_returned, async_drained) = run(true);
+    assert!(async_returned.is_empty(), "{async_returned:?}");
+    assert_eq!(async_drained, sync_returned);
+}

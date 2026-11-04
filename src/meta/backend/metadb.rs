@@ -16,6 +16,7 @@ use crate::error::{OnyxError, OnyxResult};
 use crate::meta::schema::{BlockmapValue, ContentHash, DedupEntry, FLAG_DEDUP_SKIPPED};
 use crate::meta::store::{DedupHitResult, RemapCleanup, SnapshotInfo, SnapshotRestoreStats};
 use crate::metrics::MetaMemorySnapshot;
+use crate::space::extent::Extent;
 use crate::types::{Lba, Pba, VolumeConfig, VolumeId};
 
 use super::codec::{
@@ -74,6 +75,11 @@ pub(crate) struct MetadbBackend {
     // the normal Lineage-GC retire signal path.
     lineage_freed_pbas_tx: Sender<Pba>,
     lineage_freed_pbas_rx: Receiver<Pba>,
+    // Extents freed by rc-async commits (metadb `metadb-rc-async`): the same
+    // set the synchronous path returns as `newly_zeroed`, delivered from a
+    // metadb refcount lane after the commit returned. Drained and retired by
+    // the lineage drain thread.
+    rc_freed_rx: Receiver<Extent>,
 }
 
 mod catalog;
@@ -384,6 +390,26 @@ impl MetadbBackend {
             }
         }));
 
+        let (rc_freed_tx, rc_freed_rx) = unbounded::<Extent>();
+        db.set_rc_freed_sink(Arc::new(move |freed| {
+            for (pba, value) in freed {
+                let pba = from_metadb_pba(pba);
+                // Sized exactly like the outcome path (`newly_zeroed_from_remaps`):
+                // the whole extent of the mapping that held the last reference.
+                let blocks = match from_l2p_value(value) {
+                    Some(old) => freed_blocks_for_l2p_value(&old),
+                    None => {
+                        tracing::warn!(
+                            pba = pba.0,
+                            "rc-async freed a PBA whose mapping has no Onyx layout; retiring one block"
+                        );
+                        1
+                    }
+                };
+                let _ = rc_freed_tx.send(Extent::new(pba, blocks.max(1)));
+            }
+        }));
+
         Ok(Self {
             db,
             checkpoint,
@@ -395,6 +421,7 @@ impl MetadbBackend {
             meta_grower,
             lineage_freed_pbas_tx,
             lineage_freed_pbas_rx,
+            rc_freed_rx,
         })
     }
 
@@ -437,6 +464,43 @@ impl MetadbBackend {
             out.push(pba);
         }
         out
+    }
+
+    /// Non-blocking drain of the extents rc-async commits freed, one per head
+    /// PBA (widest wins, as in the writer's cleanup merge), in PBA order.
+    pub(crate) fn drain_rc_freed_extents(&self) -> Vec<Extent> {
+        let mut by_pba: HashMap<Pba, u32> = HashMap::new();
+        while let Ok(extent) = self.rc_freed_rx.try_recv() {
+            let blocks = by_pba.entry(extent.start).or_default();
+            *blocks = (*blocks).max(extent.count);
+        }
+        let mut out: Vec<Extent> = by_pba
+            .into_iter()
+            .map(|(pba, blocks)| Extent::new(pba, blocks))
+            .collect();
+        out.sort_unstable_by_key(|extent| extent.start);
+        out
+    }
+
+    pub(crate) fn rc_async_stats(&self) -> onyx_metadb::RcAsyncStats {
+        self.db.rc_async_stats()
+    }
+
+    pub(crate) fn latch_rc_async_switch(&self) {
+        self.db.latch_rc_async_switch();
+    }
+
+    /// Pin rc-async for this Db only (tests run in parallel; the process-wide
+    /// switch would leak into their neighbours).
+    #[cfg(test)]
+    pub(crate) fn set_rc_async_override(&self, mode: Option<bool>) {
+        self.db.set_rc_async_override(mode);
+    }
+
+    /// Wait until every metadb apply lane is drained, rc-async stages
+    /// included (so their freed extents are all in the drain channel).
+    pub(crate) fn wait_apply_idle(&self) {
+        self.db.wait_apply_idle();
     }
 
     #[cfg(test)]

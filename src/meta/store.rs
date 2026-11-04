@@ -191,6 +191,30 @@ impl MetaStore {
         self.backend.drain_lineage_freed_pbas()
     }
 
+    /// Extents metadb rc-async commits drove to refcount zero since the last
+    /// call — what the synchronous path returns as `newly_zeroed`.
+    pub fn drain_rc_freed_extents(&self) -> Vec<crate::space::extent::Extent> {
+        self.backend.drain_rc_freed_extents()
+    }
+
+    pub fn rc_async_stats(&self) -> onyx_metadb::RcAsyncStats {
+        self.backend.rc_async_stats()
+    }
+
+    /// Apply the process-wide metadb rc-async switch to this Db now.
+    pub fn latch_rc_async_switch(&self) {
+        self.backend.latch_rc_async_switch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rc_async_override(&self, mode: Option<bool>) {
+        self.backend.set_rc_async_override(mode);
+    }
+
+    pub fn wait_apply_idle(&self) {
+        self.backend.wait_apply_idle()
+    }
+
     pub fn request_durable_checkpoint(&self) -> OnyxResult<()> {
         self.backend.request_durable_checkpoint()
     }

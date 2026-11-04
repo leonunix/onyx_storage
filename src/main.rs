@@ -502,6 +502,57 @@ enum Command {
         /// New window in SQEs; omit to just read the current one.
         sqes: Option<usize>,
     },
+    /// Read or flip metadb's parallel checkpoint seal.
+    ///
+    /// `on` seals the L2P shards' dirty pages on metadb's checkpoint pool; `off`
+    /// (shipped) seals one shard after another on the sync thread, which measured
+    /// 1.27 s of a 6.2 s back-to-back pure-write checkpoint. The self-proof is
+    /// `runs` on the reply; the judge is checkpoint request->release time, then
+    /// pure-write MiB/s.
+    MetadbParallelSeal {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or flip metadb rc-async commits.
+    ///
+    /// `on` lets a commit without dedup ops return once its L2P work is
+    /// applied; its refcount stages finish on metadb's RC lanes in the same LSN
+    /// order, and the PBAs they free are retired by the lineage drain instead of
+    /// the writer. `off` (shipped) waits for the slowest of the 16 RC lanes
+    /// inside every commit. Self-proof is `commits=` on the reply; the judge is
+    /// metadb commit total_us, then pure-write IOPS.
+    MetadbRcAsync {
+        /// `on` / `off`; omit to just read the current state and counters.
+        state: Option<String>,
+    },
+    /// Read or flip where a metadb refcount condense builds its pages.
+    ///
+    /// `on` builds them before taking the shard's fold lock, which then covers
+    /// only the publish + clears; `off` (shipped) holds the lock across the
+    /// whole-table rewrite (~2 s per shard every 8th checkpoint on the box),
+    /// parking every commit's RC stage on that shard. Self-proof is `runs=`;
+    /// the judge is metadb commit max_us / rc_wait_max, then IOPS.
+    MetadbCondenseOutside {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or set which chunklet IO classes spin on the CQ before sleeping.
+    ///
+    /// A wave wait normally sleeps in `io_uring_enter` at once; on a busy engine
+    /// the wake + runqueue then costs 10x the device (pure write 2026-10-19: LV3
+    /// 720-810 µs per wave vs 36-74 µs device write latency). `on` spins up to
+    /// `uring-spin-us` first on every class, or name them
+    /// (`foreground,drain_data,drain_meta,maintenance`); `off` is shipped. The
+    /// self-proof is `hits` per class on the reply.
+    UringSpin {
+        /// `on` / `off` / a comma list of classes; omit to just read.
+        state: Option<String>,
+    },
+    /// Read or set the `uring-spin` budget per wait, in µs (`0` = default).
+    UringSpinUs {
+        /// New budget; omit to just read the current one.
+        us: Option<u64>,
+    },
     /// Read or set the confine CPU budget on a RUNNING engine.
     ///
     /// Rebuilds `[cores] lv2_dedicated_cores` / `lv3_dedicated_cores` and
@@ -2300,6 +2351,91 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("uring-wait {s}"),
                 None => "uring-wait".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::MetadbParallelSeal { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "metadb-parallel-seal talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("metadb-parallel-seal {s}"),
+                None => "metadb-parallel-seal".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::MetadbCondenseOutside { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "metadb-condense-outside talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("metadb-condense-outside {s}"),
+                None => "metadb-condense-outside".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::MetadbRcAsync { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "metadb-rc-async talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("metadb-rc-async {s}"),
+                None => "metadb-rc-async".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::UringSpin { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "uring-spin talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("uring-spin {s}"),
+                None => "uring-spin".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::UringSpinUs { us } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "uring-spin-us talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match us {
+                Some(us) => format!("uring-spin-us {us}"),
+                None => "uring-spin-us".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

@@ -320,6 +320,29 @@ pub mod uring_submit {
         ub::write_window_sqes()
     }
 
+    /// Every chunklet IO class's bit, for `uring-spin on`.
+    pub const SPIN_ALL_CLASSES: u8 = ub::SPIN_WAIT_ALL_CLASSES;
+
+    /// IO classes whose wave waits spin on the CQ before sleeping (bit
+    /// `1 << IoClass as u8`). `0`, the shipped value, sleeps at once everywhere.
+    pub fn spin_classes() -> u8 {
+        ub::spin_wait_classes()
+    }
+
+    pub fn set_spin_classes(mask: u8) {
+        ub::set_spin_wait_classes(mask);
+    }
+
+    /// Spin budget per wait in µs. `0` restores chunklet's default; anything
+    /// else is clamped to its maximum. Returns the effective value.
+    pub fn set_spin_us(us: u64) -> u64 {
+        ub::set_spin_wait_us(us)
+    }
+
+    pub fn spin_us() -> u64 {
+        ub::spin_wait_us()
+    }
+
     /// Stripes the RAID6 writer hands to the backend before waiting, so stripe
     /// i+1's syndrome compute overlaps stripe i's device time. `0` is the
     /// two-phase writer: compute EVERY stripe's parity first, then submit — on
