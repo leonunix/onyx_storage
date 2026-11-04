@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -38,14 +38,98 @@ type CleanupBatch = Vec<RemapCleanup>;
 /// (set by the coalescer) instead of by which lane it was spawned for.
 pub(crate) enum CompressRoute {
     Fixed(Sender<CompressedUnit>),
-    Shared(Arc<[Sender<CompressedUnit>]>),
+    Shared(Arc<[Sender<CompressedUnit>]>, Arc<[LaneInbox]>),
+}
+
+/// Runtime switch `flush-compress-nonblocking`: a SHARED-pool compress worker
+/// whose target lane's writer channel is full parks the unit in that lane's
+/// [`LaneInbox`] and moves on to its next unit, instead of blocking on the one
+/// full lane. Off = the blocking send, as before. Private pools (`Fixed`) are
+/// unaffected: a worker that only feeds one lane has nothing else to do.
+///
+/// Why: nvme-box 2026-11-02, 4 KiB pure write at QD256 — the 8 shared compress
+/// workers spent 4.6 thread-equivalents blocked sending to a few full lanes
+/// (mean writer-channel length at send 206 of 1024) while the other lanes'
+/// writers waited for units, and units already older than 4 s first appear at
+/// `compress_in`: the convoy behind which a few thousand LV2 entries pinned the
+/// ring's applied frontier for up to ~13 s.
+static COMPRESS_NONBLOCKING: AtomicBool = AtomicBool::new(false);
+/// Units parked in a lane inbox (switch on).
+static INBOX_PUSHES: AtomicU64 = AtomicU64::new(0);
+/// Deepest any lane inbox has been.
+static INBOX_LEN_MAX: AtomicU64 = AtomicU64::new(0);
+
+pub fn compress_nonblocking_enabled() -> bool {
+    COMPRESS_NONBLOCKING.load(Ordering::Relaxed)
+}
+
+pub fn set_compress_nonblocking_enabled(enabled: bool) {
+    COMPRESS_NONBLOCKING.store(enabled, Ordering::Relaxed);
+}
+
+/// `(pushes, len_max)` since start — the switch's self-proof: both move only
+/// under `on`.
+pub fn compress_nonblocking_stats() -> (u64, u64) {
+    (
+        INBOX_PUSHES.load(Ordering::Relaxed),
+        INBOX_LEN_MAX.load(Ordering::Relaxed),
+    )
+}
+
+/// A lane's overflow for compressed units its writer channel had no room for
+/// (`flush-compress-nonblocking` on). The writer takes from it ahead of its
+/// channel. Bounded without a cap of its own: the coalescer admits at most one
+/// ready window of entries per lane, so a lane never has more units in flight.
+#[derive(Default)]
+pub(crate) struct LaneInbox {
+    units: parking_lot::Mutex<VecDeque<CompressedUnit>>,
+    len: AtomicUsize,
+}
+
+impl LaneInbox {
+    fn push(&self, unit: CompressedUnit) {
+        let mut units = self.units.lock();
+        units.push_back(unit);
+        self.len.store(units.len(), Ordering::Release);
+        INBOX_PUSHES.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::record_counter_max(&INBOX_LEN_MAX, units.len() as u64);
+    }
+
+    pub(crate) fn pop(&self) -> Option<CompressedUnit> {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut units = self.units.lock();
+        let unit = units.pop_front();
+        self.len.store(units.len(), Ordering::Release);
+        unit
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
 }
 
 impl CompressRoute {
     fn send(&self, unit: CompressedUnit) -> Result<(), crossbeam_channel::SendError<CompressedUnit>> {
         match self {
             CompressRoute::Fixed(tx) => tx.send(unit),
-            CompressRoute::Shared(txs) => txs[unit.shard_idx].send(unit),
+            CompressRoute::Shared(txs, inboxes) => {
+                let lane = unit.shard_idx;
+                if !compress_nonblocking_enabled() {
+                    return txs[lane].send(unit);
+                }
+                match txs[lane].try_send(unit) {
+                    Ok(()) => Ok(()),
+                    Err(crossbeam_channel::TrySendError::Full(unit)) => {
+                        inboxes[lane].push(unit);
+                        Ok(())
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(unit)) => {
+                        Err(crossbeam_channel::SendError(unit))
+                    }
+                }
+            }
         }
     }
 
@@ -54,7 +138,7 @@ impl CompressRoute {
             CompressRoute::Fixed(tx) => tx.len(),
             // Only used for a send-latency metric; approximate with the
             // first lane rather than summing every shard's queue depth.
-            CompressRoute::Shared(txs) => txs.first().map(Sender::len).unwrap_or(0),
+            CompressRoute::Shared(txs, _) => txs.first().map(Sender::len).unwrap_or(0),
         }
     }
 }
@@ -520,6 +604,12 @@ pub(crate) use writer::TARGET_OPS_PER_COMMIT;
 /// Split of unplaceable uncompressed units — see `split_unplaceable_raw_units`.
 /// Public because the IPC surface flips it live.
 pub use writer::{raw_split_enabled, set_raw_split_enabled};
+/// Dedup hit completer switches — see `stages::hit_completer`. Public because
+/// the IPC surface flips them live.
+pub use stages::hit_completer::{
+    dedup_async_hit_enabled, dedup_async_hit_stats, dedup_hit_batch, set_dedup_async_hit_enabled,
+    set_dedup_hit_batch,
+};
 /// LV3 write-bundle width (design D1) — see
 /// [`crate::config::FlushConfig::stripe_run_max_stripes`]. Public because the IPC
 /// surface flips it in a running engine; the A/B has to happen inside one process.

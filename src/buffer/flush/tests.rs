@@ -176,6 +176,7 @@ fn make_unit(fill: u8, seq: u64) -> CompressedUnit {
         dedup_skipped: false,
         compression_bypassed: false,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     }
 }
 
@@ -208,6 +209,7 @@ fn make_raw_unit_at(start_lba: u64, lba_count: u32, first_byte: u8, seq: u64) ->
         dedup_skipped: false,
         compression_bypassed: false,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     }
 }
 
@@ -229,6 +231,7 @@ fn make_packed_unit(fill: u8, seq: u64) -> CompressedUnit {
         dedup_skipped: false,
         compression_bypassed: false,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     }
 }
 
@@ -250,6 +253,7 @@ fn make_packed_unit_at(fill: u8, seq: u64, lba: u64) -> CompressedUnit {
         dedup_skipped: false,
         compression_bypassed: false,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     }
 }
 

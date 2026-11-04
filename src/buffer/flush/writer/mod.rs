@@ -304,6 +304,9 @@ impl BufferFlusher {
     pub(super) fn writer_loop(
         shard_idx: usize,
         rx: &Receiver<CompressedUnit>,
+        // Units the shared compress pool parked because `rx` was full
+        // (`flush-compress-nonblocking`). Taken ahead of `rx`: they are older.
+        inbox: Option<&LaneInbox>,
         pool: &WriteBufferPool,
         meta: &MetaStore,
         lifecycle: &VolumeLifecycleManager,
@@ -388,7 +391,8 @@ impl BufferFlusher {
                 commit_workers_per_volume,
             );
 
-            let first = match rx.recv_timeout(Duration::from_millis(50)) {
+            let parked = inbox.and_then(LaneInbox::pop);
+            let first = match parked.map(Ok).unwrap_or_else(|| rx.recv_timeout(Duration::from_millis(50))) {
                 Ok(unit) => unit,
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     if let Some(sealed) = packer.flush_open_slot() {
@@ -440,7 +444,8 @@ impl BufferFlusher {
             // mean compress/dedup is ahead of the writer — i.e. the
             // bottleneck is downstream (metadb commit / LV3 IO), not the
             // upstream pipeline.
-            let rx_pending_at_start = rx.len() as u64 + 1; // +1 for `first`
+            let rx_pending_at_start =
+                rx.len() as u64 + inbox.map_or(0, LaneInbox::len) as u64 + 1; // +1 for `first`
             crate::metrics::record_counter_max(
                 &metrics.flush_writer_rx_pending_max,
                 rx_pending_at_start,
@@ -473,7 +478,11 @@ impl BufferFlusher {
             let batch_target_bytes = writer_batch_target_bytes();
             let drain_deadline = Instant::now() + batch_coalesce;
             while incoming.len() < writer_batch_limit {
-                match rx.try_recv() {
+                let next = match inbox.and_then(LaneInbox::pop) {
+                    Some(unit) => Ok(unit),
+                    None => rx.try_recv(),
+                };
+                match next {
                     Ok(unit) => {
                         batch_bytes += unit.payload_len();
                         incoming.push(unit);
@@ -497,6 +506,11 @@ impl BufferFlusher {
                 }
             }
             let drained_units = incoming.len() as u64;
+            for unit in &incoming {
+                metrics
+                    .flush_unit_age
+                    .record_since(crate::metrics::FlushUnitStage::WriterIn, unit.coalesced_at);
+            }
             metrics.flush_writer_cycles.fetch_add(1, Ordering::Relaxed);
             if incoming.len() == writer_batch_limit {
                 metrics
@@ -714,8 +728,13 @@ impl BufferFlusher {
         // Shutdown is an explicit durability boundary: bounded padding is
         // preferable to leaving durable LV2 entries unapplied indefinitely.
         flush_pt_batch!(pt_carry, pt_carry_seqs, pt_carry_completions);
-        // Drain remaining on shutdown (use per-unit path for simplicity).
-        while let Ok(unit) = rx.try_recv() {
+        // Drain remaining on shutdown (use per-unit path for simplicity). The
+        // channel is disconnected here, so every compress worker has exited
+        // and the inbox can no longer grow.
+        while let Some(unit) = inbox
+            .and_then(LaneInbox::pop)
+            .or_else(|| rx.try_recv().ok())
+        {
             Self::handle_compressed_unit(
                 shard_idx,
                 unit,

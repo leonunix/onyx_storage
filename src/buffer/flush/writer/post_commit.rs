@@ -55,6 +55,9 @@ pub(in crate::buffer::flush) struct PostCommitJob {
     /// ordering: mark buffer entries first, then let coalescer see the
     /// seqs as completed.
     pub done_seqs: Vec<u64>,
+    /// Coalesce stamp of the oldest unit behind this job, for the
+    /// `post_commit_in` / `applied` stages of `metrics::FlushUnitAgeStats`.
+    pub oldest_coalesced_at: Option<Instant>,
 }
 
 impl PostCommitJob {
@@ -65,6 +68,7 @@ impl PostCommitJob {
             candidate_pairs: Vec::new(),
             stale_repairs: Vec::new(),
             done_seqs: Vec::new(),
+            oldest_coalesced_at: None,
         }
     }
 
@@ -92,6 +96,11 @@ impl BufferFlusher {
         lane_done_txs: &[Sender<Vec<u64>>],
     ) {
         while let Ok(job) = rx.recv() {
+            if let Some(oldest) = job.oldest_coalesced_at {
+                metrics
+                    .flush_unit_age
+                    .record_since(crate::metrics::FlushUnitStage::PostCommitIn, oldest);
+            }
             if !job.mark_ranges.is_empty() {
                 let mark_start = Instant::now();
                 for (seq, lba_start, lba_count) in &job.mark_ranges {
@@ -104,6 +113,11 @@ impl BufferFlusher {
                     }
                 }
                 Self::record_elapsed(&metrics.flush_writer_mark_flushed_ns, mark_start);
+                if let Some(oldest) = job.oldest_coalesced_at {
+                    metrics
+                        .flush_unit_age
+                        .record_since(crate::metrics::FlushUnitStage::Applied, oldest);
+                }
             }
 
             if !job.candidate_pairs.is_empty() {

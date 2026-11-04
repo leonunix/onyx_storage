@@ -369,6 +369,29 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip the shared compress pool's hand-off to the writer lanes:
+    /// `on` = a unit whose lane channel is full is parked in that lane's inbox
+    /// and the worker moves on; `off` = the worker blocks on the full lane (the
+    /// old behaviour). Default `off`.
+    FlushCompressNonblocking {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or flip who commits a dedup worker's verified hits: `on` = the hit
+    /// completer, so the worker and the batch's misses never wait on the
+    /// answer; `off` = the worker commits and blocks (the old behaviour).
+    /// Default `off`.
+    DedupAsyncHit {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or set the hit completer's batching: up to `max_hits` remaps per
+    /// metadb transaction, waiting at most `max_wait_us` for more. `0 0` =
+    /// never wait, issue whatever has arrived (the default).
+    DedupHitBatch {
+        max_hits: Option<u64>,
+        max_wait_us: Option<u64>,
+    },
     /// Read or flip the parallel reclaim workers (`gc.reclaim_workers`): `on`
     /// = the workers reclaim the retired set continuously, each over its own
     /// slice of shards; `off` = the GC cycle reclaims (the old behaviour).
@@ -1862,6 +1885,61 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("raw-split {s}"),
                 None => "raw-split".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::DedupAsyncHit { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "dedup-async-hit talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("dedup-async-hit {s}"),
+                None => "dedup-async-hit".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::DedupHitBatch {
+            max_hits,
+            max_wait_us,
+        } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "dedup-hit-batch talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match (max_hits, max_wait_us) {
+                (Some(h), Some(w)) => format!("dedup-hit-batch {h} {w}"),
+                (None, None) => "dedup-hit-batch".to_string(),
+                _ => anyhow::bail!("dedup-hit-batch takes both <max_hits> and <max_wait_us>, or neither"),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::FlushCompressNonblocking { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "flush-compress-nonblocking talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("flush-compress-nonblocking {s}"),
+                None => "flush-compress-nonblocking".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

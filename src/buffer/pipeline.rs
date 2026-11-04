@@ -95,6 +95,11 @@ pub struct CoalesceUnit {
     /// with the original unit's full seqs. When None, the writer sends done_tx
     /// directly using this unit's own seq_lba_ranges (normal non-dedup path).
     pub dedup_completion: Option<Arc<DedupCompletion>>,
+    /// When the coalescer built this unit. Every unit derived from it (dedup
+    /// split, compressed unit, single-block split) inherits the stamp, so each
+    /// flusher hand-off can record how old the unit is when it arrives — see
+    /// `metrics::FlushUnitAgeStats`.
+    pub coalesced_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -279,6 +284,8 @@ pub struct CompressedUnit {
     pub compression_bypassed: bool,
     /// See CoalesceUnit::dedup_completion.
     pub dedup_completion: Option<Arc<DedupCompletion>>,
+    /// See CoalesceUnit::coalesced_at.
+    pub coalesced_at: Instant,
 }
 
 impl CompressedUnit {
@@ -345,6 +352,7 @@ impl CompressedUnit {
             dedup_skipped: self.dedup_skipped,
             compression_bypassed: self.compression_bypassed,
             dedup_completion: Some(completion),
+            coalesced_at: self.coalesced_at,
         }
     }
 }
@@ -579,6 +587,7 @@ fn coalesce_slices(
                 block_hashes: None,
                 dedup_stale_repairs: None,
                 dedup_completion: None,
+                coalesced_at: phase4_start,
             });
         }
     }

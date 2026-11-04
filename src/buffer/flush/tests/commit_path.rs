@@ -409,6 +409,7 @@ fn passthrough_commit_job_keeps_500_lbas_in_one_transaction() {
             dedup_skipped: false,
             compression_bypassed: false,
             dedup_completion: None,
+            coalesced_at: std::time::Instant::now(),
         };
         units.push(super::writer::UnitCommitData {
             shard_idx: 0,
@@ -1303,6 +1304,7 @@ fn writer_flushes_packed_open_slot_while_lane_stays_busy() {
         BufferFlusher::writer_loop(
             0,
             &rx,
+            None,
             &pool_w,
             &meta_w,
             &lifecycle_w,
@@ -1765,6 +1767,7 @@ fn arena_recycled_slot_does_not_leak_into_stripe_padding() {
             dedup_skipped: false,
             compression_bypassed: false,
             dedup_completion: None,
+            coalesced_at: std::time::Instant::now(),
         });
         seqs_per_unit.push(vec![seq]);
     }

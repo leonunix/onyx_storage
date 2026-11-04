@@ -30,6 +30,10 @@ struct PreparedDedupUnit {
     /// One bit per logical block so a persistent-index reject followed by the
     /// same candidate-cache reject is counted once, not twice.
     dedup_target_rejected: Vec<bool>,
+    /// Hits that passed every worker-side filter but whose remap commit is
+    /// left to the hit completer (`dedup-async-hit` on). Same shape as
+    /// `valid_hits`; always empty when the switch is off.
+    deferred_hits: Vec<(usize, BlockmapValue, ContentHash)>,
 }
 
 type DedupHitChunkEntry = (usize, usize, Lba, BlockmapValue, ContentHash);
@@ -68,10 +72,29 @@ impl BufferFlusher {
         commit_worker_txs: &[Sender<writer::CommitJob>],
         commit_workers_per_volume: usize,
         commit_pipeline_depth: usize,
+        // The hit completer's intake (shared pool only). `None` keeps every
+        // hit commit on this worker whatever `dedup-async-hit` says.
+        hit_tx: Option<&Sender<super::hit_completer::HitHandoff>>,
     ) {
         let pipeline_depth = commit_pipeline_depth.max(1);
         let mut pending_batches: VecDeque<PendingPreparedDedupBatch> = VecDeque::new();
         loop {
+            // Batches issued before `dedup-async-hit` was switched on: nothing
+            // pushes behind them any more, so finish them now rather than
+            // leaving them for an idle timeout a busy worker never reaches.
+            if hit_tx.is_some()
+                && super::hit_completer::dedup_async_hit_enabled()
+                && !pending_batches.is_empty()
+            {
+                while let Some(pending) = pending_batches.pop_front() {
+                    if !Self::finish_pending_prepared_batch(
+                        shard_idx, pending, miss_route, pool, done_route, metrics, cleanup_tx,
+                        candidate,
+                    ) {
+                        return;
+                    }
+                }
+            }
             if pending_batches.len() >= pipeline_depth {
                 let pending = pending_batches
                     .pop_front()
@@ -131,6 +154,11 @@ impl BufferFlusher {
                     Ok(unit) => batch.push(unit),
                     Err(_) => break,
                 }
+            }
+            for unit in &batch {
+                metrics
+                    .flush_unit_age
+                    .record_since(crate::metrics::FlushUnitStage::DedupIn, unit.coalesced_at);
             }
 
             let mut prepared = Vec::with_capacity(batch.len());
@@ -194,9 +222,11 @@ impl BufferFlusher {
             if let Some(rp) = read_pool {
                 Self::verify_prepared_dedup_hits(&mut prepared, rp, candidate, metrics);
             }
+            let defer_hits = hit_tx.is_some() && super::hit_completer::dedup_async_hit_enabled();
             let chunks = Self::issue_prepared_dedup_hits(
                 shard_idx,
                 &mut prepared,
+                defer_hits,
                 meta,
                 pool,
                 lifecycle,
@@ -206,6 +236,19 @@ impl BufferFlusher {
                 commit_worker_txs,
                 commit_workers_per_volume,
             );
+
+            if defer_hits {
+                let tx = hit_tx.expect("defer_hits implies a completer");
+                if !Self::hand_off_prepared_dedup_batch(prepared, tx, miss_route, pool, done_route, metrics)
+                {
+                    return;
+                }
+                let active_ns = active_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                metrics
+                    .flush_dedup_worker_active_ns
+                    .fetch_add(active_ns, Ordering::Relaxed);
+                continue;
+            }
 
             let pending = PendingPreparedDedupBatch { prepared, chunks };
             if pending.chunks.is_empty() {
@@ -259,6 +302,7 @@ impl BufferFlusher {
             stale_index_repairs: vec![None; lba_count],
             target_guards: Vec::new(),
             dedup_target_rejected: vec![false; lba_count],
+            deferred_hits: Vec::new(),
         }
     }
 
@@ -594,9 +638,15 @@ impl BufferFlusher {
         }
     }
 
+    /// Filter every unit's verified hits and issue their remap commits.
+    /// `defer` (`dedup-async-hit` on) runs the same filters but parks the
+    /// survivors in `deferred_hits` for the hit completer instead of issuing
+    /// them, so the returned chunk list is empty.
+    #[allow(clippy::too_many_arguments)]
     fn issue_prepared_dedup_hits(
         shard_idx: usize,
         prepared: &mut [PreparedDedupUnit],
+        defer: bool,
         meta: &MetaStore,
         pool: &WriteBufferPool,
         lifecycle: &VolumeLifecycleManager,
@@ -684,6 +734,10 @@ impl BufferFlusher {
                             continue;
                         }
                         if maybe_inject_dedup_hit_failure(&vol_id_str, lba).is_ok() {
+                            if defer {
+                                prepared[unit_idx].deferred_hits.push((i, existing_value, hash));
+                                continue;
+                            }
                             pending.push((unit_idx, i, lba, existing_value, hash));
                             if pending.len() >= Self::DEDUP_HIT_COMMIT_BATCH_SIZE {
                                 issued.push(Self::issue_dedup_hit_chunk(
@@ -1012,11 +1066,15 @@ impl BufferFlusher {
             batch_len,
             vol_id_str,
         } = pending;
+        let wait_start = Instant::now();
         let batch_result = response_rx.recv().unwrap_or_else(|_| {
             writer::DedupHitCommitResponse::Failed(
                 "dedup hit commit response disconnected".to_string(),
             )
         });
+        metrics
+            .flush_unit_age
+            .record(crate::metrics::FlushUnitStage::HitCommitWait, wait_start.elapsed());
 
         match batch_result {
             writer::DedupHitCommitResponse::Committed {
@@ -1241,6 +1299,154 @@ impl BufferFlusher {
         true
     }
 
+    /// `dedup-async-hit` on: finish everything in this batch that no longer
+    /// waits on a commit — misses go to compress now, final hits are marked
+    /// applied — and hand the units that still owe a hit remap to the hit
+    /// completer. `false` = a downstream channel is closed.
+    fn hand_off_prepared_dedup_batch(
+        prepared: Vec<PreparedDedupUnit>,
+        hit_tx: &Sender<super::hit_completer::HitHandoff>,
+        miss_route: &MissRoute,
+        pool: &WriteBufferPool,
+        done_route: &DoneRoute,
+        metrics: &EngineMetrics,
+    ) -> bool {
+        let mut remainders = Vec::new();
+        for prepared_unit in prepared {
+            if prepared_unit.deferred_hits.is_empty() {
+                if !Self::finish_prepared_dedup_unit(
+                    0,
+                    prepared_unit,
+                    miss_route,
+                    pool,
+                    done_route,
+                    metrics,
+                ) {
+                    return false;
+                }
+                continue;
+            }
+            match Self::split_off_deferred_hits(prepared_unit, miss_route, pool, metrics) {
+                Some(remainder) => remainders.push(remainder),
+                None => return false,
+            }
+        }
+        if remainders.is_empty() {
+            return true;
+        }
+        super::hit_completer::note_handed_off(remainders.len());
+        hit_tx.send(remainders).is_ok()
+    }
+
+    /// Send a unit's misses on and return what is left for the completer: the
+    /// unit itself (for late misses), its pending hits, and a completion that
+    /// holds one extra count for them, so the unit's seqs are only released
+    /// once the completer has answered every hit.
+    fn split_off_deferred_hits(
+        prepared: PreparedDedupUnit,
+        miss_route: &MissRoute,
+        pool: &WriteBufferPool,
+        metrics: &EngineMetrics,
+    ) -> Option<super::hit_completer::HitRemainder> {
+        let PreparedDedupUnit {
+            unit,
+            is_hit,
+            all_hashes,
+            successful_hit_indices,
+            promote_candidates,
+            stale_index_repairs,
+            target_guards,
+            deferred_hits,
+            ..
+        } = prepared;
+
+        // Hits already final (stale seq, dead generation, zero block): they
+        // are complete now, exactly as in `finish_prepared_dedup_unit`.
+        let mut completed_indices = successful_hit_indices;
+        completed_indices.sort_unstable();
+        completed_indices.dedup();
+        for i in &completed_indices {
+            Self::mark_lba_applied(pool, &unit, Lba(unit.start_lba.0 + *i as u64));
+        }
+        metrics
+            .dedup_hits
+            .fetch_add(completed_indices.len() as u64, Ordering::Relaxed);
+        metrics.dedup_misses.fetch_add(
+            is_hit.iter().filter(|hit| !**hit).count() as u64,
+            Ordering::Relaxed,
+        );
+
+        // Deferred hits are still `is_hit == true`, so they split the misses
+        // exactly where a synchronous hit would.
+        let miss_ranges = Self::contiguous_ranges(is_hit.iter().map(|hit| !*hit));
+        let all_seqs: Vec<u64> = unit.seq_lba_ranges.iter().map(|(s, _, _)| *s).collect();
+        let completion = crate::buffer::pipeline::DedupCompletion::new(
+            miss_ranges.len() as u32 + 1,
+            all_seqs,
+        );
+        for (start, end) in &miss_ranges {
+            let miss_unit = Self::build_miss_unit(
+                &unit,
+                *start,
+                *end,
+                &all_hashes,
+                &stale_index_repairs,
+                Some(completion.clone()),
+            );
+            let len_before = miss_route.len();
+            let started = Instant::now();
+            let result = miss_route.send(miss_unit);
+            Self::record_stage_send(
+                &metrics.flush_stage_dedup_send_ns,
+                &metrics.flush_stage_dedup_send_ops,
+                &metrics.flush_stage_dedup_send_len_sum,
+                &metrics.flush_stage_dedup_send_len_max,
+                started,
+                len_before,
+            );
+            if result.is_err() {
+                return None;
+            }
+        }
+        Some(super::hit_completer::HitRemainder {
+            unit,
+            all_hashes,
+            stale_index_repairs,
+            target_guards,
+            completion,
+            hits: deferred_hits,
+            promote_candidates,
+        })
+    }
+
+    /// Mark every seq of `unit` that wrote `lba` applied for that LBA.
+    pub(super) fn mark_lba_applied(pool: &WriteBufferPool, unit: &CoalesceUnit, lba: Lba) {
+        for (seq, range_start, range_count) in &unit.seq_lba_ranges {
+            if lba.0 >= range_start.0 && lba.0 < range_start.0 + *range_count as u64 {
+                let _ = pool.mark_applied(*seq, lba, 1);
+            }
+        }
+    }
+
+    /// Half-open `[start, end)` runs of `true` in `flags`.
+    pub(super) fn contiguous_ranges(flags: impl Iterator<Item = bool>) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        let mut run_start: Option<usize> = None;
+        let mut len = 0usize;
+        for (i, flag) in flags.enumerate() {
+            len = i + 1;
+            if flag {
+                run_start.get_or_insert(i);
+            } else if let Some(start) = run_start.take() {
+                ranges.push((start, i));
+            }
+        }
+        if let Some(start) = run_start {
+            ranges.push((start, len));
+        }
+        ranges
+    }
+
     /// Build a CoalesceUnit from a contiguous range of miss blocks [start, end).
 
     pub(super) fn build_miss_unit(
@@ -1296,6 +1502,7 @@ impl BufferFlusher {
                 None
             },
             dedup_completion,
+            coalesced_at: original.coalesced_at,
         }
     }
 }
@@ -1385,6 +1592,7 @@ mod relocation_tests {
             block_hashes: None,
             dedup_stale_repairs: None,
             dedup_completion: None,
+            coalesced_at: std::time::Instant::now(),
         };
         let mut prepared = BufferFlusher::prepare_dedup_unit(unit);
         prepared.target_guards.push(guard);

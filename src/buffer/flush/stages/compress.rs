@@ -36,6 +36,9 @@ impl BufferFlusher {
                         .flush_compress_worker_idle_ns
                         .fetch_add(idle_ns, Ordering::Relaxed);
                     let active_start = Instant::now();
+                    metrics
+                        .flush_unit_age
+                        .record_since(crate::metrics::FlushUnitStage::CompressIn, unit.coalesced_at);
                     let CoalesceUnit {
                         shard_idx,
                         vol_id,
@@ -49,6 +52,7 @@ impl BufferFlusher {
                         block_hashes,
                         dedup_stale_repairs,
                         dedup_completion,
+                        coalesced_at,
                     } = unit;
 
                     let original_size = raw_blocks.len() * BLOCK_SIZE as usize;
@@ -213,6 +217,7 @@ impl BufferFlusher {
                         dedup_skipped,
                         compression_bypassed,
                         dedup_completion,
+                        coalesced_at,
                     };
 
                     let len_before = route.len();

@@ -961,6 +961,103 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Who commits a dedup worker's verified hits: the worker itself,
+                // blocking on the answer (off), or the hit completer (on).
+                // `handed_off` / `late_miss_units` / `hit_txs` move only under `on`.
+                "dedup-async-hit" => {
+                    use crate::buffer::flush as fl;
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                fl::set_dedup_async_hit_enabled(true);
+                                tracing::info!("dedup hit remaps: committed by the hit completer");
+                            }
+                            "off" | "false" | "0" => {
+                                fl::set_dedup_async_hit_enabled(false);
+                                tracing::info!("dedup hit remaps: committed by the worker");
+                            }
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: dedup-async-hit [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (handed_off, late, txs, tx_hits) = fl::dedup_async_hit_stats();
+                    let msg = format!(
+                        "handed_off={handed_off} late_miss_units={late} hit_txs={txs} hit_tx_hits={tx_hits}\n{}\nok\n",
+                        if fl::dedup_async_hit_enabled() { "on" } else { "off" }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // How the hit completer batches remaps: up to <max_hits> per
+                // transaction, waiting at most <max_wait_us> for more. 0 0 =
+                // never wait, issue what has arrived (the default).
+                "dedup-hit-batch" => {
+                    use crate::buffer::flush as fl;
+                    if parts.len() >= 3 {
+                        match (parts[1].parse::<u64>(), parts[2].parse::<u64>()) {
+                            (Ok(max_hits), Ok(wait_us)) => {
+                                fl::set_dedup_hit_batch(max_hits, wait_us);
+                                tracing::info!(max_hits, wait_us, "dedup hit completer batching set");
+                            }
+                            _ => {
+                                let _ = stream.write_all(
+                                    b"error: usage: dedup-hit-batch [<max_hits> <max_wait_us>]\n",
+                                );
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    } else if parts.len() == 2 {
+                        let _ = stream.write_all(
+                            b"error: usage: dedup-hit-batch [<max_hits> <max_wait_us>]\n",
+                        );
+                        let _ = stream.flush();
+                        continue;
+                    }
+                    let (max_hits, wait_us) = fl::dedup_hit_batch();
+                    let (_, _, txs, tx_hits) = fl::dedup_async_hit_stats();
+                    let msg = format!(
+                        "max_hits={max_hits} max_wait_us={wait_us} hit_txs={txs} hit_tx_hits={tx_hits}\nok\n"
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // Shared compress pool -> writer hand-off: block on a full lane
+                // (off) or park the unit in that lane's inbox (on). `pushes` /
+                // `len_max` move only under `on`.
+                "flush-compress-nonblocking" => {
+                    use crate::buffer::flush as fl;
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                fl::set_compress_nonblocking_enabled(true);
+                                tracing::info!("compress -> writer hand-off: park on a full lane");
+                            }
+                            "off" | "false" | "0" => {
+                                fl::set_compress_nonblocking_enabled(false);
+                                tracing::info!("compress -> writer hand-off: block on a full lane");
+                            }
+                            _ => {
+                                let _ = stream.write_all(
+                                    b"error: usage: flush-compress-nonblocking [on|off]\n",
+                                );
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                    }
+                    let (pushes, len_max) = fl::compress_nonblocking_stats();
+                    let msg = format!(
+                        "pushes={pushes} len_max={len_max}\n{}\nok\n",
+                        if fl::compress_nonblocking_enabled() { "on" } else { "off" }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Who reclaims the retired set: the GC cycle (off) or the parallel
                 // reclaim workers (on). The reply's counters are the self-proof:
                 // `passes`/`blocks` move only under `on`.
@@ -3073,6 +3170,8 @@ pub fn send_chunklet_command(socket_path: &Path, command: &str) -> OnyxResult<Ve
     let lines = send_ipc_command(socket_path, command)?;
     Ok(lines.into_iter().filter(|l| l != "ok").collect())
 }
+
+
 
 /// Parse the `ok <value>` terminator from an IPC reply.
 fn ok_suffix(lines: &[String]) -> Option<&str> {

@@ -48,6 +48,7 @@ fn compress_loop_keeps_none_payload_scattered_until_writer() {
         block_hashes: None,
         dedup_stale_repairs: None,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     })
     .unwrap();
     drop(tx);
@@ -100,6 +101,7 @@ fn compress_loop_bypasses_low_savings_units() {
         block_hashes: None,
         dedup_stale_repairs: None,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     })
     .unwrap();
     drop(tx);
@@ -439,4 +441,200 @@ fn coalesce_write_window_bypasses_at_payload_pressure_threshold() {
         80,
         Duration::ZERO,
     ));
+}
+
+fn compressed_unit_for_lane(shard_idx: usize, lba: u64) -> CompressedUnit {
+    let payload = vec![lba as u8; BLOCK_SIZE as usize];
+    CompressedUnit {
+        shard_idx,
+        vol_id: "flush-race".into(),
+        start_lba: Lba(lba),
+        lba_count: 1,
+        original_size: BLOCK_SIZE,
+        crc32: crc32fast::hash(&payload),
+        payload: CompressedPayload::Contiguous(payload),
+        compression: 0,
+        vol_created_at: 1,
+        seq_lba_ranges: vec![(lba + 1, Lba(lba), 1)],
+        block_hashes: None,
+        dedup_stale_repairs: None,
+        dedup_skipped: false,
+        compression_bypassed: false,
+        dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
+    }
+}
+
+#[test]
+#[serial_test::serial(compress_nonblocking)]
+fn shared_compress_route_parks_units_for_a_full_lane_when_nonblocking() {
+    let (tx0, rx0) = bounded::<CompressedUnit>(1);
+    let (tx1, rx1) = bounded::<CompressedUnit>(1);
+    let inboxes: Arc<[LaneInbox]> = (0..2).map(|_| LaneInbox::default()).collect();
+    let route = CompressRoute::Shared(Arc::from(vec![tx0, tx1]), inboxes.clone());
+
+    set_compress_nonblocking_enabled(true);
+    let (pushes_before, _) = compress_nonblocking_stats();
+    for lba in 0..3 {
+        route.send(compressed_unit_for_lane(0, lba)).unwrap();
+    }
+    // Lane 1 still has room: the full lane 0 must not hold it up.
+    route.send(compressed_unit_for_lane(1, 9)).unwrap();
+    set_compress_nonblocking_enabled(false);
+
+    assert_eq!(rx0.len(), 1, "lane 0 channel holds its one slot");
+    assert_eq!(inboxes[0].len(), 2, "the overflow is parked, not dropped");
+    assert_eq!(rx1.len(), 1);
+    assert_eq!(inboxes[1].len(), 0);
+    let (pushes_after, len_max) = compress_nonblocking_stats();
+    assert!(pushes_after - pushes_before >= 2);
+    assert!(len_max >= 2);
+
+    // Parked units come back oldest first.
+    assert_eq!(inboxes[0].pop().unwrap().start_lba, Lba(1));
+    assert_eq!(inboxes[0].pop().unwrap().start_lba, Lba(2));
+    assert!(inboxes[0].pop().is_none());
+    assert_eq!(rx0.try_recv().unwrap().start_lba, Lba(0));
+}
+
+#[test]
+#[serial_test::serial(compress_nonblocking)]
+fn shared_compress_route_disconnected_lane_still_errors_when_nonblocking() {
+    let (tx0, rx0) = bounded::<CompressedUnit>(1);
+    drop(rx0);
+    let inboxes: Arc<[LaneInbox]> = (0..1).map(|_| LaneInbox::default()).collect();
+    let route = CompressRoute::Shared(Arc::from(vec![tx0]), inboxes.clone());
+    set_compress_nonblocking_enabled(true);
+    let result = route.send(compressed_unit_for_lane(0, 4));
+    set_compress_nonblocking_enabled(false);
+    assert!(result.is_err(), "a closed lane must surface, not park forever");
+    assert_eq!(inboxes[0].len(), 0);
+}
+
+/// End to end through a real flusher: a one-slot writer channel and the shared
+/// compress pool force units into the lane inboxes, and every entry must still
+/// be flushed and mapped exactly as with the blocking hand-off.
+#[test]
+#[serial_test::serial(compress_nonblocking)]
+fn shared_compress_pool_with_nonblocking_handoff_flushes_every_entry() {
+    let (meta, pool, lifecycle, allocator, io_engine, metrics, _meta_dir, _buf, _data) =
+        setup_flush_test_env();
+    super::super::runtime::TEST_WRITE_CHANNEL_CAP.store(1, Ordering::Relaxed);
+    set_compress_nonblocking_enabled(true);
+    let (pushes_before, _) = compress_nonblocking_stats();
+
+    let entries = 200u64;
+    for lba in 0..entries {
+        let payload: Vec<u8> = (0..BLOCK_SIZE as usize)
+            .map(|i| (lba as u8).wrapping_add(i as u8))
+            .collect();
+        pool.append("flush-race", Lba(30_000 + lba), 1, &payload, 1).unwrap();
+    }
+    let config = FlushConfig {
+        shared_compress_pool: true,
+        ..FlushConfig::default()
+    };
+    let mut flusher = BufferFlusher::start_with_metrics(
+        pool.clone(),
+        meta.clone(),
+        lifecycle,
+        allocator,
+        io_engine,
+        None,
+        &config,
+        &crate::dedup::config::DedupConfig::default(),
+        metrics,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while pool.pending_count() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    flusher.stop();
+    let (pushes_after, _) = compress_nonblocking_stats();
+    set_compress_nonblocking_enabled(false);
+    super::super::runtime::TEST_WRITE_CHANNEL_CAP.store(0, Ordering::Relaxed);
+
+    assert_eq!(pool.pending_count(), 0, "every entry flushed");
+    let vol = VolumeId("flush-race".into());
+    for lba in 0..entries {
+        assert!(
+            meta.get_mapping(&vol, Lba(30_000 + lba)).unwrap().is_some(),
+            "lba {} mapped",
+            30_000 + lba
+        );
+    }
+    assert!(
+        pushes_after > pushes_before,
+        "a one-slot channel under the shared pool must have parked units"
+    );
+}
+
+/// The hit completer wired into a real flusher (shared dedup pool): duplicate
+/// writes are committed through it, every entry is flushed and mapped, and
+/// `stop()` joins the completer between dedup and compress without hanging.
+#[test]
+#[serial_test::serial(dedup_async_hit)]
+fn async_dedup_hits_flush_through_a_real_flusher_and_stop_cleanly() {
+    let (meta, pool, lifecycle, allocator, io_engine, metrics, _meta_dir, _buf, _data) =
+        setup_flush_test_env();
+    let dedup = crate::dedup::config::DedupConfig {
+        enabled: true,
+        shared_pool: true,
+        ..Default::default()
+    };
+    let config = FlushConfig::default();
+    let start = |pool: &Arc<WriteBufferPool>| {
+        BufferFlusher::start_with_metrics(
+            pool.clone(),
+            meta.clone(),
+            lifecycle.clone(),
+            allocator.clone(),
+            io_engine.clone(),
+            None,
+            &config,
+            &dedup,
+            metrics.clone(),
+        )
+    };
+    let wait_drained = |pool: &WriteBufferPool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while pool.pending_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pool.pending_count()
+    };
+    crate::buffer::flush::set_dedup_async_hit_enabled(true);
+    crate::buffer::flush::set_dedup_hit_batch(512, 5_000);
+    let (handed_before, _, txs_before, _) = crate::buffer::flush::dedup_async_hit_stats();
+
+    let source = vec![0x3Cu8; BLOCK_SIZE as usize];
+    let mut flusher = start(&pool);
+    // First copy: a fresh miss that seeds the candidate cache once committed.
+    pool.append("flush-race", Lba(50_000), 1, &source, 1).unwrap();
+    assert_eq!(wait_drained(&pool), 0);
+    for lba in 1..=64u64 {
+        pool.append("flush-race", Lba(50_000 + 2 * lba), 1, &source, 1).unwrap();
+    }
+    let left = wait_drained(&pool);
+    flusher.stop();
+    let (handed_after, _, txs_after, _) = crate::buffer::flush::dedup_async_hit_stats();
+    crate::buffer::flush::set_dedup_hit_batch(0, 0);
+    crate::buffer::flush::set_dedup_async_hit_enabled(false);
+
+    assert_eq!(left, 0, "every entry flushed");
+    let vol = VolumeId("flush-race".into());
+    let seed = meta.get_mapping(&vol, Lba(50_000)).unwrap().expect("seed mapped");
+    let mut shared = 0;
+    for lba in 1..=64u64 {
+        let mapping = meta
+            .get_mapping(&vol, Lba(50_000 + 2 * lba))
+            .unwrap()
+            .expect("duplicate mapped");
+        if mapping.pba == seed.pba {
+            shared += 1;
+        }
+    }
+    assert!(shared > 0, "duplicates resolved to the seed block through dedup");
+    assert!(handed_after > handed_before, "hits went through the completer");
+    assert!(txs_after > txs_before);
 }

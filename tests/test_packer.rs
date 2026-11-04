@@ -23,6 +23,7 @@ fn make_unit(vol_id: &str, start_lba: u64, lba_count: u32, data_size: usize) -> 
         dedup_skipped: false,
         compression_bypassed: false,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     }
 }
 

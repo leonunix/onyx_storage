@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Per-stage LV2 latency percentiles from two metrics-json samples."""
+"""Per-stage LV2 latency percentiles from two metrics-json samples.
+
+    lv2_stage_latency.py [seconds]          # two live samples, seconds apart
+    lv2_stage_latency.py --dump FILE        # save one sample
+    lv2_stage_latency.py FILE_A FILE_B      # difference two saved samples
+"""
 import json, os, socket, sys, time
 
 SOCK = os.environ.get("ONYX_SOCKET", "/tmp/onyx-storage-nvme.sock")
@@ -65,9 +70,19 @@ def mean_ub(buckets, bounds):
     return acc / total
 
 
-a = fetch()
-time.sleep(float(sys.argv[1]) if len(sys.argv) > 1 else 30)
-b = fetch()
+# `lv2_stage_latency.py [seconds]` samples live; `--dump FILE` saves one
+# sample for a harness to difference later; `FILE_A FILE_B` reads two saved ones.
+args = sys.argv[1:]
+if args[:1] == ["--dump"]:
+    with open(args[1], "w") as out:
+        json.dump(fetch(), out)
+    sys.exit(0)
+if len(args) == 2:
+    a, b = (json.load(open(path)) for path in args)
+else:
+    a = fetch()
+    time.sleep(float(args[0]) if args else 30)
+    b = fetch()
 bounds = b["buffer_lv2_latency_bucket_upper_bounds_ns"]
 print("%-20s %10s %10s %10s %10s %10s %12s" % (
     "stage", "mean<= us", "p50 us", "p90 us", "p99 us", "p999 us", "samples"))

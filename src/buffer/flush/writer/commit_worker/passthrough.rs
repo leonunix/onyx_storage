@@ -101,6 +101,12 @@ impl BufferFlusher {
     ) {
         let total_start = Instant::now();
         let PassthroughCommitJob { vol_id, units, .. } = job;
+        for ucd in &units {
+            metrics
+                .flush_unit_age
+                .record_since(crate::metrics::FlushUnitStage::CommitStart, ucd.unit.coalesced_at);
+        }
+        let oldest_coalesced_at = units.iter().map(|ucd| ucd.unit.coalesced_at).min();
 
         // Acquire lifecycle read lock for this volume only — all units
         // in the job target the same volume by construction. Held
@@ -537,6 +543,7 @@ impl BufferFlusher {
                 candidate_pairs: Vec::new(),
                 stale_repairs: Vec::new(),
                 done_seqs,
+                oldest_coalesced_at,
             };
             if let Err(err) = post_commit_tx.send(post_job) {
                 let job = err.0;

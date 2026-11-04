@@ -229,6 +229,13 @@ pub struct ChunkletSubmitClassSnapshot {
     pub build_ns: u64,
     pub bounce_ns: u64,
     pub wait_ns: u64,
+    /// `uring-spin`: waits that found their CQEs while spinning (sleeps that
+    /// never happened), waits that spun out the budget and slept anyway, and
+    /// the time spent spinning (inside `wait_ns`). All zero while the class does
+    /// not spin.
+    pub spin_hits: u64,
+    pub spin_misses: u64,
+    pub spin_ns: u64,
 }
 
 impl From<onyx_chunklet::WritePathStats> for ChunkletWritePathSnapshot {
@@ -269,6 +276,9 @@ impl From<onyx_chunklet::WritePathStats> for ChunkletWritePathSnapshot {
                     build_ns: c.build_ns,
                     bounce_ns: c.bounce_ns(),
                     wait_ns: c.wait_ns,
+                    spin_hits: c.spin_hits,
+                    spin_misses: c.spin_misses,
+                    spin_ns: c.spin_ns,
                 })
                 .collect(),
         }
@@ -302,7 +312,7 @@ impl From<onyx_chunklet::io::IoExecutionSnapshot> for ChunkletIoExecutionSnapsho
     }
 }
 
-fn chunklet_io_class_label(class: onyx_chunklet::io::IoClass) -> &'static str {
+pub(crate) fn chunklet_io_class_label(class: onyx_chunklet::io::IoClass) -> &'static str {
     match class {
         onyx_chunklet::io::IoClass::Foreground => "foreground",
         onyx_chunklet::io::IoClass::DrainData => "drain_data",
@@ -577,7 +587,7 @@ impl EngineStatusSnapshot {
                     out,
                     "chunklet_submit_{}: calls={} waves={} enters={} ops={} sqes={} \
                      bounce_bytes={} bounce_allocs={} group_ns={} copy_ns={} build_ns={} \
-                     bounce_ns={} wait_ns={}",
+                     bounce_ns={} wait_ns={} spin_hits={} spin_misses={} spin_ns={}",
                     c.class,
                     c.calls,
                     c.waves,
@@ -591,6 +601,9 @@ impl EngineStatusSnapshot {
                     c.build_ns,
                     c.bounce_ns,
                     c.wait_ns,
+                    c.spin_hits,
+                    c.spin_misses,
+                    c.spin_ns,
                 );
             }
         }
@@ -1983,6 +1996,11 @@ impl EngineStatusSnapshot {
             self.metrics.flush_coalesce_admit_skip_other,
             self.metrics.flush_coalesce_loop_ns,
             self.metrics.flush_coalesce_loop_iters,
+        );
+        let _ = writeln!(
+            out,
+            "flush_unit_age: {}",
+            crate::metrics::FlushUnitAgeStats::render(&self.metrics.flush_unit_age),
         );
         let _ = writeln!(
             out,

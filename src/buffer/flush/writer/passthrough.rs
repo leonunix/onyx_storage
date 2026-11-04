@@ -1588,6 +1588,9 @@ impl BufferFlusher {
             let pba = pbas[i].expect("pba present for non-failed unit");
             let blocks = alloc_blocks[i];
             let vol = unit.vol_id.clone();
+            metrics
+                .flush_unit_age
+                .record_since(crate::metrics::FlushUnitStage::CommitQueued, unit.coalesced_at);
             per_volume.entry(vol).or_default().push(UnitCommitData {
                 shard_idx,
                 unit,

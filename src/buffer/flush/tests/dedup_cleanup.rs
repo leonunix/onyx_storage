@@ -504,6 +504,7 @@ fn dedup_worker_batches_hits_across_units() {
                 block_hashes: None,
                 dedup_stale_repairs: None,
                 dedup_completion: None,
+                coalesced_at: std::time::Instant::now(),
             })
             .unwrap();
     }
@@ -533,6 +534,7 @@ fn dedup_worker_batches_hits_across_units() {
         &[],
         1,
         8,
+        None,
     );
     drop(miss_tx);
 
@@ -615,6 +617,7 @@ fn dedup_worker_routes_relocation_self_hit_to_miss() {
             block_hashes: None,
             dedup_stale_repairs: None,
             dedup_completion: None,
+            coalesced_at: std::time::Instant::now(),
         })
         .unwrap();
     drop(dedup_tx);
@@ -642,6 +645,7 @@ fn dedup_worker_routes_relocation_self_hit_to_miss() {
         &[],
         1,
         8,
+        None,
     );
     drop(miss_tx);
 
@@ -693,6 +697,7 @@ fn dedup_worker_keeps_unsplit_all_miss_on_direct_completion_path() {
         block_hashes: None,
         dedup_stale_repairs: None,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     };
 
     let (dedup_tx, dedup_rx) = bounded::<CoalesceUnit>(4);
@@ -721,6 +726,7 @@ fn dedup_worker_keeps_unsplit_all_miss_on_direct_completion_path() {
         &[],
         1,
         1,
+        None,
     );
     drop(miss_tx);
 
@@ -796,6 +802,7 @@ fn dedup_worker_shared_pool_routes_miss_and_done_by_unit_shard_idx() {
         block_hashes: None,
         dedup_stale_repairs: None,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     };
 
     // Unit B (shard 1): a unique non-zero block with no dedup_index /
@@ -819,6 +826,7 @@ fn dedup_worker_shared_pool_routes_miss_and_done_by_unit_shard_idx() {
         block_hashes: None,
         dedup_stale_repairs: None,
         dedup_completion: None,
+        coalesced_at: std::time::Instant::now(),
     };
 
     dedup_tx.send(unit_a).unwrap();
@@ -848,6 +856,7 @@ fn dedup_worker_shared_pool_routes_miss_and_done_by_unit_shard_idx() {
         &[],
         1,
         1,
+        None,
     );
     drop(miss_route);
     drop(done_route);
@@ -1102,4 +1111,272 @@ fn heat_pressure_suppresses_defer() {
     assert_eq!(reclaimed, 1, "pressure suppresses defer → freed");
     assert!(allocator.is_free(free_pba));
     assert_eq!(metrics.gc_heat_defer_suppressed.load(Relaxed), 1);
+}
+
+/// Setup for the hit-completer tests: a persistent dedup entry every unit's
+/// first LBA hits, and `units` two-LBA units (LBA 0 = duplicate, LBA 1 =
+/// unique) queued for one `dedup_loop` call.
+fn async_hit_units(
+    meta: &MetaStore,
+    pool: &WriteBufferPool,
+    base_lba: u64,
+    first_seq: u64,
+    units: u64,
+) -> (Receiver<CoalesceUnit>, Vec<u8>) {
+    let source = vec![0x5Du8; BLOCK_SIZE as usize];
+    let hash: ContentHash = crate::meta::schema::compute_content_hash(&source);
+    meta.set_refcount(Pba(91), 1).unwrap();
+    meta.put_dedup_entries(&[(
+        hash,
+        DedupEntry {
+            pba: Pba(91),
+            slot_offset: 0,
+            compression: 0,
+            unit_compressed_size: BLOCK_SIZE,
+            unit_original_size: BLOCK_SIZE,
+            unit_lba_count: 1,
+            offset_in_unit: 0,
+            crc32: crc32fast::hash(&source),
+        },
+    )])
+    .unwrap();
+    let (tx, rx) = bounded::<CoalesceUnit>(units as usize + 1);
+    for u in 0..units {
+        let lba = Lba(base_lba + 2 * u);
+        let seq = first_seq + u;
+        pool.note_latest_lba_seq_for_test("flush-race", lba, seq, 1);
+        pool.note_latest_lba_seq_for_test("flush-race", Lba(lba.0 + 1), seq, 1);
+        let mut unique = vec![0u8; BLOCK_SIZE as usize];
+        unique[..8].copy_from_slice(&(lba.0 + 0xABCD).to_le_bytes());
+        unique[8] = 1;
+        let mut payload = source.clone();
+        payload.extend_from_slice(&unique);
+        let payload = crate::mem::payload::Payload::from(payload);
+        tx.send(CoalesceUnit {
+            shard_idx: 0,
+            vol_id: "flush-race".into(),
+            start_lba: lba,
+            lba_count: 2,
+            raw_blocks: (0..2)
+                .map(|i| crate::buffer::pipeline::RawBlockRef {
+                    payload: payload.clone(),
+                    offset: i * BLOCK_SIZE as usize,
+                    relocation_source: None,
+                })
+                .collect(),
+            compression: CompressionAlgo::None,
+            vol_created_at: 1,
+            seq_lba_ranges: vec![(seq, lba, 2)],
+            dedup_skipped: false,
+            block_hashes: None,
+            dedup_stale_repairs: None,
+            dedup_completion: None,
+            coalesced_at: std::time::Instant::now(),
+        })
+        .unwrap();
+    }
+    drop(tx);
+    (rx, source)
+}
+
+/// Answer every dedup-hit job on `jobs` with `answer(hit_count)`; returns the
+/// hit count of each job in arrival order.
+fn fake_hit_commit_worker(
+    jobs: Receiver<writer::CommitJob>,
+    answer: fn(usize) -> writer::DedupHitCommitResponse,
+) -> std::thread::JoinHandle<Vec<usize>> {
+    std::thread::spawn(move || {
+        let mut sizes = Vec::new();
+        while let Ok(job) = jobs.recv() {
+            let writer::CommitJob::DedupHit(job) = job else {
+                panic!("only dedup hit jobs expected");
+            };
+            sizes.push(job.hits.len());
+            let _ = job.response_tx.send(answer(job.hits.len()));
+        }
+        sizes
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dedup_worker_with_completer(
+    batches: Vec<Receiver<CoalesceUnit>>,
+    meta: &Arc<MetaStore>,
+    pool: &Arc<WriteBufferPool>,
+    lifecycle: &VolumeLifecycleManager,
+    allocator: &SpaceAllocator,
+    metrics: &Arc<EngineMetrics>,
+    answer: fn(usize) -> writer::DedupHitCommitResponse,
+) -> (Vec<CoalesceUnit>, Vec<u64>, Vec<usize>) {
+    let (miss_tx, miss_rx) = bounded::<CoalesceUnit>(256);
+    let (done_tx, done_rx) = unbounded::<Vec<u64>>();
+    let (cleanup_tx, _cleanup_rx) = unbounded::<CleanupBatch>();
+    let (job_tx, job_rx) = unbounded::<writer::CommitJob>();
+    let responder = fake_hit_commit_worker(job_rx, answer);
+    let candidate = crate::dedup::CandidateCache::new(8, 64);
+    let miss_route = MissRoute::Fixed(miss_tx.clone());
+    let done_route = DoneRoute::Fixed(done_tx.clone());
+    let (hit_tx, hit_rx) = bounded::<crate::buffer::flush::stages::hit_completer::HitHandoff>(16);
+    let completer = {
+        let miss_route = MissRoute::Fixed(miss_tx.clone());
+        let done_route = DoneRoute::Fixed(done_tx.clone());
+        let (pool, meta, metrics, candidate) =
+            (pool.clone(), meta.clone(), metrics.clone(), candidate.clone());
+        let cleanup_tx = cleanup_tx.clone();
+        let job_tx = job_tx.clone();
+        std::thread::spawn(move || {
+            BufferFlusher::hit_completer_loop(
+                &hit_rx, &miss_route, &done_route, &pool, &meta, &metrics, &cleanup_tx,
+                &candidate, &[job_tx], 1,
+            );
+        })
+    };
+    for dedup_rx in batches {
+        BufferFlusher::dedup_loop(
+            0,
+            &dedup_rx,
+            &miss_route,
+            meta,
+            pool,
+            lifecycle,
+            allocator,
+            &done_route,
+            &AtomicBool::new(true),
+            100,
+            0,
+            metrics,
+            &cleanup_tx,
+            &candidate,
+            None,
+            &[job_tx.clone()],
+            1,
+            8,
+            Some(&hit_tx),
+        );
+    }
+    drop(hit_tx);
+    completer.join().unwrap();
+    drop(job_tx);
+    let job_sizes = responder.join().unwrap();
+    drop(miss_route);
+    drop(miss_tx);
+    let misses: Vec<CoalesceUnit> = miss_rx.try_iter().collect();
+    // Stand in for the writer: release every miss sub-unit's count.
+    let mut done: Vec<u64> = done_rx.try_iter().flatten().collect();
+    for unit in &misses {
+        if let Some(seqs) = unit.dedup_completion.as_ref().and_then(|c| c.decrement()) {
+            done.extend(seqs);
+        }
+    }
+    done.extend(done_rx.try_iter().flatten());
+    done.sort_unstable();
+    (misses, done, job_sizes)
+}
+
+fn accept_all(n: usize) -> writer::DedupHitCommitResponse {
+    writer::DedupHitCommitResponse::Committed {
+        results: vec![DedupHitResult::Accepted(None); n],
+        newly_zeroed: HashMap::new(),
+    }
+}
+
+fn reject_all(n: usize) -> writer::DedupHitCommitResponse {
+    writer::DedupHitCommitResponse::Committed {
+        results: vec![DedupHitResult::Rejected; n],
+        newly_zeroed: HashMap::new(),
+    }
+}
+
+fn fail_all(_n: usize) -> writer::DedupHitCommitResponse {
+    writer::DedupHitCommitResponse::Failed("injected".into())
+}
+
+#[test]
+#[serial_test::serial(dedup_async_hit)]
+fn async_hits_forward_misses_and_complete_each_unit_once() {
+    let (meta, pool, lifecycle, allocator, _io, metrics, _d, _b, _t) = setup_flush_test_env();
+    pool.durable_seq_handle().store(u64::MAX, Ordering::Release);
+    let (rx, _) = async_hit_units(&meta, &pool, 40_000, 100, 4);
+    crate::buffer::flush::set_dedup_async_hit_enabled(true);
+    crate::buffer::flush::set_dedup_hit_batch(0, 0);
+    let (late_before, txs_before) = {
+        let (_, late, txs, _) = crate::buffer::flush::dedup_async_hit_stats();
+        (late, txs)
+    };
+    let (misses, done, job_sizes) = run_dedup_worker_with_completer(
+        vec![rx], &meta, &pool, &lifecycle, &allocator, &metrics, accept_all,
+    );
+    crate::buffer::flush::set_dedup_async_hit_enabled(false);
+    let (_, late_after, txs_after, _) = crate::buffer::flush::dedup_async_hit_stats();
+
+    // One miss sub-unit per unit (LBA 1), each carrying the unit's completion.
+    assert_eq!(misses.len(), 4);
+    for unit in &misses {
+        assert_eq!(unit.lba_count, 1);
+        assert_eq!((unit.start_lba.0 - 40_000) % 2, 1, "only the unique LBA is a miss");
+        assert!(unit.dedup_completion.is_some());
+    }
+    // Every unit's seq completes exactly once: placeholder + its miss.
+    assert_eq!(done, vec![100, 101, 102, 103]);
+    assert_eq!(job_sizes, vec![4], "one hand-off, one hit transaction");
+    assert_eq!(late_after, late_before, "accepted hits leave no late misses");
+    assert_eq!(txs_after - txs_before, 1);
+}
+
+#[test]
+#[serial_test::serial(dedup_async_hit)]
+fn async_hits_refused_by_the_commit_become_late_misses() {
+    for answer in [reject_all as fn(usize) -> writer::DedupHitCommitResponse, fail_all] {
+        let (meta, pool, lifecycle, allocator, _io, metrics, _d, _b, _t) = setup_flush_test_env();
+        pool.durable_seq_handle().store(u64::MAX, Ordering::Release);
+        let (rx, _) = async_hit_units(&meta, &pool, 41_000, 200, 3);
+        crate::buffer::flush::set_dedup_async_hit_enabled(true);
+        crate::buffer::flush::set_dedup_hit_batch(0, 0);
+        let (_, late_before, _, _) = crate::buffer::flush::dedup_async_hit_stats();
+        let (misses, done, _) = run_dedup_worker_with_completer(
+            vec![rx], &meta, &pool, &lifecycle, &allocator, &metrics, answer,
+        );
+        crate::buffer::flush::set_dedup_async_hit_enabled(false);
+        let (_, late_after, _, _) = crate::buffer::flush::dedup_async_hit_stats();
+
+        // Each unit: its unique LBA up front, its refused hit later.
+        assert_eq!(misses.len(), 6);
+        let mut lbas: Vec<u64> = misses.iter().map(|u| u.start_lba.0).collect();
+        lbas.sort_unstable();
+        assert_eq!(lbas, vec![41_000, 41_001, 41_002, 41_003, 41_004, 41_005]);
+        assert_eq!(late_after - late_before, 3, "one late-miss sub-unit per unit");
+        // Late misses share the unit's completion, so the seq still fires once.
+        assert_eq!(done, vec![200, 201, 202]);
+    }
+}
+
+#[test]
+#[serial_test::serial(dedup_async_hit)]
+fn hit_batching_merges_hand_offs_into_one_transaction() {
+    let (meta, pool, lifecycle, allocator, _io, metrics, _d, _b, _t) = setup_flush_test_env();
+    pool.durable_seq_handle().store(u64::MAX, Ordering::Release);
+    crate::buffer::flush::set_dedup_async_hit_enabled(true);
+
+    // Capped at 2 hits: whether the two hand-offs reach the completer
+    // together or apart (timing), no transaction may carry more than 2.
+    crate::buffer::flush::set_dedup_hit_batch(2, 0);
+    let (rx_a, _) = async_hit_units(&meta, &pool, 42_000, 300, 2);
+    let (rx_b, _) = async_hit_units(&meta, &pool, 42_100, 310, 2);
+    let (_, done, job_sizes) = run_dedup_worker_with_completer(
+        vec![rx_a, rx_b], &meta, &pool, &lifecycle, &allocator, &metrics, accept_all,
+    );
+    assert_eq!(job_sizes, vec![2, 2]);
+    assert_eq!(done, vec![300, 301, 310, 311]);
+
+    // Batched: both hand-offs land inside one wait window.
+    crate::buffer::flush::set_dedup_hit_batch(512, 2_000_000);
+    let (rx_a, _) = async_hit_units(&meta, &pool, 43_000, 400, 2);
+    let (rx_b, _) = async_hit_units(&meta, &pool, 43_100, 410, 2);
+    let (_, done, job_sizes) = run_dedup_worker_with_completer(
+        vec![rx_a, rx_b], &meta, &pool, &lifecycle, &allocator, &metrics, accept_all,
+    );
+    crate::buffer::flush::set_dedup_hit_batch(0, 0);
+    crate::buffer::flush::set_dedup_async_hit_enabled(false);
+    assert_eq!(job_sizes, vec![4], "the completer merged both hand-offs");
+    assert_eq!(done, vec![400, 401, 410, 411]);
 }

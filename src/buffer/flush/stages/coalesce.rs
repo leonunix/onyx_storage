@@ -443,7 +443,9 @@ impl BufferFlusher {
         // capture of `st` would collide with the `&mut st.in_flight` the
         // admission loop needs.
         let mut window_cutoff = st.write_window_cutoff;
-        const DIAG_LOG_INTERVAL: Duration = Duration::from_secs(30);
+        // 5 s, not 30: a frozen ring frontier lasts ~10 s (nvme-box 2026-11-02),
+        // and one line per lane per 30 s missed most of every episode.
+        const DIAG_LOG_INTERVAL: Duration = Duration::from_secs(5);
         const DIAG_AGE_THRESHOLD_MS: u64 = 3000;
         let iter_start = Instant::now();
         let loop_start = iter_start;

@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+pub(super) static TEST_WRITE_CHANNEL_CAP: AtomicUsize = AtomicUsize::new(0);
+
 fn write_window_pressure_thresholds(config: &FlushConfig) -> (u8, u8) {
     let physical = if config.buffer_write_window_physical_pressure_pct > 0 {
         config.buffer_write_window_physical_pressure_pct.min(100)
@@ -96,6 +99,20 @@ impl DrainProgress {
 }
 
 impl BufferFlusher {
+    /// Writer channel capacity — one full writer batch. Tests shrink it so the
+    /// shared compress pool's lane inbox (`flush-compress-nonblocking`) is
+    /// exercised end to end.
+    fn write_channel_cap(compress_workers: usize) -> usize {
+        #[cfg(test)]
+        {
+            let cap = TEST_WRITE_CHANNEL_CAP.load(Ordering::Relaxed);
+            if cap > 0 {
+                return cap;
+            }
+        }
+        Self::WRITER_BATCH_SIZE.max(compress_workers * 4)
+    }
+
     pub fn start(
         pool: Arc<WriteBufferPool>,
         meta: Arc<MetaStore>,
@@ -243,6 +260,11 @@ impl BufferFlusher {
         // set, to build the shared compress pool's output routing table
         // (`CompressRoute::Shared`, indexed by `CompressedUnit::shard_idx`).
         let mut lane_write_txs: Vec<Sender<CompressedUnit>> = Vec::with_capacity(lane_count);
+        // One overflow inbox per lane, for the shared compress pool's
+        // non-blocking hand-off (`flush-compress-nonblocking`). Built in every
+        // mode so the switch can flip on a live engine; a writer whose inbox
+        // is never pushed to only pays an atomic load per cycle.
+        let lane_inboxes: Arc<[LaneInbox]> = (0..lane_count).map(|_| LaneInbox::default()).collect();
         // Every shard's resolved compress_tx, collected regardless of
         // pooling mode — only read after the loop, and only when
         // `DedupConfig::shared_pool` is set, to build the shared dedup
@@ -421,7 +443,7 @@ impl BufferFlusher {
             // Stage 2 → Stage 3 — sized to one full writer batch so a
             // single writer cycle can drain to capacity.
             let (write_tx, write_rx) =
-                bounded::<CompressedUnit>(Self::WRITER_BATCH_SIZE.max(compress_workers * 4));
+                bounded::<CompressedUnit>(Self::write_channel_cap(compress_workers));
             // Stage 3 → Stage 1 (feedback: completed seqs)
             let (done_tx, done_rx) = unbounded::<Vec<u64>>();
             // Writer/dedup → cleanup thread (async dead PBA reclamation).
@@ -539,6 +561,7 @@ impl BufferFlusher {
                                 &commit_worker_txs_d,
                                 commit_workers_per_volume,
                                 commit_worker_pipeline_depth.max(8),
+                                None,
                             );
                         })
                         .expect("failed to spawn dedup worker");
@@ -593,6 +616,7 @@ impl BufferFlusher {
             let candidate_w = candidate.clone();
             let commit_worker_txs_w = commit_worker_txs.clone();
             let mem_registry_w = mem_registry.clone();
+            let inboxes_w = lane_inboxes.clone();
             let writer_handle = thread::Builder::new()
                 .name(format!("flusher-writer-{}", shard_idx))
                 .spawn(move || {
@@ -624,6 +648,7 @@ impl BufferFlusher {
                     Self::writer_loop(
                         shard_idx,
                         &write_rx,
+                        Some(&inboxes_w[shard_idx]),
                         &pool_w,
                         &meta_w,
                         &lifecycle_w,
@@ -744,7 +769,7 @@ impl BufferFlusher {
             (0..compress_pool_workers)
                 .map(|worker_idx| {
                     let rx = compress_rx.clone();
-                    let route = CompressRoute::Shared(write_txs.clone());
+                    let route = CompressRoute::Shared(write_txs.clone(), lane_inboxes.clone());
                     let running_w = running.clone();
                     let metrics_w = metrics.clone();
                     thread::Builder::new()
@@ -809,7 +834,41 @@ impl BufferFlusher {
             let done_route = DoneRoute::Shared(Arc::<[Sender<Vec<u64>>]>::from(
                 lane_done_txs.clone(),
             ));
-            (0..dedup_pool_workers)
+            // Hit completer (`dedup-async-hit`). Spawned whatever the switch
+            // says so it can flip on a live engine; idle it only blocks in recv.
+            // Bounded like the workers' own pipelines: workers x depth batches.
+            let (hit_tx, hit_rx) = bounded::<super::stages::hit_completer::HitHandoff>(
+                dedup_pool_workers * commit_worker_pipeline_depth.max(8),
+            );
+            let completer_handle = {
+                let miss_route = miss_route.clone();
+                let done_route = done_route.clone();
+                let pool_h = pool.clone();
+                let meta_h = meta.clone();
+                let metrics_h = metrics.clone();
+                let cleanup_tx_h = lane_cleanup_txs[0].clone();
+                let candidate_h = candidate.clone();
+                let commit_worker_txs_h = commit_worker_txs.clone();
+                thread::Builder::new()
+                    .name("flusher-dedup-hitcomp".to_string())
+                    .spawn(move || {
+                        affinity::bind_current(ThreadRole::FlusherDedup, dedup_pool_workers);
+                        Self::hit_completer_loop(
+                            &hit_rx,
+                            &miss_route,
+                            &done_route,
+                            &pool_h,
+                            &meta_h,
+                            &metrics_h,
+                            &cleanup_tx_h,
+                            &candidate_h,
+                            &commit_worker_txs_h,
+                            commit_workers_per_volume,
+                        );
+                    })
+                    .expect("failed to spawn dedup hit completer")
+            };
+            let mut handles: Vec<JoinHandle<()>> = (0..dedup_pool_workers)
                 .map(|worker_idx| {
                     let rx = dedup_rx.clone();
                     let miss_route = miss_route.clone();
@@ -830,6 +889,7 @@ impl BufferFlusher {
                     let candidate_d = candidate.clone();
                     let read_pool_d = read_pool.clone();
                     let commit_worker_txs_d = commit_worker_txs.clone();
+                    let hit_tx_d = hit_tx.clone();
                     thread::Builder::new()
                         .name(format!("flusher-dedup-shared-{worker_idx}"))
                         .spawn(move || {
@@ -853,11 +913,18 @@ impl BufferFlusher {
                                 &commit_worker_txs_d,
                                 commit_workers_per_volume,
                                 commit_worker_pipeline_depth.max(8),
+                                Some(&hit_tx_d),
                             );
                         })
                         .expect("failed to spawn shared dedup worker")
                 })
-                .collect()
+                .collect();
+            // The workers hold the only senders now: the completer's intake
+            // closes when the last worker exits.
+            drop(hit_tx);
+            // After every worker in the join order (see `join_lanes`).
+            handles.push(completer_handle);
+            handles
         } else {
             Vec::new()
         };
