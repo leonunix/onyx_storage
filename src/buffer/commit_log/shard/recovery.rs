@@ -295,11 +295,7 @@ impl BufferShard {
         // A freshly initialized v3 checkpoint is authoritative for an empty
         // shard. Do not scan stale bytes left behind by a prior Onyx format or
         // reinitialization and accidentally resurrect them as new writes.
-        if checkpoint.used_bytes == 0
-            && checkpoint.max_seq == 0
-            && checkpoint.head_offset == 0
-            && checkpoint.tail_offset == 0
-        {
+        if checkpoint.is_fresh_empty() {
             return Ok(ScanResult {
                 max_seq: 0,
                 used_bytes: 0,

@@ -1103,6 +1103,14 @@ enum PackedCheckpointLoad {
 }
 
 impl ShardCheckpoint {
+    /// A freshly initialized v3 checkpoint. Open treats it as AUTHORITATIVE for
+    /// an empty shard and does not scan the ring behind it (stale bytes of a
+    /// prior format must not resurrect), so no entry of such a shard may be
+    /// acknowledged until a page with a real position for it is durable.
+    fn is_fresh_empty(&self) -> bool {
+        self.used_bytes == 0 && self.max_seq == 0 && self.head_offset == 0 && self.tail_offset == 0
+    }
+
     fn encode(&self) -> [u8; SHARD_CHECKPOINT_SIZE as usize] {
         let mut buf = [0u8; SHARD_CHECKPOINT_SIZE as usize];
         buf[0..4].copy_from_slice(&SHARD_CHECKPOINT_MAGIC.to_le_bytes());

@@ -4177,3 +4177,67 @@ fn payload_order_compaction_bounds_queue_and_keeps_live_seqs() {
     let kept: Vec<u64> = order.iter().copied().filter(|s| live.contains(s)).collect();
     assert_eq!(kept, live, "live seqs must survive compaction in order");
 }
+
+// ---- packed checkpoint: fresh shards, recovery ---------------------------
+
+fn open_packed_pool(
+    backend: Arc<NoUringCountingBackend>,
+    capacity: u64,
+    limits: BufferRuntimeLimits,
+) -> WriteBufferPool {
+    WriteBufferPool::open_with_options_full_and_limits(
+        backend,
+        Duration::ZERO,
+        4,
+        1,
+        Duration::from_secs(1),
+        capacity,
+        None,
+        limits,
+    )
+    .unwrap()
+}
+
+fn assert_recovers(path: &std::path::Path, size: u64, capacity: u64, lbas: impl Iterator<Item = u64>) {
+    let reopened = open_packed_pool(
+        Arc::new(NoUringCountingBackend::open(path, size, 0)),
+        capacity,
+        BufferRuntimeLimits::default(),
+    );
+    let mut expected = 0u64;
+    for i in lbas {
+        expected += 1;
+        assert_eq!(
+            reopened
+                .lookup("vol", Lba(i))
+                .unwrap()
+                .unwrap_or_else(|| panic!("acked lba {i} lost across reopen"))
+                .payload
+                .unwrap()[0],
+            i as u8
+        );
+    }
+    assert_eq!(reopened.pending_count(), expected);
+}
+
+/// A fresh v3 shard checkpoint is authoritative for an empty shard (open does
+/// not scan it), so the amortised packed page write must not leave the first
+/// epochs after creation acknowledged with only the fresh page on disk.
+#[test]
+fn amortised_packed_page_covers_a_fresh_pools_first_acked_epochs() {
+    let tmp = NamedTempFile::new().unwrap();
+    let size = 64 * 1024 * 1024;
+    tmp.as_file().set_len(size).unwrap();
+    let backend = Arc::new(NoUringCountingBackend::open(tmp.path(), size, 0));
+    let pool = open_packed_pool(
+        backend,
+        8 * 1024 * 1024,
+        BufferRuntimeLimits::default().with_checkpoint_epoch_interval(8),
+    );
+    let ticket = pool
+        .append_deferred("vol", Lba(3), 1, &[3u8; BLOCK_SIZE as usize], 1)
+        .unwrap();
+    ticket.wait().unwrap();
+    drop(pool);
+    assert_recovers(tmp.path(), size, 8 * 1024 * 1024, 3..4);
+}

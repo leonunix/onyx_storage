@@ -1661,7 +1661,16 @@ impl WriteBufferPool {
                 // shutdown still writes a complete table (`persist_checkpoints`
                 // re-snapshots every shard, so it never reads `pending`).
                 epochs_since_checkpoint = epochs_since_checkpoint.saturating_add(1);
-                let write_checkpoint = epochs_since_checkpoint >= checkpoint_epoch_interval;
+                // A shard whose durable page still holds the fresh checkpoint is
+                // NOT covered by any older page (open treats fresh as an empty
+                // shard and scans nothing), so its first epoch must write one.
+                let fresh_shard = packed_guard.as_ref().is_some_and(|state| {
+                    batches
+                        .iter()
+                        .any(|batch| state.checkpoints[batch.member_idx].is_fresh_empty())
+                });
+                let write_checkpoint =
+                    epochs_since_checkpoint >= checkpoint_epoch_interval || fresh_shard;
                 let pending_generation = if let Some(state) = packed_guard.as_mut() {
                     for batch in &batches {
                         state.fold_pending(batch.member_idx, batch.checkpoint);
