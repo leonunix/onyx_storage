@@ -1348,6 +1348,50 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // LV2 root-write lanes flush and publish their own epochs
+                // (`on`) instead of handing them to the single durability
+                // coordinator (`off`); the packed checkpoint page moves to a
+                // low-rate thread off the ack path. Self-proof: `lane_epochs`
+                // moves only under `on`, `ckpt_pages` with it.
+                "lv2-lane-publish" => {
+                    if let Some(arg) = parts.get(1) {
+                        match *arg {
+                            "on" | "true" | "1" => {
+                                crate::buffer::pool::set_lv2_lane_publish_enabled(true)
+                            }
+                            "off" | "false" | "0" => {
+                                crate::buffer::pool::set_lv2_lane_publish_enabled(false)
+                            }
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"error: usage: lv2-lane-publish [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        }
+                        tracing::info!(
+                            enabled = crate::buffer::pool::lv2_lane_publish_enabled(),
+                            "LV2 lane-publish switched"
+                        );
+                    }
+                    let s = crate::buffer::pool::lv2_lane_publish_stats();
+                    let msg = format!(
+                        "lane_epochs={} lane_flush_ns={} lane_publish_ns={} ckpt_pages={} \
+                         ckpt_failures={}\n{}\nok\n",
+                        s.lane_epochs,
+                        s.lane_flush_ns,
+                        s.lane_publish_ns,
+                        s.ckpt_pages,
+                        s.ckpt_failures,
+                        if crate::buffer::pool::lv2_lane_publish_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // ublk requests routed to the least-loaded io worker group
                 // (`on`) or round-robin (`off`). The reply's `redirected`
                 // count moves only under `on`.

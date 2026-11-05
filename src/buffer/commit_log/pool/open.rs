@@ -502,11 +502,13 @@ impl WriteBufferPool {
             None
         };
 
+        let lane_publish = Arc::new(AtomicBool::new(runtime_limits.lv2_lane_publish));
         if use_global_sync_loop {
             let root_device = device.clone();
             let shutdown = global_shutdown.clone();
             let metrics_for_loop = metrics.clone();
             let packed_for_loop = packed_checkpoint.clone();
+            let lane_publish_for_loop = lane_publish.clone();
             let sync_thread = thread::Builder::new()
                 .name("persistent-slot-sync-global".into())
                 .spawn(move || {
@@ -521,6 +523,7 @@ impl WriteBufferPool {
                         shutdown,
                         metrics_for_loop,
                         packed_for_loop,
+                        lane_publish_for_loop,
                     );
                 })
                 .map_err(|e| {
@@ -557,6 +560,7 @@ impl WriteBufferPool {
             max_payload_memory,
             disk_version,
             packed_checkpoint,
+            lane_publish,
             max_flushed_seq,
             durable_seq,
             throttle,

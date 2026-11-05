@@ -1036,9 +1036,17 @@ impl WriteBufferPool {
     /// Callers must quiesce foreground appends first: the global seq floor is
     /// intentionally stamped into every shard and is not an online checkpoint
     /// protocol racing with partially prepared sync batches.
+    /// Pin lane-publish on / off for this pool on a running loop (tests; the
+    /// process switch still applies on top).
+    #[cfg(test)]
+    pub(crate) fn set_lane_publish_for_test(&self, enabled: bool) {
+        self.lane_publish.store(enabled, Ordering::Relaxed);
+    }
+
     pub fn persist_checkpoints(&self) -> OnyxResult<()> {
         let global_max_seq = self.next_seq.load(Ordering::Acquire).saturating_sub(1);
         if let Some(packed) = self.packed_checkpoint.as_ref() {
+            let _page_io = LV2_PAGE_IO.lock();
             let mut state = packed.lock();
             let generation = state.begin_next()?;
             for (idx, shard) in self.shards.iter().enumerate() {

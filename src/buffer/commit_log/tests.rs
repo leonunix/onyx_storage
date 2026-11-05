@@ -4241,3 +4241,208 @@ fn amortised_packed_page_covers_a_fresh_pools_first_acked_epochs() {
     drop(pool);
     assert_recovers(tmp.path(), size, 8 * 1024 * 1024, 3..4);
 }
+
+// ---- LV2 lane-publish ---------------------------------------------------
+
+fn open_lane_publish_pool(
+    backend: Arc<NoUringCountingBackend>,
+    capacity: u64,
+    lane_publish: bool,
+    checkpoint_interval: usize,
+) -> WriteBufferPool {
+    open_packed_pool(
+        backend,
+        capacity,
+        BufferRuntimeLimits::default()
+            .with_lane_publish(lane_publish)
+            .with_checkpoint_epoch_interval(checkpoint_interval),
+    )
+}
+
+#[test]
+fn lane_publish_acks_after_its_own_flush_and_recovers_every_acked_entry() {
+    let tmp = NamedTempFile::new().unwrap();
+    let size = 128 * 1024 * 1024;
+    tmp.as_file().set_len(size).unwrap();
+    let backend = Arc::new(NoUringCountingBackend::open(tmp.path(), size, 0));
+    let pool = Arc::new(open_lane_publish_pool(backend.clone(), 64 * 1024 * 1024, true, 2));
+    let metrics = Arc::new(EngineMetrics::default());
+    pool.attach_metrics(metrics.clone());
+    backend.reset_io_counts();
+    let before = lv2_lane_publish_stats();
+    let start = Arc::new(std::sync::Barrier::new(65));
+    let writers: Vec<_> = (0..64u64)
+        .map(|i| {
+            let pool = pool.clone();
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                pool.append("vol", Lba(i), 1, &[i as u8; BLOCK_SIZE as usize], 1)
+                    .unwrap();
+            })
+        })
+        .collect();
+    start.wait();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let after = lv2_lane_publish_stats();
+    assert!(after.lane_epochs > before.lane_epochs, "lanes never published");
+    assert!(backend.flushes.load(Ordering::Relaxed) >= 1);
+    assert!(metrics.buffer_sync_batches.load(Ordering::Relaxed) >= 4);
+    // The page is written off the ack path; give the nudged thread a moment.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lv2_lane_publish_stats().ckpt_pages == before.ckpt_pages {
+        assert!(Instant::now() < deadline, "checkpoint thread never wrote a page");
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(pool);
+    assert_recovers(tmp.path(), size, 64 * 1024 * 1024, 0..64);
+}
+
+/// Normally the page trails off the ack path: once every shard has a real
+/// position on disk, failing page writes do not hold acks back, and a reopen
+/// from the stale page (no clean shutdown) still finds every acknowledged
+/// entry by scanning forward from it.
+#[test]
+fn lane_publish_acks_do_not_wait_for_a_trailing_checkpoint_page() {
+    let tmp = NamedTempFile::new().unwrap();
+    let size = 64 * 1024 * 1024;
+    tmp.as_file().set_len(size).unwrap();
+    let backend = Arc::new(NoUringCountingBackend::open(tmp.path(), size, 0));
+    let pool = open_lane_publish_pool(backend.clone(), 8 * 1024 * 1024, true, 1);
+    let before = lv2_lane_publish_stats();
+    for i in 0..64u64 {
+        pool.append("vol", Lba(i), 1, &[i as u8; BLOCK_SIZE as usize], 1)
+            .unwrap();
+    }
+    let warm = lv2_lane_publish_stats();
+    assert!(warm.ckpt_sync_pages > before.ckpt_sync_pages, "fresh shards must page synchronously");
+    backend.fail_packed_writes.store(true, Ordering::Release);
+    for i in 64..68u64 {
+        let ticket = pool
+            .append_deferred("vol", Lba(i), 1, &[i as u8; BLOCK_SIZE as usize], 1)
+            .unwrap();
+        ticket.wait().unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lv2_lane_publish_stats().ckpt_failures == warm.ckpt_failures {
+        assert!(Instant::now() < deadline, "the failing page write was never attempted");
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(pool);
+    assert_recovers(tmp.path(), size, 8 * 1024 * 1024, 0..68);
+}
+
+/// The page may trail only so far (open's forward scan crosses one ring
+/// wrap): with page writes failing, acks stop once the checkpoint thread is
+/// `max_uncovered` epochs behind, and resume when a page lands.
+#[test]
+fn lane_publish_fails_closed_when_the_page_writer_falls_too_far_behind() {
+    let tmp = NamedTempFile::new().unwrap();
+    let size = 64 * 1024 * 1024;
+    tmp.as_file().set_len(size).unwrap();
+    let backend = Arc::new(NoUringCountingBackend::open(tmp.path(), size, 0));
+    let pool = Arc::new(open_lane_publish_pool(backend.clone(), 8 * 1024 * 1024, true, 1));
+    for i in 0..64u64 {
+        pool.append("vol", Lba(i), 1, &[i as u8; BLOCK_SIZE as usize], 1)
+            .unwrap();
+    }
+    backend.fail_packed_writes.store(true, Ordering::Release);
+    let done = Arc::new(AtomicU64::new(0));
+    let writer = {
+        let pool = pool.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            for i in 64..96u64 {
+                pool.append("vol", Lba(i), 1, &[i as u8; BLOCK_SIZE as usize], 1)
+                    .unwrap();
+                done.fetch_add(1, Ordering::Release);
+            }
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    let stalled_at = done.load(Ordering::Acquire);
+    assert!(stalled_at < 32, "acks kept flowing with the page {stalled_at} epochs stale");
+    backend.fail_packed_writes.store(false, Ordering::Release);
+    writer.join().unwrap();
+    drop(pool);
+    assert_recovers(tmp.path(), size, 8 * 1024 * 1024, 0..96);
+}
+
+/// Flipping lane-publish on a running loop never loses or reorders an ack:
+/// a shard rides one lane, so its batches keep their order whichever thread
+/// publishes them.
+#[test]
+fn lane_publish_flipped_mid_run_keeps_every_acked_entry() {
+    let tmp = NamedTempFile::new().unwrap();
+    let size = 128 * 1024 * 1024;
+    tmp.as_file().set_len(size).unwrap();
+    let backend = Arc::new(NoUringCountingBackend::open(tmp.path(), size, 0));
+    let pool = Arc::new(open_lane_publish_pool(backend.clone(), 64 * 1024 * 1024, false, 2));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..8u64)
+        .map(|w| {
+            let pool = pool.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut written = Vec::new();
+                let mut i = 0u64;
+                while !stop.load(Ordering::Relaxed) && i < 200 {
+                    let lba = w * 1000 + i;
+                    pool.append("vol", Lba(lba), 1, &[lba as u8; BLOCK_SIZE as usize], 1)
+                        .unwrap();
+                    written.push(lba);
+                    i += 1;
+                }
+                written
+            })
+        })
+        .collect();
+    for round in 0..20 {
+        pool.set_lane_publish_for_test(round % 2 == 0);
+        thread::sleep(Duration::from_millis(3));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut acked = Vec::new();
+    for writer in writers {
+        acked.extend(writer.join().unwrap());
+    }
+    drop(pool);
+    acked.sort_unstable();
+    assert_recovers(tmp.path(), size, 64 * 1024 * 1024, acked.into_iter());
+}
+
+#[test]
+fn packed_generation_reservation_never_hands_out_a_number_twice() {
+    let checkpoint = ShardCheckpoint {
+        head_offset: 0,
+        tail_offset: 0,
+        max_seq: 1,
+        used_bytes: 0,
+    };
+    let mut state = PackedCheckpointState::new(5, vec![checkpoint; 4]).unwrap();
+    // Lane-publish thread reserves 6 and writes it outside the mutex...
+    let (reserved, snapshot) = state.reserve_pending().unwrap();
+    assert_eq!(reserved, 6);
+    // ...meanwhile the coordinator (or clean shutdown) takes the mutex.
+    let next = state.next_generation().unwrap();
+    assert_eq!(next, 7, "a second writer must skip the reserved number");
+    state.fold_pending(0, ShardCheckpoint { max_seq: 9, ..checkpoint });
+    state.encode_pending(next).unwrap();
+    state.commit_pending(next);
+    assert_eq!(state.generation, 7);
+    // The older page landing late must not roll the committed table back.
+    state.commit_written(reserved, snapshot);
+    assert_eq!(state.generation, 7);
+    assert_eq!(state.checkpoints[0].max_seq, 9);
+    // A newer reserved page does install, and pending keeps moving forward.
+    state.fold_pending(1, ShardCheckpoint { max_seq: 12, ..checkpoint });
+    let (g, snap) = state.reserve_pending().unwrap();
+    assert_eq!(g, 8);
+    state.commit_written(g, snap);
+    assert_eq!(state.generation, 8);
+    assert_eq!(state.checkpoints[1].max_seq, 12);
+    assert_eq!(state.pending_checkpoints[0].max_seq, 9);
+}
+

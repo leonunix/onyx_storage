@@ -43,6 +43,10 @@ fn thread_cpu_time() -> Option<Duration> {
 /// the loop never busy-seals empty/tiny batches. The adaptive close window is
 /// `max(ema_write_latency * commit_timeout_pct/100, this)`.
 const LV2_COMMIT_TIMEOUT_FLOOR: Duration = Duration::from_micros(25);
+/// Lane-publish: how many checkpoint intervals of lane epochs the async page
+/// writer may trail before a lane writes the page itself, fail-closed. Keeps
+/// the page far inside the one ring wrap open's forward scan can cross.
+const LANE_PUBLISH_MAX_UNCOVERED_INTERVALS: u64 = 8;
 
 /// One coalesced, contiguous run of staged entries encoded into a single
 /// pooled `AlignedBuf`, ready for one pwrite (syscall path) or one write
@@ -1155,6 +1159,108 @@ impl WriteBufferPool {
         }
     }
 
+    /// Write the packed page synchronously under the state mutex, retrying
+    /// until it is durable: lane-publish's fail-closed path (a fresh shard, or
+    /// the checkpoint thread too far behind), the same contract the
+    /// coordinator keeps for every page it writes.
+    fn write_lane_publish_page_locked(
+        root_device: &dyn BlockBackend,
+        state: &mut PackedCheckpointState,
+    ) {
+        let mut failures = 0u32;
+        loop {
+            let result = state.reserve_pending().and_then(|(generation, written)| {
+                state.encode_pending(generation)?;
+                Self::write_packed_checkpoint_page(root_device, generation, state.scratch.as_slice())?;
+                Self::sync_device_impl(root_device)?;
+                Ok((generation, written))
+            });
+            match result {
+                Ok((generation, written)) => {
+                    state.commit_written(generation, written);
+                    LV2_CKPT_SYNC_PAGES.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    LV2_CKPT_THREAD_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        error = %error,
+                        consecutive_failures = failures,
+                        "LV2 lane-publish synchronous checkpoint page write failed; acks wait"
+                    );
+                    thread::sleep(Self::sync_retry_backoff(failures));
+                }
+            }
+        }
+    }
+
+    /// Lane-publish's packed-checkpoint writer. Each nudge writes one page of
+    /// the positions folded so far, under a reserved generation, OUTSIDE the
+    /// state mutex (lanes keep folding meanwhile) and installs it once its
+    /// flush lands. Acks never wait for it: the page only bounds open's replay
+    /// distance, so a failure is retried and reported, not propagated.
+    fn lane_publish_checkpoint_loop(
+        root_device: Arc<dyn BlockBackend>,
+        state: Arc<parking_lot::Mutex<PackedCheckpointState>>,
+        nudges: Receiver<()>,
+        shutdown: Arc<AtomicBool>,
+        uncovered: Arc<AtomicU64>,
+    ) {
+        let mut page = match AlignedBuf::new(SHARD_CHECKPOINT_SIZE as usize, false) {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::error!(error = %error, "LV2 lane-publish checkpoint buffer allocation failed");
+                return;
+            }
+        };
+        while nudges.recv().is_ok() {
+            let mut failures = 0u32;
+            loop {
+                let page_io = LV2_PAGE_IO.lock();
+                let (reserved, covered) = {
+                    let mut state = state.lock();
+                    (state.reserve_pending(), uncovered.load(Ordering::Acquire))
+                };
+                let result = reserved.and_then(|(generation, written)| {
+                    PackedCheckpointTable::encode_into(generation, &written, page.as_mut_slice())?;
+                    Self::write_packed_checkpoint_page(
+                        root_device.as_ref(),
+                        generation,
+                        page.as_slice(),
+                    )?;
+                    Self::sync_device_impl(root_device.as_ref())?;
+                    Ok((generation, written))
+                });
+                match result {
+                    Ok((generation, written)) => {
+                        state.lock().commit_written(generation, written);
+                        // Epochs folded after the snapshot stay uncovered.
+                        let _ = uncovered.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            Some(n.saturating_sub(covered))
+                        });
+                        LV2_CKPT_THREAD_PAGES.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(error) => {
+                        drop(page_io);
+                        failures = failures.saturating_add(1);
+                        LV2_CKPT_THREAD_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            error = %error,
+                            consecutive_failures = failures,
+                            "LV2 lane-publish checkpoint page write failed; retrying (acks do not wait for it)"
+                        );
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Self::sync_retry_backoff(failures));
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn global_sync_loop(
         root_device: Arc<dyn BlockBackend>,
         members: Vec<(u64, Arc<BufferShard>, Receiver<()>)>,
@@ -1165,6 +1271,7 @@ impl WriteBufferPool {
         shutdown: Arc<AtomicBool>,
         metrics: Arc<OnceLock<Arc<EngineMetrics>>>,
         packed_checkpoint: Option<Arc<parking_lot::Mutex<PackedCheckpointState>>>,
+        lane_publish_forced: Arc<AtomicBool>,
     ) {
         struct PreparedBatch {
             member_idx: usize,
@@ -1192,6 +1299,167 @@ impl WriteBufferPool {
             written_at: Instant,
         }
 
+        /// Per-batch watermark advance, superseded-range retire and
+        /// ready-publish for batches whose payloads a device flush has made
+        /// durable, in the order given. Run by the coordinator, or by a lane
+        /// for its own batches under lane-publish (a shard rides one lane, so
+        /// either way one thread publishes a shard, in seq order).
+        fn publish_durable_batches(
+            members: &[(u64, Arc<BufferShard>, Receiver<()>)],
+            batches: Vec<WrittenBatch>,
+            metrics: &OnceLock<Arc<EngineMetrics>>,
+        ) {
+            for batch in batches {
+                let shard = &members[batch.member_idx].1;
+                let max_seq = batch
+                    .all
+                    .iter()
+                    .map(|entry| entry.pending.seq)
+                    .max()
+                    .unwrap_or(0);
+                crate::diagnostic_metrics! {
+                    let advance_at = Instant::now();
+                    let advanced_at_ns = lv2_metric_timestamp_ns(advance_at);
+                    for entry in &batch.all {
+                        entry.pending.durability_advanced_at_ns
+                            .store(advanced_at_ns, Ordering::Release);
+                    }
+                    if let Some(metrics) = metrics.get() {
+                        // The whole in-pipeline span, per entry: staged until
+                        // this entry's watermark advance. `append_wait_durable`
+                        // minus `watermark_dispatch` must equal this, so it is
+                        // the anchor the per-stage ledger has to add up to.
+                        for entry in &batch.all {
+                            metrics.record_buffer_lv2_staged_to_durable_ns(
+                                advance_at.saturating_duration_since(entry.staged_at).as_nanos()
+                                    as u64,
+                            );
+                        }
+                    }
+                }
+                if !shard.lv2_durability.advance(max_seq) {
+                    continue;
+                }
+                let pendings: Vec<Arc<PendingEntry>> = batch
+                    .all
+                    .iter()
+                    .map(|entry| entry.pending.clone())
+                    .collect();
+                shard.retire_superseded_by_durable_entries(&pendings);
+                {
+                    let mut lifecycle = shard.lifecycle.lock();
+                    for entry in &batch.all {
+                        lifecycle.cancelled.remove(&entry.pending.seq);
+                    }
+                }
+                crate::diagnostic_metrics! {
+                    if let Some(metrics) = metrics.get() {
+                        // Lane write done -> this batch's watermark advance.
+                        // Together with `written_queue` this splits the
+                        // coordinator's contribution into "waiting for the
+                        // coordinator" and "the coordinator's own serial work".
+                        metrics.record_buffer_lv2_written_to_durable_ns(
+                            batch.written_at.elapsed().as_nanos() as u64,
+                        );
+                    }
+                }
+                for entry in &batch.all {
+                    shard.publish_ready(entry.pending.seq);
+                }
+                if let Some(metrics) = metrics.get() {
+                    let entries = batch.all.len() as u64;
+                    let bytes = batch
+                        .all
+                        .iter()
+                        .map(|entry| entry.payload.len() as u64)
+                        .sum::<u64>();
+                    metrics.buffer_sync_batches.fetch_add(1, Ordering::Relaxed);
+                    metrics
+                        .buffer_sync_entries
+                        .fetch_add(entries, Ordering::Relaxed);
+                    metrics
+                        .buffer_sync_bytes
+                        .fetch_add(bytes, Ordering::Relaxed);
+                    crate::metrics::record_counter_max(
+                        &metrics.buffer_sync_entries_max,
+                        entries,
+                    );
+                    crate::metrics::record_counter_max(&metrics.buffer_sync_bytes_max, bytes);
+                    metrics
+                        .buffer_sync_epochs_committed
+                        .fetch_add(entries, Ordering::Relaxed);
+                    crate::diagnostic_metrics! {
+                        BufferShard::record_metric(&metrics.buffer_sync_batch_ns, batch.started);
+                    }
+                }
+            }
+        }
+
+        /// Lane-publish: make this lane's finished writes durable with its own
+        /// device flush, then advance and publish its batches and fold their
+        /// recovery start points (only ever positions of flushed payloads) for
+        /// the checkpoint thread's next page.
+        fn lane_publish_epoch(
+            root_device: &dyn BlockBackend,
+            members: &[(u64, Arc<BufferShard>, Receiver<()>)],
+            written: Vec<WrittenBatch>,
+            metrics: &OnceLock<Arc<EngineMetrics>>,
+            packed: Option<&parking_lot::Mutex<PackedCheckpointState>>,
+            uncovered: &AtomicU64,
+            max_uncovered: u64,
+        ) {
+            let flush_started = Instant::now();
+            let mut failures = 0u32;
+            while let Err(error) = WriteBufferPool::sync_device_impl(root_device) {
+                failures = failures.saturating_add(1);
+                tracing::warn!(
+                    error = %error,
+                    consecutive_failures = failures,
+                    "LV2 lane-publish flush failed; retrying epoch"
+                );
+                thread::sleep(WriteBufferPool::sync_retry_backoff(failures));
+            }
+            let flush_elapsed = flush_started.elapsed();
+            LV2_LANE_FLUSH_NS.fetch_add(flush_elapsed.as_nanos() as u64, Ordering::Relaxed);
+            if let Some(metrics) = metrics.get() {
+                metrics.buffer_sync_flushes.fetch_add(1, Ordering::Relaxed);
+                crate::diagnostic_metrics! {
+                    metrics.record_buffer_lv2_root_flush_ns(flush_elapsed.as_nanos() as u64);
+                }
+            }
+            let publish_started = Instant::now();
+            if let Some(packed) = packed {
+                let fresh_shard = {
+                    let mut state = packed.lock();
+                    let mut fresh_shard = false;
+                    for batch in &written {
+                        fresh_shard |= state.checkpoints[batch.member_idx].is_fresh_empty();
+                        state.fold_pending(batch.member_idx, batch.checkpoint);
+                    }
+                    fresh_shard
+                };
+                // The checkpoint page normally trails off the ack path, but open
+                // can only use it as a start point: a fresh shard's page is
+                // authoritative (nothing behind it is scanned) and the forward
+                // scan crosses at most one ring wrap. So a fresh shard, or a
+                // checkpoint thread that fell `max_uncovered` epochs behind,
+                // gets its page written here, before anything is acknowledged.
+                let behind = uncovered.fetch_add(1, Ordering::AcqRel) + 1;
+                if fresh_shard || behind > max_uncovered {
+                    let _page_io = LV2_PAGE_IO.lock();
+                    let mut state = packed.lock();
+                    WriteBufferPool::write_lane_publish_page_locked(root_device, &mut state);
+                    uncovered.store(0, Ordering::Release);
+                }
+            }
+            publish_durable_batches(members, written, metrics);
+            LV2_LANE_PUBLISH_NS.fetch_add(
+                publish_started.elapsed().as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+            LV2_LANE_PUBLISH_EPOCHS.fetch_add(1, Ordering::Relaxed);
+        }
+
         let queue_depth = members.len().max(1);
         let prepared_queue_depth = Self::resolve_global_prepared_queue_depth(
             lv2_prepared_queue_depth_per_lane,
@@ -1214,7 +1482,33 @@ impl WriteBufferPool {
             .collect();
         let member_bases = Arc::new(members.iter().map(|member| member.0).collect::<Vec<_>>());
         let (written_tx, written_rx) = bounded::<Vec<WrittenBatch>>(queue_depth);
+        // Lane-publish: lanes nudge the checkpoint thread every
+        // `checkpoint_epoch_interval` of their epochs (pool-wide count).
+        let (ckpt_tx, ckpt_rx) = bounded::<()>(1);
+        let lane_epochs = AtomicU64::new(0);
+        let members_ref = &members;
+        let lane_epochs_ref = &lane_epochs;
+        // Lane-publish epochs folded since the last durable page covered them.
+        let uncovered = Arc::new(AtomicU64::new(0));
+        let uncovered_ref = &*uncovered;
+        let max_uncovered =
+            (checkpoint_epoch_interval.max(1) as u64).saturating_mul(LANE_PUBLISH_MAX_UNCOVERED_INTERVALS);
         thread::scope(|scope| {
+            if let Some(state) = packed_checkpoint.clone() {
+                let root_device = root_device.clone();
+                let shutdown = shutdown.clone();
+                let uncovered = uncovered.clone();
+                scope.spawn(move || {
+                    crate::affinity::bind_current(crate::affinity::ThreadRole::BufferSync, 0);
+                    Self::lane_publish_checkpoint_loop(
+                        root_device,
+                        state,
+                        ckpt_rx,
+                        shutdown,
+                        uncovered,
+                    );
+                });
+            }
             for (member_idx, (_, shard, wake_rx)) in members.iter().enumerate() {
                 let tx = write_lanes[member_idx % write_lane_count].0.clone();
                 let shard = shard.clone();
@@ -1358,6 +1652,9 @@ impl WriteBufferPool {
                 let member_bases = member_bases.clone();
                 let metrics = metrics.clone();
                 let written_tx = written_tx.clone();
+                let ckpt_tx = ckpt_tx.clone();
+                let packed_checkpoint = packed_checkpoint.clone();
+                let lane_publish_forced = lane_publish_forced.clone();
                 scope.spawn(move || {
                     crate::affinity::bind_current(
                         crate::affinity::ThreadRole::BufferSync,
@@ -1538,7 +1835,7 @@ impl WriteBufferPool {
 
                         #[cfg(any(test, feature = "diagnostic-metrics"))]
                         let written_at = Instant::now();
-                        let written = prepared
+                        let written: Vec<WrittenBatch> = prepared
                             .into_iter()
                             .map(|batch| {
                                 let max_seq = batch
@@ -1558,6 +1855,28 @@ impl WriteBufferPool {
                                 }
                             })
                             .collect();
+                        if lane_publish_forced.load(Ordering::Relaxed) || lv2_lane_publish_enabled()
+                        {
+                            lane_publish_epoch(
+                                root_device.as_ref(),
+                                members_ref,
+                                written,
+                                &metrics,
+                                packed_checkpoint.as_deref(),
+                                uncovered_ref,
+                                max_uncovered,
+                            );
+                            let epochs = lane_epochs_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                            if epochs % checkpoint_epoch_interval.max(1) as u64 == 0 {
+                                let _ = ckpt_tx.try_send(());
+                            }
+                            if let Some(metrics) = metrics.get() {
+                                metrics
+                                    .buffer_lv2_lane_epochs
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
                         // A full `written` queue means the single durability
                         // coordinator is the constraint, not this lane.
                         #[cfg(any(test, feature = "diagnostic-metrics"))]
@@ -1581,6 +1900,7 @@ impl WriteBufferPool {
                 });
             }
             drop(written_tx);
+            drop(ckpt_tx);
 
             let mut consecutive_failures = 0u32;
             // Epochs since the last packed-checkpoint page write. Coordinator-local:
@@ -1644,6 +1964,7 @@ impl WriteBufferPool {
                 // Serialize table generations against explicit clean-shutdown
                 // persistence. The mutex is otherwise uncontended: only this
                 // coordinator advances hot-path generations.
+                let _page_io = packed_checkpoint.as_ref().map(|_| LV2_PAGE_IO.lock());
                 let mut packed_guard = packed_checkpoint.as_ref().map(|state| state.lock());
                 // EVERY epoch folds its shards' positions into `pending`; only
                 // every `checkpoint_epoch_interval`-th epoch encodes and writes
@@ -1823,90 +2144,7 @@ impl WriteBufferPool {
                 // single coordinator thread and still ahead of the next epoch.
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 let publish_started = Instant::now();
-                for batch in batches {
-                    let shard = &members[batch.member_idx].1;
-                    let max_seq = batch
-                        .all
-                        .iter()
-                        .map(|entry| entry.pending.seq)
-                        .max()
-                        .unwrap_or(0);
-                    crate::diagnostic_metrics! {
-                        let advance_at = Instant::now();
-                        let advanced_at_ns = lv2_metric_timestamp_ns(advance_at);
-                        for entry in &batch.all {
-                            entry.pending.durability_advanced_at_ns
-                                .store(advanced_at_ns, Ordering::Release);
-                        }
-                        if let Some(metrics) = metrics.get() {
-                            // The whole in-pipeline span, per entry: staged until
-                            // this entry's watermark advance. `append_wait_durable`
-                            // minus `watermark_dispatch` must equal this, so it is
-                            // the anchor the per-stage ledger has to add up to.
-                            for entry in &batch.all {
-                                metrics.record_buffer_lv2_staged_to_durable_ns(
-                                    advance_at.saturating_duration_since(entry.staged_at).as_nanos()
-                                        as u64,
-                                );
-                            }
-                        }
-                    }
-                    if !shard.lv2_durability.advance(max_seq) {
-                        continue;
-                    }
-                    let pendings: Vec<Arc<PendingEntry>> = batch
-                        .all
-                        .iter()
-                        .map(|entry| entry.pending.clone())
-                        .collect();
-                    shard.retire_superseded_by_durable_entries(&pendings);
-                    {
-                        let mut lifecycle = shard.lifecycle.lock();
-                        for entry in &batch.all {
-                            lifecycle.cancelled.remove(&entry.pending.seq);
-                        }
-                    }
-                    crate::diagnostic_metrics! {
-                        if let Some(metrics) = metrics.get() {
-                            // Lane write done -> this batch's watermark advance.
-                            // Together with `written_queue` this splits the
-                            // coordinator's contribution into "waiting for the
-                            // coordinator" and "the coordinator's own serial work".
-                            metrics.record_buffer_lv2_written_to_durable_ns(
-                                batch.written_at.elapsed().as_nanos() as u64,
-                            );
-                        }
-                    }
-                    for entry in &batch.all {
-                        shard.publish_ready(entry.pending.seq);
-                    }
-                    if let Some(metrics) = metrics.get() {
-                        let entries = batch.all.len() as u64;
-                        let bytes = batch
-                            .all
-                            .iter()
-                            .map(|entry| entry.payload.len() as u64)
-                            .sum::<u64>();
-                        metrics.buffer_sync_batches.fetch_add(1, Ordering::Relaxed);
-                        metrics
-                            .buffer_sync_entries
-                            .fetch_add(entries, Ordering::Relaxed);
-                        metrics
-                            .buffer_sync_bytes
-                            .fetch_add(bytes, Ordering::Relaxed);
-                        crate::metrics::record_counter_max(
-                            &metrics.buffer_sync_entries_max,
-                            entries,
-                        );
-                        crate::metrics::record_counter_max(&metrics.buffer_sync_bytes_max, bytes);
-                        metrics
-                            .buffer_sync_epochs_committed
-                            .fetch_add(entries, Ordering::Relaxed);
-                        crate::diagnostic_metrics! {
-                            BufferShard::record_metric(&metrics.buffer_sync_batch_ns, batch.started);
-                        }
-                    }
-                }
+                publish_durable_batches(&members, batches, &metrics);
                 crate::diagnostic_metrics! {
                     if let Some(metrics) = metrics.get() {
                         metrics.record_buffer_lv2_coord_epoch(

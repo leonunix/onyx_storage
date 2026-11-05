@@ -525,6 +525,17 @@ enum Command {
         /// `on` / `off`; omit to just read the current state and counters.
         state: Option<String>,
     },
+    /// Read or flip LV2 lane-publish.
+    ///
+    /// `on`: each LV2 root-write lane flushes the device after its own write
+    /// and advances / publishes its batches itself, and the packed checkpoint
+    /// page is written by a low-rate thread off the ack path. `off` (shipped)
+    /// hands every lane epoch to the single durability coordinator. Self-proof
+    /// is `lane_epochs=`; the judge is LV2 staged->durable, then IOPS.
+    Lv2LanePublish {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip where a metadb refcount condense builds its pages.
     ///
     /// `on` builds them before taking the shard's fold lock, which then covers
@@ -2385,6 +2396,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("metadb-condense-outside {s}"),
                 None => "metadb-condense-outside".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::Lv2LanePublish { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "lv2-lane-publish talks to a running engine (socket {:?} not found) — \
+                     start it first",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("lv2-lane-publish {s}"),
+                None => "lv2-lane-publish".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

@@ -140,6 +140,67 @@ pub struct BufferRuntimeLimits {
     /// Durability epochs per packed-checkpoint page write (>= 1). `1` writes one
     /// page per epoch (the long-shipped behaviour).
     pub lv2_checkpoint_epoch_interval: usize,
+    /// Pin lane-publish on for this pool (tests); otherwise it follows
+    /// [`set_lv2_lane_publish_enabled`].
+    pub lv2_lane_publish: bool,
+}
+
+/// LV2 lane-publish: each root-write lane flushes the device after its own
+/// write and advances / publishes its batches itself, instead of handing them
+/// to the single durability coordinator (one wake hop and one serial stage per
+/// write). The packed checkpoint page — a recovery start point, never a
+/// durability record — is then written by a separate low-rate thread off the
+/// ack path. Default off; read per lane epoch, so it flips on a running engine:
+/// a shard always rides one lane, a lane's flush covers every write it already
+/// finished, and a coordinator's late advance of an older batch is a
+/// `fetch_max` no-op.
+static LV2_LANE_PUBLISH: AtomicBool = AtomicBool::new(false);
+static LV2_LANE_PUBLISH_EPOCHS: AtomicU64 = AtomicU64::new(0);
+static LV2_LANE_FLUSH_NS: AtomicU64 = AtomicU64::new(0);
+static LV2_LANE_PUBLISH_NS: AtomicU64 = AtomicU64::new(0);
+static LV2_CKPT_THREAD_PAGES: AtomicU64 = AtomicU64::new(0);
+static LV2_CKPT_THREAD_FAILURES: AtomicU64 = AtomicU64::new(0);
+static LV2_CKPT_SYNC_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes every packed-checkpoint page IO (reserve -> write -> flush ->
+/// commit): the lane-publish thread writes outside the state mutex, and a page
+/// that lands after a newer one in the same A/B slot would roll the durable
+/// table back — fatal when the newer page was the first to give a fresh shard
+/// a position. Taken BEFORE the state mutex. Process-wide because production
+/// runs one pool; concurrent test pools only serialize their page writes.
+static LV2_PAGE_IO: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+
+pub fn lv2_lane_publish_enabled() -> bool {
+    LV2_LANE_PUBLISH.load(Ordering::Relaxed)
+}
+
+pub fn set_lv2_lane_publish_enabled(enabled: bool) {
+    LV2_LANE_PUBLISH.store(enabled, Ordering::Relaxed);
+}
+
+/// Lane-publish self-proof: epochs published by lanes, their flush / publish
+/// time, and the checkpoint thread's page writes and failed attempts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lv2LanePublishStats {
+    pub lane_epochs: u64,
+    pub lane_flush_ns: u64,
+    pub lane_publish_ns: u64,
+    pub ckpt_pages: u64,
+    pub ckpt_failures: u64,
+    /// Pages a lane had to write itself (fresh shard, or the thread too far
+    /// behind) before acknowledging.
+    pub ckpt_sync_pages: u64,
+}
+
+pub fn lv2_lane_publish_stats() -> Lv2LanePublishStats {
+    Lv2LanePublishStats {
+        lane_epochs: LV2_LANE_PUBLISH_EPOCHS.load(Ordering::Relaxed),
+        lane_flush_ns: LV2_LANE_FLUSH_NS.load(Ordering::Relaxed),
+        lane_publish_ns: LV2_LANE_PUBLISH_NS.load(Ordering::Relaxed),
+        ckpt_pages: LV2_CKPT_THREAD_PAGES.load(Ordering::Relaxed),
+        ckpt_failures: LV2_CKPT_THREAD_FAILURES.load(Ordering::Relaxed),
+        ckpt_sync_pages: LV2_CKPT_SYNC_PAGES.load(Ordering::Relaxed),
+    }
 }
 
 /// ZFS-style hyperbolic write throttle on LV2 buffer fill.
@@ -281,6 +342,7 @@ impl BufferRuntimeLimits {
                 lv2_sync_pipeline_depth
             },
             lv2_checkpoint_epoch_interval: defaults.lv2_checkpoint_epoch_interval,
+            lv2_lane_publish: defaults.lv2_lane_publish,
         }
     }
 
@@ -315,6 +377,11 @@ impl BufferRuntimeLimits {
         self.lv2_checkpoint_epoch_interval = epochs.max(1);
         self
     }
+
+    pub fn with_lane_publish(mut self, enabled: bool) -> Self {
+        self.lv2_lane_publish = enabled;
+        self
+    }
 }
 
 impl Default for BufferRuntimeLimits {
@@ -332,6 +399,7 @@ impl Default for BufferRuntimeLimits {
             lv2_commit_timeout_pct: LV2_COMMIT_TIMEOUT_PCT,
             lv2_sync_pipeline_depth: LV2_SYNC_PIPELINE_DEPTH,
             lv2_checkpoint_epoch_interval: 1,
+            lv2_lane_publish: false,
         }
     }
 }
@@ -1030,6 +1098,12 @@ impl PackedCheckpointTable {
 
 struct PackedCheckpointState {
     generation: u64,
+    /// Highest generation handed out and not necessarily committed: the
+    /// lane-publish checkpoint thread writes its page outside this mutex, so a
+    /// second writer (coordinator, `persist_checkpoints`) must never reuse its
+    /// number — two pages with one generation would leave open unable to tell
+    /// which is newer.
+    reserved: u64,
     checkpoints: Vec<ShardCheckpoint>,
     pending_checkpoints: Vec<ShardCheckpoint>,
     scratch: AlignedBuf,
@@ -1041,6 +1115,7 @@ impl PackedCheckpointState {
         let scratch = AlignedBuf::new(SHARD_CHECKPOINT_SIZE as usize, false)?;
         Ok(Self {
             generation,
+            reserved: generation,
             checkpoints,
             pending_checkpoints,
             scratch,
@@ -1058,8 +1133,29 @@ impl PackedCheckpointState {
     /// [`Self::begin_next`] does would drop the skipped epochs' positions.
     fn next_generation(&self) -> OnyxResult<u64> {
         self.generation
+            .max(self.reserved)
             .checked_add(1)
             .ok_or_else(|| OnyxError::Config("packed checkpoint generation exhausted".into()))
+    }
+
+    /// Claim the next generation for a page written OUTSIDE this mutex
+    /// (lane-publish checkpoint thread) and return it with a snapshot of the
+    /// positions folded so far. Lanes keep folding into `pending` meanwhile.
+    fn reserve_pending(&mut self) -> OnyxResult<(u64, Vec<ShardCheckpoint>)> {
+        let generation = self.next_generation()?;
+        self.reserved = generation;
+        Ok((generation, self.pending_checkpoints.clone()))
+    }
+
+    /// The page for `generation` (carrying `written`) is durable. Install it
+    /// as the committed table unless a newer generation already landed.
+    /// `pending` is left alone: it only ever moves forward (newest `max_seq`
+    /// wins) and already holds everything `written` does.
+    fn commit_written(&mut self, generation: u64, written: Vec<ShardCheckpoint>) {
+        if generation > self.generation {
+            self.generation = generation;
+            self.checkpoints = written;
+        }
     }
 
     /// Fold one epoch's shard position into `pending`, newest `max_seq` wins.
@@ -1356,6 +1452,9 @@ pub struct WriteBufferPool {
     /// Global/chunklet v3 checkpoints packed into alternating 4 KiB pages.
     /// `None` for the per-shard raw/io_uring path and legacy v2 layout.
     packed_checkpoint: Option<Arc<parking_lot::Mutex<PackedCheckpointState>>>,
+    /// This pool's own lane-publish pin (`BufferRuntimeLimits::lv2_lane_publish`,
+    /// flippable in tests), OR-ed with the process switch per lane epoch.
+    lane_publish: Arc<AtomicBool>,
     /// Resolved hyperbolic throttle curve (`None` = disabled). Set once at
     /// pool open; each shard has an independent absolute-wakeup queue.
     throttle: Option<ThrottleSettings>,
