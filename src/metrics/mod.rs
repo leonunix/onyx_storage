@@ -880,6 +880,9 @@ pub struct EngineMetrics {
     pub flush_coalesce_walk_arcs: AtomicU64,
     /// Age of each flush unit at every flusher hand-off (`unit_age`).
     pub flush_unit_age: FlushUnitAgeStats,
+    /// Ring-park clock, io-worker queue-wait split, durable dispatch split
+    /// (`front_wait`).
+    pub front_wait: FrontWaitStats,
     /// Why the walk stopped. The walk range is clamped at the shard's LV2
     /// `synced_seq`, so these two split the drain question that `walk_arcs`
     /// cannot: `stop_exhausted` = no durable pending work left, the coalescer is
@@ -1626,12 +1629,14 @@ impl EngineMetrics {
 
 mod defaults;
 mod meta_memory;
+mod front_wait;
 mod snapshot;
 mod status;
 mod unit_age;
 
 pub use meta_memory::{BufferShardSnapshot, MetaMemorySnapshot};
 pub use snapshot::EngineMetricsSnapshot;
+pub use front_wait::FrontWaitStats;
 pub use unit_age::{FlushUnitAgeStats, FlushUnitStage};
 pub(crate) use status::chunklet_io_class_label;
 pub use status::{

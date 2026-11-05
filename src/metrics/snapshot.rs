@@ -497,6 +497,7 @@ impl EngineMetrics {
             flush_coalesce_walk_ns: load(&self.flush_coalesce_walk_ns),
             flush_coalesce_walk_calls: load(&self.flush_coalesce_walk_calls),
             flush_unit_age: self.flush_unit_age.snapshot(),
+            front_wait: self.front_wait.snapshot(),
             flush_coalesce_walk_arcs: load(&self.flush_coalesce_walk_arcs),
             flush_coalesce_walk_stop_exhausted: load(&self.flush_coalesce_walk_stop_exhausted),
             flush_coalesce_walk_stop_budget: load(&self.flush_coalesce_walk_stop_budget),
@@ -949,6 +950,9 @@ pub struct EngineMetricsSnapshot {
     pub read_pool_purpose_requests: Vec<u64>,
     /// `FlushUnitAgeStats::snapshot`, stage-major.
     pub flush_unit_age: Vec<u64>,
+    /// `FrontWaitStats::snapshot`.
+    #[serde(default)]
+    pub front_wait: Vec<u64>,
     #[serde(default)]
     pub read_pool_worker_count: u64,
     #[serde(default)]
@@ -1450,6 +1454,7 @@ impl EngineMetricsSnapshot {
                         &earlier.read_pool_purpose_requests,
                     ),
                     flush_unit_age: sub_latency_buckets(&self.flush_unit_age, &earlier.flush_unit_age),
+                    front_wait: sub_latency_buckets(&self.front_wait, &earlier.front_wait),
                     // Pool geometry is static topology, like the LV2 thread
                     // counts above: a delta must carry it so `worker_busy_ns`
                     // can still be normalised into busy workers.

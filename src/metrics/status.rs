@@ -2004,6 +2004,11 @@ impl EngineStatusSnapshot {
         );
         let _ = writeln!(
             out,
+            "front_wait: {}",
+            crate::metrics::FrontWaitStats::render(&self.metrics.front_wait),
+        );
+        let _ = writeln!(
+            out,
             "flush_compress_inside: raw_build_ns={} codec_ns={} crc_ns={}",
             self.metrics.flush_compress_raw_build_ns,
             self.metrics.flush_compress_codec_ns,

@@ -765,6 +765,11 @@ fn spawn_io_workers(
                         affinity_base + worker_idx,
                     );
                     let mut buf = WorkerBuf::default();
+                    let front_wait = &ctx.zone_manager.metrics().front_wait;
+                    // When this worker last became free. A write queued after it
+                    // waited only for this worker's wake; one queued before it
+                    // waited behind this worker's previous request.
+                    let mut idle_since = Instant::now();
                     while let Ok(req) = if io_cascade_wake_enabled() {
                         ticket.recv_cascade(&rx)
                     } else {
@@ -776,10 +781,15 @@ fn spawn_io_workers(
                         let event_fd = sinks.event_fd;
                         let worker_start = Instant::now();
                         let queue_wait_ns = req.queued_at.elapsed().as_nanos() as u64;
+                        if req.op == sys::UBLK_IO_OP_WRITE {
+                            front_wait
+                                .record_write_queue_wait(req.queued_at >= idle_since, queue_wait_ns);
+                        }
                         let result = ctx.handle_request(&req, &mut buf);
                         // Free for the next item: what is left (durability
                         // handoff, completion send) does not block.
                         ticket.done();
+                        idle_since = Instant::now();
                         let worker_ns = worker_start.elapsed().as_nanos() as u64;
                         let res = match result {
                             IoWorkerResult::Complete(res) => res,
@@ -1011,15 +1021,25 @@ impl DurabilityIntake {
 fn complete_durable_io(item: PendingDurableIo) -> bool {
     let action =
         ublk_durability_action(item.tickets.iter().map(BufferAppendTicket::poll_durability));
-    complete_durable_io_with(item, action)
+    complete_durable_io_with(item, action, None)
 }
 
-fn complete_durable_io_with(item: PendingDurableIo, action: UblkDurabilityAction) -> bool {
+/// `woke_at`: when the durability dispatcher completing this item woke (None
+/// on the io worker's immediate path).
+fn complete_durable_io_with(
+    item: PendingDurableIo,
+    action: UblkDurabilityAction,
+    woke_at: Option<Instant>,
+) -> bool {
     let res = match action {
         UblkDurabilityAction::Ready => {
             let mut res = item.res;
             for ticket in item.tickets {
-                if let Err(error) = ticket.finish_dispatched() {
+                let finished = match woke_at {
+                    Some(woke_at) => ticket.finish_dispatched_woke(woke_at),
+                    None => ticket.finish_dispatched(),
+                };
+                if let Err(error) = finished {
                     tracing::error!(
                         error = %error,
                         "ublk durability completion raced a stage fault"
@@ -1093,6 +1113,7 @@ fn spawn_durability_dispatcher(
                     },
                     recv(wake_rx) -> _ => {},
                 }
+                let woke_at = Instant::now();
                 while let Ok(item) = rx.try_recv() {
                     arrived(item, &mut ready);
                 }
@@ -1101,7 +1122,7 @@ fn spawn_durability_dispatcher(
                 while wake_rx.try_recv().is_ok() {}
                 group.take_ready(&mut ready);
                 for (item, action) in ready.drain(..) {
-                    if !complete_durable_io_with(item, action) {
+                    if !complete_durable_io_with(item, action, Some(woke_at)) {
                         return;
                     }
                 }

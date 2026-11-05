@@ -378,6 +378,7 @@ impl Default for EngineMetrics {
             flush_coalesce_walk_ns: AtomicU64::new(0),
             flush_coalesce_walk_calls: AtomicU64::new(0),
             flush_unit_age: Default::default(),
+            front_wait: Default::default(),
             flush_coalesce_walk_arcs: AtomicU64::new(0),
             flush_coalesce_walk_stop_exhausted: AtomicU64::new(0),
             flush_coalesce_walk_stop_budget: AtomicU64::new(0),

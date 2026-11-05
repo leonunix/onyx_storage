@@ -230,6 +230,7 @@ impl BufferShard {
             metrics
                 .buffer_backpressure_wait_ns
                 .fetch_add(waited_ns, Ordering::Relaxed);
+            metrics.front_wait.park_exit();
         }
     }
 
@@ -808,6 +809,7 @@ impl BufferShard {
             metrics
                 .buffer_backpressure_events
                 .fetch_add(1, Ordering::Relaxed);
+            metrics.front_wait.park_enter();
         }
         // Bounded budget, never `backpressure_timeout` itself: that can be
         // `Duration::MAX` (wait-forever mode), and the terminal decision must
@@ -935,6 +937,7 @@ impl BufferShard {
                     metrics
                         .buffer_backpressure_events
                         .fetch_add(1, Ordering::Relaxed);
+                    metrics.front_wait.park_enter();
                 }
             }
             if let Some(cancel) = relocation_cancel {

@@ -1479,6 +1479,31 @@ impl BufferAppendTicket {
         self.finish_at(Instant::now(), true)
     }
 
+    /// [`Self::finish_dispatched`] by a durability dispatcher that woke at
+    /// `woke_at`: diagnostic builds split `watermark_dispatch` there
+    /// (`front_wait: dispatch_wake_ns / dispatch_service_ns`).
+    pub(crate) fn finish_dispatched_woke(self, woke_at: Instant) -> OnyxResult<u64> {
+        crate::diagnostic_metrics! {
+            let advanced_at = self
+                .pending
+                .durability_advanced_at_ns
+                .load(Ordering::Acquire);
+            if advanced_at != 0 {
+                if let Some(metrics) = self.shard.metrics.get() {
+                    let woke = lv2_metric_timestamp_ns(woke_at);
+                    let start = woke.max(advanced_at);
+                    let finished = lv2_metric_timestamp_ns(Instant::now());
+                    metrics.front_wait.record_durable_dispatch(
+                        woke.saturating_sub(advanced_at),
+                        finished.saturating_sub(start),
+                    );
+                }
+            }
+        }
+        let _ = woke_at;
+        self.finish_dispatched()
+    }
+
     fn finish_at(self, finished_at: Instant, _dispatched: bool) -> OnyxResult<u64> {
         if !self.poll_durability()? {
             return Err(OnyxError::MetaFenced(format!(
