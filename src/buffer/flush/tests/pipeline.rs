@@ -685,3 +685,75 @@ fn units_that_fill_no_stripe_are_written_during_a_steady_stream() {
     }
     flusher.stop();
 }
+
+/// The flusher neither writes nor forgets an entry that LV2 does not return, and
+/// what was written around it goes on to LV3. Once LV2 returns it, it follows.
+#[test]
+fn an_unreadable_entry_waits_in_the_ring_until_it_can_be_read() {
+    let (meta, _, lifecycle, allocator, _, metrics, _meta_dir, _buf, data) =
+        setup_flush_test_env();
+    let ring = NamedTempFile::new().unwrap();
+    ring.as_file().set_len(16 << 20).unwrap();
+    let block = |tag: u64| vec![tag as u8 + 1; BLOCK_SIZE as usize];
+    let slot = {
+        let pool = WriteBufferPool::open(RawDevice::open(ring.path()).unwrap()).unwrap();
+        for lba in 0..8 {
+            pool.append("flush-race", Lba(lba * 8), 1, &block(lba), 1).unwrap();
+        }
+        let entry = pool.lookup("flush-race", Lba(3 * 8)).unwrap().unwrap();
+        // The ring is scanned from byte 0 of the file up.
+        let file = std::fs::read(ring.path()).unwrap();
+        let payload = block(3);
+        let at = file.windows(payload.len()).position(|bytes| bytes == payload).unwrap() as u64;
+        at..at + u64::from(entry.disk_len) - u64::from(BLOCK_SIZE)
+    };
+    // After a restart no payload is in memory.
+    let device = Arc::new(crate::io::block_backend::UnreadableRangeBackend::new(
+        RawDevice::open(ring.path()).unwrap(),
+    ));
+    let pool = WriteBufferPool::open_with_options_full_and_limits(
+        device.clone(),
+        Duration::from_millis(1),
+        1,
+        256,
+        Duration::MAX,
+        64 << 20,
+        None,
+        Default::default(),
+    );
+    let pool = Arc::new(pool.unwrap());
+    device.set_unreadable(slot);
+    let mut flusher = BufferFlusher::start_with_metrics(
+        pool.clone(),
+        meta.clone(),
+        lifecycle,
+        allocator,
+        stripe_io_engine(data.path(), 6, metrics.clone()),
+        None,
+        &FlushConfig::default(),
+        &crate::dedup::config::DedupConfig::default(),
+        metrics,
+    );
+    let vol = VolumeId("flush-race".into());
+    let wait_pending = |left: u64| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.pending_count() > left {
+            assert!(Instant::now() < deadline, "{} pending", pool.pending_count());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_pending(1);
+    // Several retries later.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(pool.pending_count(), 1);
+    for lba in 0..8 {
+        let mapped = meta.get_mapping(&vol, Lba(lba * 8)).unwrap().is_some();
+        assert_eq!(mapped, lba != 3, "lba {lba}");
+    }
+    pool.lookup("flush-race", Lba(3 * 8)).unwrap_err();
+
+    device.set_unreadable(0..0);
+    wait_pending(0);
+    assert!(meta.get_mapping(&vol, Lba(3 * 8)).unwrap().is_some());
+    flusher.stop();
+}

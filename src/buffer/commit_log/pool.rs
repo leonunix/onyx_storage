@@ -668,7 +668,7 @@ impl WriteBufferPool {
             if idx == primary {
                 continue;
             }
-            if let Ok(Some(candidate)) = shard.shard.lookup_hydrated(vol_id, lba) {
+            if let Some(candidate) = shard.shard.lookup_hydrated(vol_id, lba)? {
                 let replace = result
                     .as_ref()
                     .map(|current| {
@@ -802,11 +802,13 @@ impl WriteBufferPool {
             .and_then(|idx| self.shards[idx].shard.pending_entry_arc_hydrated(seq))
     }
 
+    /// `entries` with their payloads in memory, and the seqs of those that cannot
+    /// be read from LV2 now: they stay pending and are to be tried again.
     pub fn hydrate_pending_entries_for_shard(
         &self,
         shard_idx: usize,
         entries: Vec<Arc<PendingEntry>>,
-    ) -> Vec<Arc<PendingEntry>> {
+    ) -> (Vec<Arc<PendingEntry>>, Vec<u64>) {
         self.shards
             .get(shard_idx)
             .map(|shard| shard.shard.pending_entry_arcs_hydrated(entries))
@@ -1483,6 +1485,7 @@ impl WriteBufferPool {
                         s.staging_rx.len()
                     },
                     volatile_payloads: 0,
+                    unreadable_entries: s.unreadable_entries(),
                 }
             })
             .collect()

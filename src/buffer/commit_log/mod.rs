@@ -91,6 +91,10 @@ const SYNC_BATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// coalesce admission window (16 MiB): enough for every disk to have several
 /// long reads at once, and the bound on the read buffer.
 const HYDRATE_ROUND_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// How long the entry at the end of a full ring must have been unreadable before
+/// appends to that shard fail instead of waiting.
+const UNREADABLE_FAILS_APPENDS_AFTER: Duration =
+    Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
 static LV2_METRIC_CLOCK_START: OnceLock<Instant> = OnceLock::new();
 
 fn lv2_metric_timestamp_ns(now: Instant) -> u64 {
@@ -1336,6 +1340,12 @@ impl AdmissionWalk {
 
 // ── BufferShard ─────────────────────────────────────────────────────
 
+/// See `BufferShard::unreadable`.
+struct UnreadableEntry {
+    since: Instant,
+    logged: Option<Instant>,
+}
+
 struct BufferShard {
     device: Arc<dyn BlockBackend>,
     ring: parking_lot::Mutex<RingState>,
@@ -1395,6 +1405,9 @@ struct BufferShard {
     /// again; read and written under that mutex. See
     /// `compact_payload_cache_order_if_needed`.
     payload_order_recount_at: AtomicUsize,
+    /// Pending entries whose last read-back from the ring failed. Entries that
+    /// left the ring meanwhile are only dropped by `unreadable_entries`.
+    unreadable: parking_lot::Mutex<HashMap<u64, UnreadableEntry>>,
     lifecycle: parking_lot::Mutex<LifecycleState>,
     /// LV2 fdatasync watermark. Advanced by the sync thread after each
     /// successful fdatasync; append tickets park on it before returning

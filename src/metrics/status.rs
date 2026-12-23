@@ -421,6 +421,18 @@ impl EngineStatusSnapshot {
         if let Some(reason) = &self.meta_fenced {
             let _ = writeln!(out, "META_FENCED: {} (restart required)", reason);
         }
+        let unreadable: usize = self
+            .buffer_shards
+            .iter()
+            .map(|shard| shard.unreadable_entries)
+            .sum();
+        if unreadable > 0 {
+            let _ = writeln!(
+                out,
+                "LV2_UNREADABLE: {unreadable} acknowledged writes cannot be read back from LV2 \
+                 (see the log for their volumes and addresses)"
+            );
+        }
         let _ = writeln!(out, "uptime_secs: {}", self.metrics.uptime_secs);
         let _ = writeln!(out, "volumes: {}", self.volume_count);
         let _ = writeln!(out, "live_handles: {}", self.live_handle_count);

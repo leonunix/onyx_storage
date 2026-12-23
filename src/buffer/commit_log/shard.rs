@@ -488,6 +488,7 @@ impl BufferShard {
                 sync_batch_max_entries: runtime_limits.sync_batch_max_entries.max(1),
                 sync_batch_max_bytes: runtime_limits.sync_batch_max_bytes.max(BLOCK_SIZE as usize),
                 cached_payload_order: parking_lot::Mutex::new(VecDeque::with_capacity(1024)),
+                unreadable: parking_lot::Mutex::new(HashMap::new()),
                 payload_order_recount_at: AtomicUsize::new(PAYLOAD_ORDER_MIN_LEN),
                 lifecycle: parking_lot::Mutex::new(LifecycleState {
                     cancelled: HashSet::with_capacity(64),
@@ -948,6 +949,21 @@ impl BufferShard {
                 }
             }
             if effective_timeout == Duration::MAX {
+                // Everything older is applied, so nothing but this entry can
+                // make room. Waiting for a dead disk would hang the host for good.
+                let oldest = ring.pending_seqs.first().copied();
+                if let Some((seq, unreadable_for)) = oldest
+                    .and_then(|seq| Some((seq, self.unreadable_for(seq)?)))
+                    .filter(|(_, unreadable_for)| *unreadable_for >= UNREADABLE_FAILS_APPENDS_AFTER)
+                {
+                    drop(ring);
+                    self.record_reserve_wait(wait_start);
+                    return Err(OnyxError::Io(std::io::Error::other(format!(
+                        "the LV2 ring is full and cannot move: write {seq} at its end has \
+                         been unreadable for {} s",
+                        unreadable_for.as_secs()
+                    ))));
+                }
                 let _ = self
                     .ring_space_cv
                     .wait_for(&mut ring, BACKPRESSURE_POLL_INTERVAL);

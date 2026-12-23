@@ -1,4 +1,5 @@
 use super::*;
+use crate::io::block_backend::UnreadableRangeBackend;
 use crate::mem::payload::Payload;
 use std::sync::Arc;
 use tempfile::NamedTempFile;
@@ -2559,14 +2560,162 @@ fn payloads_are_read_back_in_rounds() {
         .map(|entry| shard.pending_entry_arc(entry.0).unwrap())
         .collect();
     assert!(arcs.iter().all(|entry| entry.payload.is_none()));
-    let got = pool.hydrate_pending_entries_for_shard(0, arcs);
+    let (got, unreadable) = pool.hydrate_pending_entries_for_shard(0, arcs);
+    assert_eq!(unreadable, [damaged.0]);
     assert_eq!(got.len(), wanted.len() - 1);
     let expected = wanted.iter().rev().filter(|entry| entry.0 != damaged.0);
     for (entry, expected) in got.iter().zip(expected) {
         assert_eq!(entry.seq, expected.0);
         assert!(entry.payload.as_deref() == Some(expected.3.as_slice()));
     }
-    assert!(shard.pending_entry_arc(damaged.0).is_none());
+    // The damaged one is not given up: LV3 has no newer data than it had.
+    assert!(shard.pending_entry_arc(damaged.0).is_some());
+    pool.lookup("test-vol", damaged.1).unwrap_err();
+}
+
+/// The first entry of the only shard, with its payload dropped from memory.
+fn unreadable_test_pool(
+    size: u64,
+    backpressure_timeout: Duration,
+) -> (WriteBufferPool, Arc<UnreadableRangeBackend>, NamedTempFile, std::ops::Range<u64>) {
+    let tmp = NamedTempFile::new().unwrap();
+    tmp.as_file().set_len(size).unwrap();
+    let device = RawDevice::open_or_create(tmp.path(), size).unwrap();
+    let backend = Arc::new(UnreadableRangeBackend::new(device));
+    let pool = WriteBufferPool::open_with_options_full_and_limits(
+        backend.clone(),
+        Duration::from_millis(1),
+        1,
+        256,
+        backpressure_timeout,
+        64 << 20,
+        None,
+        BufferRuntimeLimits::default(),
+    )
+    .unwrap();
+    let block = vec![0xA7; 4 * BLOCK_SIZE as usize];
+    let seq = pool.append("test-vol", Lba(8), 4, &block, 0).unwrap();
+    let shard = &pool.shards[0].shard;
+    shard.evict_hydrated_payloads(&[seq]);
+    let entry = shard.pending_entry_arc(seq).unwrap();
+    let start = WriteBufferPool::v3_data_area_start(1) + entry.disk_offset;
+    (pool, backend, tmp, start..start + u64::from(entry.disk_len))
+}
+
+/// When LV2 cannot return an acknowledged write, its blocks are errors, never
+/// "not in the buffer": that would bring back what LV3 has from before.
+#[test]
+fn an_unreadable_entry_is_an_error_and_stays_pending() {
+    let (pool, backend, _tmp, slot) = unreadable_test_pool(16 << 20, Duration::MAX);
+    let shard = &pool.shards[0].shard;
+    let seq = shard.pending_entries_arc_snapshot()[0].seq;
+    let unreadable = || pool.shard_snapshots()[0].unreadable_entries;
+    let hydrate = || {
+        let entry = shard.pending_entry_arc(seq).unwrap();
+        let (got, failed) = pool.hydrate_pending_entries_for_shard(0, vec![entry]);
+        (got.len(), failed)
+    };
+
+    backend.set_unreadable(slot);
+    pool.lookup("test-vol", Lba(9)).unwrap_err();
+    pool.lookup_primary("test-vol", Lba(9)).unwrap_err();
+    pool.lookup_primary_range("test-vol", Lba(0), 16).unwrap_err();
+    assert_eq!(hydrate(), (0, vec![seq]));
+    assert_eq!((pool.pending_count(), unreadable()), (1, 1));
+    // Blocks next to it are not affected.
+    assert!(pool.lookup("test-vol", Lba(12)).unwrap().is_none());
+
+    // The disk comes back.
+    backend.set_unreadable(0..0);
+    let read = pool.lookup("test-vol", Lba(9)).unwrap().unwrap();
+    assert_eq!(read.payload.unwrap()[0], 0xA7);
+    assert_eq!((hydrate(), unreadable()), ((1, vec![]), 0));
+}
+
+/// Overwriting an unreadable write, or deleting its volume, ends the matter.
+#[test]
+fn overwriting_or_deleting_gets_rid_of_an_unreadable_entry() {
+    for overwrite in [true, false] {
+        let (pool, backend, _tmp, slot) = unreadable_test_pool(16 << 20, Duration::MAX);
+        backend.set_unreadable(slot);
+        pool.lookup("test-vol", Lba(9)).unwrap_err();
+        if overwrite {
+            let block = vec![0xB8; 4 * BLOCK_SIZE as usize];
+            pool.append("test-vol", Lba(8), 4, &block, 0).unwrap();
+            let read = pool.lookup("test-vol", Lba(9)).unwrap().unwrap();
+            assert_eq!(read.payload.unwrap()[0], 0xB8);
+        } else {
+            pool.purge_volume("test-vol").unwrap();
+            assert!(pool.lookup("test-vol", Lba(9)).unwrap().is_none());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool.pending_count() > u64::from(overwrite) {
+            assert!(Instant::now() < deadline, "still pending");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.shard_snapshots()[0].unreadable_entries, 0);
+    }
+}
+
+/// An unreadable entry at the end of a full ring keeps it full. Writers get an
+/// error then; they would wait for ever otherwise.
+#[test]
+fn a_ring_that_is_full_behind_an_unreadable_entry_fails_appends() {
+    let (pool, backend, _tmp, slot) = unreadable_test_pool(1 << 20, Duration::MAX);
+    let pool = Arc::new(pool);
+    backend.set_unreadable(slot);
+    pool.lookup("test-vol", Lba(8)).unwrap_err();
+    let (tx, rx) = bounded(1);
+    let writer = std::thread::spawn({
+        let pool = pool.clone();
+        move || {
+            let block = vec![1; 16 * BLOCK_SIZE as usize];
+            let failed = (1..1000u64)
+                .find_map(|i| pool.append("test-vol", Lba(i * 256), 16, &block, 0).err());
+            tx.send(failed.map(|error| error.to_string())).unwrap();
+        }
+    });
+    let error = rx.recv_timeout(Duration::from_secs(20)).expect("the writer hangs");
+    writer.join().unwrap();
+    let error = error.expect("the ring took 64 MiB");
+    assert!(error.contains("unreadable"), "{error}");
+}
+
+/// The payload budget is shared by all shards, so it can be exceeded when a
+/// shard has nothing but an entry that is still on its way to LV2. Without its
+/// payload in memory nobody could read that one.
+#[test]
+fn a_payload_stays_in_memory_until_it_is_on_lv2() {
+    let tmp = NamedTempFile::new().unwrap();
+    tmp.as_file().set_len(16 << 20).unwrap();
+    let pool = WriteBufferPool::open_with_options_full(
+        RawDevice::open_or_create(tmp.path(), 16 << 20).unwrap(),
+        Duration::from_millis(1),
+        1,
+        256,
+        Duration::from_secs(1),
+        1, // byte of payload budget
+        None,
+    )
+    .unwrap();
+    let shard = &pool.shards[0].shard;
+    let block = vec![0x5D; BLOCK_SIZE as usize];
+    let first = pool.append("test-vol", Lba(1), 1, &block, 0).unwrap();
+    shard.evict_payload_cache_to_budget();
+    let in_memory = |seq| shard.pending_entry_arc(seq).unwrap().payload.is_some();
+    assert!(!in_memory(first));
+
+    let (_, staged, release) = shard.pause_next_stage_for_test();
+    std::thread::scope(|s| {
+        let append = s.spawn(|| pool.append("test-vol", Lba(2), 1, &block, 0).unwrap());
+        staged.recv_timeout(Duration::from_secs(5)).unwrap();
+        shard.evict_payload_cache_to_budget();
+        assert!(in_memory(first + 1));
+        release.send(()).unwrap();
+        assert_eq!(append.join().unwrap(), first + 1);
+    });
+    shard.evict_payload_cache_to_budget();
+    assert!(!in_memory(first + 1));
 }
 
 #[test]

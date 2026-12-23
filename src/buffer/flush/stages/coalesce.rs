@@ -17,6 +17,9 @@ const WRITE_WINDOW_IDLE_BYPASS: Duration = Duration::from_secs(5);
 /// batches while guaranteeing that a lost completion cannot pin the ring.
 const IN_FLIGHT_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
 const IN_FLIGHT_RESCUE_IDLE: Duration = Duration::from_secs(5);
+/// Pause before an entry that LV2 failed to return is read again. A read of a
+/// dying disk can take seconds, and the lane does nothing else meanwhile.
+const UNREADABLE_RETRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
 
 impl BufferFlusher {
     pub(in crate::buffer::flush) fn write_window_bypass_ready(
@@ -931,7 +934,10 @@ impl BufferFlusher {
             return CoalesceCycle::Idle;
         }
 
-        new_entries = pool.hydrate_pending_entries_for_shard(shard_idx, new_entries);
+        let unreadable;
+        (new_entries, unreadable) =
+            pool.hydrate_pending_entries_for_shard(shard_idx, new_entries);
+        in_flight_tracker.defer_retry(&unreadable, UNREADABLE_RETRY);
         if new_entries.is_empty() {
             let iter_total = iter_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             metrics.flush_coalesce_active_ns.fetch_add(

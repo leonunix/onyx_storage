@@ -36,7 +36,17 @@ impl BufferShard {
             return;
         }
         while self.payload_bytes_in_memory.load(Ordering::Relaxed) > budget {
-            let Some(seq) = self.cached_payload_order.lock().pop_front() else {
+            // Not before the entry is on LV2: until then nobody could read it
+            // back. The budget is shared by all shards, so this shard's oldest
+            // payload can be the one that was appended just now.
+            let seq = {
+                let mut order = self.cached_payload_order.lock();
+                match order.front() {
+                    Some(&seq) if self.is_seq_ready_for_flush(seq) => order.pop_front(),
+                    _ => None,
+                }
+            };
+            let Some(seq) = seq else {
                 return;
             };
             self.evict_cached_payload(seq);
@@ -108,24 +118,97 @@ impl BufferShard {
             .store(max_order_len.max(order.len()), Ordering::Relaxed);
     }
 
-    /// Read payload from the buffer device for a recovered entry.
-    pub(in crate::buffer::commit_log) fn read_payload_from_disk(
-        &self,
-        pending: &PendingEntry,
-    ) -> OnyxResult<Payload> {
+    /// Read one entry's payload back from the ring. `None`: the entry has left
+    /// the ring meanwhile, so its slot may hold another one, and LV3 has the data.
+    ///
+    /// An error means that an acknowledged write cannot be read. The entry stays
+    /// where it is: dropping it would bring the older data of its LBAs back.
+    fn read_back(&self, pending: &PendingEntry) -> OnyxResult<Option<Payload>> {
+        // Every read of a mirror goes to the next copy, and a copy that returns
+        // wrong bytes without an error is only noticed here.
+        const SLOT_READS: usize = 4;
+        let mut result = self.read_slot(pending);
+        for _ in 1..SLOT_READS {
+            if !matches!(result, Ok(Err(_))) || !self.is_pending(pending.seq) {
+                break;
+            }
+            result = self.read_slot(pending);
+        }
+        match result.and_then(|decoded| decoded) {
+            Ok(payload) => {
+                self.unreadable.lock().remove(&pending.seq);
+                Ok(Some(payload))
+            }
+            Err(_) if !self.is_pending(pending.seq) => Ok(None),
+            Err(error) => {
+                self.note_unreadable(pending, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Outer error: the device could not read the slot. Inner error: it could,
+    /// and the slot does not hold the entry.
+    fn read_slot(&self, pending: &PendingEntry) -> OnyxResult<OnyxResult<Payload>> {
         let slots = self.read_entry_slots(&[pending])?;
-        self.decode_hydrated_payload(pending, &slots.as_slice()[..pending.disk_len as usize])
+        let slot = &slots.as_slice()[..pending.disk_len as usize];
+        Ok(self.decode_hydrated_payload(pending, slot))
+    }
+
+    fn is_pending(&self, seq: u64) -> bool {
+        self.pending_entries.contains_key(&seq)
+    }
+
+    fn note_unreadable(&self, pending: &PendingEntry, error: &OnyxError) {
+        const LOG_INTERVAL: Duration = Duration::from_secs(30);
+        let now = Instant::now();
+        let mut unreadable = self.unreadable.lock();
+        let entry = unreadable.entry(pending.seq).or_insert(UnreadableEntry {
+            since: now,
+            logged: None,
+        });
+        if entry
+            .logged
+            .is_some_and(|logged| now.duration_since(logged) < LOG_INTERVAL)
+        {
+            return;
+        }
+        entry.logged = Some(now);
+        tracing::error!(
+            seq = pending.seq,
+            vol_id = %pending.vol_id,
+            start_lba = pending.start_lba.0,
+            lba_count = pending.lba_count,
+            disk_offset = pending.disk_offset,
+            disk_len = pending.disk_len,
+            unreadable_ms = now.duration_since(entry.since).as_millis() as u64,
+            %error,
+            "an acknowledged write cannot be read back from LV2; its blocks return \
+             errors until it can be read, is overwritten, or its volume is deleted"
+        );
+    }
+
+    /// Entries that cannot be read back at present.
+    pub(in crate::buffer::commit_log) fn unreadable_entries(&self) -> usize {
+        let mut seqs: Vec<u64> = self.unreadable.lock().keys().copied().collect();
+        seqs.retain(|seq| {
+            let pending = self.is_pending(*seq);
+            if !pending {
+                self.unreadable.lock().remove(seq);
+            }
+            pending
+        });
+        seqs.len()
+    }
+
+    /// For how long `seq` has been unreadable.
+    pub(super) fn unreadable_for(&self, seq: u64) -> Option<Duration> {
+        let unreadable = self.unreadable.lock();
+        unreadable.get(&seq).map(|entry| entry.since.elapsed())
     }
 
     fn decode_hydrated_payload(&self, pending: &PendingEntry, bytes: &[u8]) -> OnyxResult<Payload> {
         let entry = BufferEntry::from_bytes(bytes).ok_or_else(|| {
-            tracing::error!(
-                disk_offset = pending.disk_offset,
-                disk_len = pending.disk_len,
-                expected_seq = pending.seq,
-                expected_lba = pending.start_lba.0,
-                "failed to parse buffer entry during payload hydration"
-            );
             OnyxError::Io(std::io::Error::other(format!(
                 "failed to parse entry at offset {} during payload hydration",
                 pending.disk_offset,
@@ -165,12 +248,16 @@ impl BufferShard {
     /// Read the payloads of `entries` back from the ring, in rounds of at most
     /// [`HYDRATE_ROUND_MAX_BYTES`]. One round is one batched read: the entries
     /// wait for the disks together, not one after the other.
+    ///
+    /// The second list has the entries that could not be read (see
+    /// [`Self::read_back`]). An entry in neither has left the ring.
     fn hydrate_missing_payloads_batched(
         &self,
         entries: &[Arc<PendingEntry>],
         record_lookup_metrics: bool,
-    ) -> HashMap<u64, Payload> {
+    ) -> (HashMap<u64, Payload>, Vec<(u64, OnyxError)>) {
         let mut hydrated = HashMap::with_capacity(entries.len());
+        let mut unreadable = Vec::new();
         let mut sorted: Vec<_> = entries.iter().map(Arc::as_ref).collect();
         sorted.sort_by_key(|entry| entry.disk_offset);
 
@@ -193,39 +280,43 @@ impl BufferShard {
             if record_lookup_metrics {
                 self.record_lookup_hydrate_metric(hydrate_started);
             }
-            match read {
-                Ok(slots) => {
-                    let mut at = 0usize;
-                    for entry in round {
-                        let slot = &slots.as_slice()[at..at + entry.disk_len as usize];
-                        at += slot.len();
-                        self.keep_hydrated(
-                            entry,
-                            self.decode_hydrated_payload(entry, slot),
-                            &mut hydrated,
-                        );
-                    }
+            if let Err(error) = &read {
+                tracing::warn!(
+                    first_offset = round[0].disk_offset,
+                    entries = round.len(),
+                    %error,
+                    "batched payload hydration read failed; retrying individually"
+                );
+            }
+            let mut at = 0usize;
+            for entry in round {
+                let slot = at..at + entry.disk_len as usize;
+                at = slot.end;
+                let from_batch = read.as_ref().ok().and_then(|slots| {
+                    self.decode_hydrated_payload(entry, &slots.as_slice()[slot])
+                        .ok()
+                });
+                if let Some(payload) = from_batch {
+                    self.unreadable.lock().remove(&entry.seq);
+                    hydrated.insert(entry.seq, payload);
+                    continue;
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        first_offset = round[0].disk_offset,
-                        entries = round.len(),
-                        %error,
-                        "batched payload hydration read failed; retrying individually"
-                    );
-                    for entry in round {
-                        let one_started = Instant::now();
-                        let result = self.read_payload_from_disk(entry);
-                        if record_lookup_metrics {
-                            self.record_lookup_hydrate_metric(one_started);
-                        }
-                        self.keep_hydrated(entry, result, &mut hydrated);
+                let one_started = Instant::now();
+                let one = self.read_back(entry);
+                if record_lookup_metrics {
+                    self.record_lookup_hydrate_metric(one_started);
+                }
+                match one {
+                    Ok(Some(payload)) => {
+                        hydrated.insert(entry.seq, payload);
                     }
+                    Ok(None) => {}
+                    Err(error) => unreadable.push((entry.seq, error)),
                 }
             }
         }
 
-        hydrated
+        (hydrated, unreadable)
     }
 
     /// Read the slots of `round` (in ring order) into one buffer, back to back.
@@ -245,27 +336,6 @@ impl BufferShard {
         Ok(slots)
     }
 
-    fn keep_hydrated(
-        &self,
-        entry: &PendingEntry,
-        result: OnyxResult<Payload>,
-        hydrated: &mut HashMap<u64, Payload>,
-    ) {
-        match result {
-            Ok(payload) => {
-                hydrated.insert(entry.seq, payload);
-            }
-            Err(error) => {
-                tracing::warn!(
-                    seq = entry.seq,
-                    %error,
-                    "failed to hydrate pending entry payload, evicting corrupt entry"
-                );
-                self.evict_corrupt_entry(entry.seq);
-            }
-        }
-    }
-
     // `volatile_payload` / `remove_volatile_payload` / `is_seq_inflight`
     // were removed. Payload now lives in `PendingEntry::payload` from append
     // time onward; reads consult that field, falling back to LV2 disk only
@@ -273,11 +343,9 @@ impl BufferShard {
     // readiness check is `seq <= lv2_durability.synced_seq` — see
     // `is_seq_ready_for_flush`.
 
-    /// Return a PendingEntry with payload guaranteed present. If the entry
-    /// was recovered without payload (lazy), reads it from disk now.
-    /// If hydration fails (corrupt disk region), the entry is evicted from
-    /// all indices so subsequent reads fall through to the blockmap (LV3).
-
+    /// Return a PendingEntry with payload guaranteed present. If the entry has
+    /// none in memory, reads it from the ring now. An error if that fails: the
+    /// blockmap (LV3) has at most older data for this LBA.
     pub(in crate::buffer::commit_log) fn lookup_hydrated(
         &self,
         vol_id: &str,
@@ -319,32 +387,15 @@ impl BufferShard {
         if entry.payload.is_some() {
             return Ok(Some((*entry).clone()));
         }
-        // payload=None means crash-recovered entry: lazy-hydrate from LV2.
-        let seq = entry.seq;
+        // Recovered after a crash, or evicted from memory: read it from LV2.
         let hydrate_started = Instant::now();
-        let result = self.read_payload_from_disk(entry.as_ref());
-        let hydrate_elapsed = Self::elapsed_ns(hydrate_started);
-        if let Some(metrics) = self.metrics.get() {
-            metrics
-                .buffer_lookup_hydrate_ns
-                .fetch_add(hydrate_elapsed, Ordering::Relaxed);
-            metrics
-                .buffer_lookup_hydrate_ops
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        match result {
-            Ok(payload) => {
-                let mut hydrated = (*entry).clone();
-                hydrated.payload = Some(payload);
-                Ok(Some(hydrated))
-            }
-            Err(e) => {
-                tracing::warn!(seq, error = %e, "read-path hydration failed, evicting corrupt entry");
-                self.evict_corrupt_entry(seq);
-                // Return None — caller falls through to blockmap/LV3.
-                Ok(None)
-            }
-        }
+        let result = self.read_back(entry.as_ref());
+        self.record_lookup_hydrate_metric(hydrate_started);
+        Ok(result?.map(|payload| {
+            let mut hydrated = (*entry).clone();
+            hydrated.payload = Some(payload);
+            hydrated
+        }))
     }
 
     pub(in crate::buffer::commit_log) fn lookup_hydrated_range_interned(
@@ -422,7 +473,11 @@ impl BufferShard {
                 missing.push(entry.clone());
             }
         }
-        payloads.extend(self.hydrate_missing_payloads_batched(&missing, true));
+        let (read, unreadable) = self.hydrate_missing_payloads_batched(&missing, true);
+        if let Some((_, error)) = unreadable.into_iter().next() {
+            return Err(error);
+        }
+        payloads.extend(read);
 
         let mut out = Vec::with_capacity(indexed.len());
         for entry in indexed {
@@ -549,48 +604,6 @@ impl BufferShard {
         }
     }
 
-    /// Evict a corrupt/unreadable pending entry: remove from all indices
-    /// and reclaim ring space. Called when hydration fails (e.g. the disk
-    /// region was overwritten by ring wrap-around or a partial write on crash).
-
-    pub(super) fn evict_corrupt_entry(&self, seq: u64) {
-        let Some((_, pending)) = self.pending_entries.remove(&seq) else {
-            return;
-        };
-        self.pending_count.fetch_sub(1, Ordering::Relaxed);
-        let vid = self.intern_vol_id(&pending.vol_id);
-        self.forget_lbas(&vid, &pending);
-        self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
-        if let Some(ref p) = pending.payload {
-            Self::release_payload_bytes(self.payload_bytes_in_memory.as_ref(), p.len() as u64);
-        }
-        let (ring_head, ring_tail, ring_used, ring_cap, log_len) = {
-            let ring = self.ring.lock();
-            (
-                ring.head_offset,
-                ring.tail_offset,
-                ring.used_bytes,
-                ring.capacity_bytes,
-                ring.log_order.len(),
-            )
-        };
-        self.free_seq_allocation(seq, &pending);
-        tracing::info!(
-            seq,
-            vol_id = %pending.vol_id,
-            start_lba = pending.start_lba.0,
-            lba_count = pending.lba_count,
-            disk_offset = pending.disk_offset,
-            disk_len = pending.disk_len,
-            ring_head,
-            ring_tail,
-            ring_used,
-            ring_cap,
-            log_len,
-            "evicted corrupt buffer entry (disk data unreadable)"
-        );
-    }
-
     /// Return a detached PendingEntry with payload hydrated from the buffer
     /// device. The flusher only needs a transient payload copy to build
     /// CoalesceUnits; installing that copy back into pending_entries/lba_index
@@ -610,26 +623,20 @@ impl BufferShard {
         // payload=None means crash-recovered entry: lazy-hydrate from LV2,
         // returning a detached PendingEntry so the indices stay payload-less
         // and read budget is unbounded only for the call's lifetime.
-        match self.read_payload_from_disk(entry.as_ref()) {
-            Ok(payload) => {
-                let mut hydrated = (*entry).clone();
-                hydrated.payload = Some(payload);
-                Some(Arc::new(hydrated))
-            }
-            Err(e) => {
-                tracing::debug!(seq, error = %e, "failed to hydrate pending entry payload, evicting corrupt entry");
-                self.evict_corrupt_entry(seq);
-                None
-            }
-        }
+        let payload = self.read_back(entry.as_ref()).ok()??;
+        let mut hydrated = (*entry).clone();
+        hydrated.payload = Some(payload);
+        Some(Arc::new(hydrated))
     }
 
+    /// The entries with their payloads, and the seqs of those that could not be
+    /// read and stay pending. Entries that have left the ring are in neither.
     pub(in crate::buffer::commit_log) fn pending_entry_arcs_hydrated(
         &self,
         entries: Vec<Arc<PendingEntry>>,
-    ) -> Vec<Arc<PendingEntry>> {
+    ) -> (Vec<Arc<PendingEntry>>, Vec<u64>) {
         if entries.is_empty() {
-            return entries;
+            return (entries, Vec::new());
         }
 
         let hydrate_started = Instant::now();
@@ -647,7 +654,8 @@ impl BufferShard {
             }
         }
         let disk_entries = missing.len() as u64;
-        payloads.extend(self.hydrate_missing_payloads_batched(&missing, false));
+        let (read, unreadable) = self.hydrate_missing_payloads_batched(&missing, false);
+        payloads.extend(read);
 
         if let Some(metrics) = self.metrics.get() {
             metrics
@@ -677,7 +685,8 @@ impl BufferShard {
                 hydrated.push(Arc::new(with_payload));
             }
         }
-        hydrated
+        let unreadable = unreadable.into_iter().map(|(seq, _)| seq).collect();
+        (hydrated, unreadable)
     }
 
     pub(in crate::buffer::commit_log) fn pending_entries_snapshot(&self) -> Vec<BufferEntry> {

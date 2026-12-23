@@ -1644,3 +1644,52 @@ mod tests {
         }
     }
 }
+
+/// A file whose reads fail in a chosen range, as a mirror does there once both
+/// copies are lost.
+#[cfg(test)]
+pub(crate) struct UnreadableRangeBackend {
+    inner: RawDevice,
+    unreadable: std::sync::Mutex<std::ops::Range<u64>>,
+}
+
+#[cfg(test)]
+impl UnreadableRangeBackend {
+    pub(crate) fn new(inner: RawDevice) -> Self {
+        Self {
+            inner,
+            unreadable: std::sync::Mutex::new(0..0),
+        }
+    }
+
+    pub(crate) fn set_unreadable(&self, range: std::ops::Range<u64>) {
+        *self.unreadable.lock().unwrap() = range;
+    }
+}
+
+#[cfg(test)]
+impl BlockBackend for UnreadableRangeBackend {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> OnyxResult<()> {
+        let unreadable = self.unreadable.lock().unwrap().clone();
+        if offset < unreadable.end && offset + buf.len() as u64 > unreadable.start {
+            return Err(OnyxError::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+        }
+        self.inner.read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> OnyxResult<()> {
+        self.inner.write_at(buf, offset)
+    }
+
+    fn flush(&self) -> OnyxResult<()> {
+        self.inner.sync()
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn direct_io(&self) -> bool {
+        self.inner.is_direct_io()
+    }
+}

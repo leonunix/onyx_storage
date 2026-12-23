@@ -43,6 +43,8 @@ pub struct BufferShardSnapshot {
     pub staged_entries: usize,
     /// Payloads still resident only for the sync-before-publish window.
     pub volatile_payloads: usize,
+    /// Acknowledged writes that cannot be read back from LV2 at present.
+    pub unreadable_entries: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
