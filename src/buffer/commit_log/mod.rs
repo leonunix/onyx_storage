@@ -87,9 +87,10 @@ const STAGING_CHANNEL_CAPACITY: usize = 32 * 1024;
 /// before the device had a chance to fsync the first batch.
 const SYNC_BATCH_MAX_ENTRIES: usize = 4096;
 const SYNC_BATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Online payload hydration read-ahead. 128 KiB matches the common coalesce
-/// unit while keeping foreground read tail latency bounded.
-const HYDRATE_BATCH_MAX_BYTES: usize = 128 * 1024;
+/// Most bytes one batched read of payloads back from the ring asks for. Half a
+/// coalesce admission window (16 MiB): enough for every disk to have several
+/// long reads at once, and the bound on the read buffer.
+const HYDRATE_ROUND_MAX_BYTES: usize = 8 * 1024 * 1024;
 static LV2_METRIC_CLOCK_START: OnceLock<Instant> = OnceLock::new();
 
 fn lv2_metric_timestamp_ns(now: Instant) -> u64 {
@@ -161,14 +162,6 @@ static LV2_LANE_PUBLISH_NS: AtomicU64 = AtomicU64::new(0);
 static LV2_CKPT_THREAD_PAGES: AtomicU64 = AtomicU64::new(0);
 static LV2_CKPT_THREAD_FAILURES: AtomicU64 = AtomicU64::new(0);
 static LV2_CKPT_SYNC_PAGES: AtomicU64 = AtomicU64::new(0);
-
-/// Serializes every packed-checkpoint page IO (reserve -> write -> flush ->
-/// commit): the lane-publish thread writes outside the state mutex, and a page
-/// that lands after a newer one in the same A/B slot would roll the durable
-/// table back — fatal when the newer page was the first to give a fresh shard
-/// a position. Taken BEFORE the state mutex. Process-wide because production
-/// runs one pool; concurrent test pools only serialize their page writes.
-static LV2_PAGE_IO: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 
 pub fn lv2_lane_publish_enabled() -> bool {
     LV2_LANE_PUBLISH.load(Ordering::Relaxed)
@@ -1096,6 +1089,31 @@ impl PackedCheckpointTable {
     }
 }
 
+/// One pool's packed checkpoint: the table, and the turn to write its page.
+struct PackedCheckpoint {
+    /// Serializes every page IO (reserve -> write -> flush -> commit): the
+    /// lane-publish thread writes outside the state mutex, and a page that
+    /// lands after a newer one in the same A/B slot would roll the durable
+    /// table back — fatal when the newer page was the first to give a fresh
+    /// shard a position. Taken BEFORE the state mutex, and kept while a failed
+    /// write is retried, so it must belong to the pool whose device fails.
+    page_io: parking_lot::Mutex<()>,
+    state: parking_lot::Mutex<PackedCheckpointState>,
+}
+
+impl PackedCheckpoint {
+    fn new(state: PackedCheckpointState) -> Self {
+        Self {
+            page_io: parking_lot::Mutex::new(()),
+            state: parking_lot::Mutex::new(state),
+        }
+    }
+
+    fn lock(&self) -> parking_lot::MutexGuard<'_, PackedCheckpointState> {
+        self.state.lock()
+    }
+}
+
 struct PackedCheckpointState {
     generation: u64,
     /// Highest generation handed out and not necessarily committed: the
@@ -1451,7 +1469,7 @@ pub struct WriteBufferPool {
     disk_version: u32,
     /// Global/chunklet v3 checkpoints packed into alternating 4 KiB pages.
     /// `None` for the per-shard raw/io_uring path and legacy v2 layout.
-    packed_checkpoint: Option<Arc<parking_lot::Mutex<PackedCheckpointState>>>,
+    packed_checkpoint: Option<Arc<PackedCheckpoint>>,
     /// This pool's own lane-publish pin (`BufferRuntimeLimits::lv2_lane_publish`,
     /// flippable in tests), OR-ed with the process switch per lane epoch.
     lane_publish: Arc<AtomicBool>,

@@ -190,7 +190,9 @@ fn global_sync_loop_coalesces_shards_and_recovers_acked_entries() {
     let metrics = Arc::new(EngineMetrics::default());
     pool.attach_metrics(metrics.clone());
     backend.reset_io_counts();
-    backend.fail_remaining.store(1, Ordering::Release);
+    // The first epoch retries its flush a few times: time for batches of the
+    // other shards to queue up behind it, also on a loaded machine.
+    backend.fail_remaining.store(5, Ordering::Release);
     let start = Arc::new(std::sync::Barrier::new(65));
     let mut writers = Vec::new();
     for i in 0..64u64 {
@@ -373,6 +375,14 @@ fn global_sync_attributes_every_stage_of_the_durability_epoch() {
         writer.join().unwrap();
     }
 
+    // On a loaded machine the prepare threads can find their first input
+    // without ever having waited; they wait (and record it) right after.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while metrics.snapshot().buffer_lv2_prepare_idle_ns == baseline.buffer_lv2_prepare_idle_ns
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let stage = metrics.snapshot();
     // Topology gauges drive the duty-cycle divisor, so a delta must carry them
     // through instead of subtracting them to zero.
@@ -2450,6 +2460,113 @@ fn flushed_entry_cannot_be_reinstalled_by_stale_eviction_state() {
     assert!(shard.pending_entry_arc(seq).is_none());
     assert!(pool.lookup("test-vol", Lba(7)).unwrap().is_none());
     assert_eq!(pool.payload_memory_bytes(), 0);
+}
+
+/// The per-LBA maps hold the pending entries only. Writing (and flushing) ever
+/// new addresses must not make them grow, whichever way an entry ends.
+#[test]
+fn per_lba_maps_do_not_grow_with_the_addresses_written() {
+    let (pool, _tmp) = create_pool(16 << 20, Duration::from_millis(1));
+    let block = vec![0x11; 8 * BLOCK_SIZE as usize];
+    for round in 0..64u64 {
+        let lba = Lba(round * 1_000_000);
+        let old = pool.append("test-vol", lba, 8, &block, 0).unwrap();
+        // The second write takes over the last four blocks of the first.
+        let new = pool
+            .append("test-vol", Lba(lba.0 + 4), 8, &block, 0)
+            .unwrap();
+        let shard = &pool.shards[0].shard;
+        match round % 3 {
+            0 => {
+                shard.mark_applied(new, Lba(lba.0 + 4), 8).unwrap();
+                assert!(shard.is_latest_lba_seq("test-vol", lba, old, 0));
+                // The older write stays stale where the newer one is done.
+                assert!(!shard.is_latest_lba_seq("test-vol", Lba(lba.0 + 4), old, 0));
+                assert!(!shard.is_entry_fully_superseded("test-vol", lba, 8, old, 0));
+                assert!(shard.is_entry_fully_superseded("test-vol", Lba(lba.0 + 4), 4, old, 0));
+                shard.mark_applied(old, lba, 8).unwrap();
+            }
+            1 => {
+                shard.mark_flushed(old, lba, 8).unwrap();
+                for i in 4..12 {
+                    let at = Lba(lba.0 + i);
+                    assert!(shard.is_latest_lba_seq("test-vol", at, new, 0));
+                }
+                shard.mark_flushed(new, Lba(lba.0 + 4), 8).unwrap();
+            }
+            _ => {
+                assert!(shard.discard_pending_seq_durable(old).unwrap());
+                assert!(shard.discard_pending_seq_durable(new).unwrap());
+            }
+        }
+        let single = pool
+            .append("test-vol", lba, 1, &block[..BLOCK_SIZE as usize], 0)
+            .unwrap();
+        shard.mark_applied(single, lba, 1).unwrap();
+    }
+    for shard in &pool.shards {
+        assert_eq!(shard.shard.lba_index.len(), 0);
+        assert_eq!(shard.shard.latest_lba_seq.len(), 0);
+        assert_eq!(shard.shard.pending_lba_buckets.len(), 0);
+        assert_eq!(shard.shard.pending_entries.len(), 0);
+    }
+}
+
+/// Payloads that were dropped from memory come back from the ring in a few
+/// batched reads: more than one round of them, with entries missing in between
+/// and one slot that no longer holds its entry.
+#[test]
+fn payloads_are_read_back_in_rounds() {
+    let (pool, _tmp) = create_pool(64 << 20, Duration::from_millis(1));
+    let mut entries = Vec::new();
+    for i in 0..60u64 {
+        let lba_count = [1u32, 128, 7, 64, 128][i as usize % 5];
+        let payload: Vec<u8> = (0..lba_count as usize * BLOCK_SIZE as usize)
+            .map(|at| (at as u64 / 512 * 31 + i * 7) as u8)
+            .collect();
+        let lba = Lba(i * 1024);
+        let seq = pool.append("test-vol", lba, lba_count, &payload, 0).unwrap();
+        entries.push((seq, lba, lba_count, payload));
+    }
+    let total: usize = entries.iter().map(|entry| entry.3.len()).sum();
+    assert!(total > HYDRATE_ROUND_MAX_BYTES, "needs more than one round");
+    let shard_count = pool.shards.len();
+    assert_eq!(shard_count, 1);
+    let shard = &pool.shards[0].shard;
+    let seqs: Vec<u64> = entries.iter().map(|entry| entry.0).collect();
+    shard.evict_hydrated_payloads(&seqs);
+    assert_eq!(pool.payload_memory_bytes(), 0);
+
+    // Every ninth entry is done already.
+    let mut wanted = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if i % 9 == 4 {
+            shard.mark_applied(entry.0, entry.1, entry.2).unwrap();
+        } else {
+            wanted.push(entry);
+        }
+    }
+    let damaged = wanted[17];
+    let slot = shard.pending_entry_arc(damaged.0).unwrap();
+    shard
+        .device
+        .write_at(&vec![0xEE; BLOCK_SIZE as usize], slot.disk_offset)
+        .unwrap();
+
+    let arcs: Vec<_> = wanted
+        .iter()
+        .rev()
+        .map(|entry| shard.pending_entry_arc(entry.0).unwrap())
+        .collect();
+    assert!(arcs.iter().all(|entry| entry.payload.is_none()));
+    let got = pool.hydrate_pending_entries_for_shard(0, arcs);
+    assert_eq!(got.len(), wanted.len() - 1);
+    let expected = wanted.iter().rev().filter(|entry| entry.0 != damaged.0);
+    for (entry, expected) in got.iter().zip(expected) {
+        assert_eq!(entry.seq, expected.0);
+        assert!(entry.payload.as_deref() == Some(expected.3.as_slice()));
+    }
+    assert!(shard.pending_entry_arc(damaged.0).is_none());
 }
 
 #[test]

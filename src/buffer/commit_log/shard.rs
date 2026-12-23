@@ -95,14 +95,14 @@ impl BufferShard {
             return;
         };
         for bucket in range {
-            let key = Self::bucket_key(vid, bucket);
-            if let Some(count) = self.pending_lba_buckets.get(&key) {
-                count
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                        Some(current.saturating_sub(1))
-                    })
-                    .ok();
-            }
+            // The last entry of a bucket takes the bucket with it, or the map
+            // would grow with every address ever written.
+            self.pending_lba_buckets
+                .remove_if_mut(&Self::bucket_key(vid, bucket), |_, count| {
+                    let count = count.get_mut();
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                });
         }
     }
 
@@ -1342,26 +1342,34 @@ impl BufferShard {
         let _ = self.shard_ready_tx.try_send(seq);
     }
 
+    /// Drop the per-LBA index entries that still name `pending`. An LBA a
+    /// newer append took over keeps the newer entry.
+    ///
+    /// Runs when `pending` leaves `pending_entries`: from then on nothing may
+    /// be written for it, and "no entry" answers every question the flusher
+    /// asks: `is_latest_lba_seq` is false and `is_entry_fully_superseded` is
+    /// true for whatever older unit of these LBAs is still in the pipeline.
+    /// Both maps therefore hold the LBAs of the pending entries only, not one
+    /// entry for every LBA ever written.
+    pub(super) fn forget_lbas(&self, vid: &Arc<str>, pending: &PendingEntry) {
+        let mut key = LbaKey {
+            vol_id: vid.clone(),
+            lba: pending.start_lba,
+        };
+        for i in 0..u64::from(pending.lba_count) {
+            key.lba = Lba(pending.start_lba.0 + i);
+            self.lba_index
+                .remove_if(&key, |_, value| value.seq == pending.seq);
+            self.latest_lba_seq
+                .remove_if(&key, |_, &(latest, _)| latest == pending.seq);
+        }
+    }
+
     /// Drop the indices + cache state for an entry that was inserted but
     /// then failed to publish to the sync thread. Idempotent.
     fn evict_pending_entry(&self, seq: u64, pending: &Arc<PendingEntry>) {
         let vid = self.intern_vol_id(&pending.vol_id);
-        for i in 0..pending.lba_count {
-            self.lba_index.remove_if(
-                &LbaKey {
-                    vol_id: vid.clone(),
-                    lba: Lba(pending.start_lba.0 + i as u64),
-                },
-                |_, value| value.seq == seq,
-            );
-            self.latest_lba_seq.remove_if(
-                &LbaKey {
-                    vol_id: vid.clone(),
-                    lba: Lba(pending.start_lba.0 + i as u64),
-                },
-                |_, &(latest_seq, _)| latest_seq == seq,
-            );
-        }
+        self.forget_lbas(&vid, pending);
         self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
         if let Some((_, removed)) = self.pending_entries.remove(&seq) {
             self.pending_count.fetch_sub(1, Ordering::Relaxed);
@@ -1856,13 +1864,7 @@ impl BufferShard {
                 return Ok(());
             }
             let vid = self.intern_vol_id(&pending.vol_id);
-            self.lba_index.remove_if(
-                &LbaKey {
-                    vol_id: vid.clone(),
-                    lba: pending.start_lba,
-                },
-                |_, value| value.seq == seq,
-            );
+            self.forget_lbas(&vid, &pending);
             let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
                 return Ok(());
             };
@@ -1892,15 +1894,7 @@ impl BufferShard {
         }
 
         let vid = self.intern_vol_id(&pending.vol_id);
-        for i in 0..pending.lba_count {
-            self.lba_index.remove_if(
-                &LbaKey {
-                    vol_id: vid.clone(),
-                    lba: Lba(pending.start_lba.0 + i as u64),
-                },
-                |_, value| value.seq == seq,
-            );
-        }
+        self.forget_lbas(&vid, &pending);
         let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
             return Ok(());
         };
@@ -1955,13 +1949,7 @@ impl BufferShard {
                 return Ok(());
             }
             let vid = self.intern_vol_id(&pending.vol_id);
-            self.lba_index.remove_if(
-                &LbaKey {
-                    vol_id: vid.clone(),
-                    lba: pending.start_lba,
-                },
-                |_, value| value.seq == seq,
-            );
+            self.forget_lbas(&vid, &pending);
             let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
                 return Ok(());
             };
@@ -1991,15 +1979,7 @@ impl BufferShard {
         }
 
         let vid = self.intern_vol_id(&pending.vol_id);
-        for i in 0..pending.lba_count {
-            self.lba_index.remove_if(
-                &LbaKey {
-                    vol_id: vid.clone(),
-                    lba: Lba(pending.start_lba.0 + i as u64),
-                },
-                |_, value| value.seq == seq,
-            );
-        }
+        self.forget_lbas(&vid, &pending);
         let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
             return Ok(());
         };
@@ -2173,15 +2153,7 @@ impl BufferShard {
         };
 
         let vid = self.intern_vol_id(&pending.vol_id);
-        for i in 0..pending.lba_count {
-            self.lba_index.remove_if(
-                &LbaKey {
-                    vol_id: vid.clone(),
-                    lba: Lba(pending.start_lba.0 + i as u64),
-                },
-                |_, value| value.seq == seq,
-            );
-        }
+        self.forget_lbas(&vid, &pending);
         let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
             return Ok(false);
         };

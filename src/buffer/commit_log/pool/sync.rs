@@ -1202,7 +1202,7 @@ impl WriteBufferPool {
     /// distance, so a failure is retried and reported, not propagated.
     fn lane_publish_checkpoint_loop(
         root_device: Arc<dyn BlockBackend>,
-        state: Arc<parking_lot::Mutex<PackedCheckpointState>>,
+        packed: Arc<PackedCheckpoint>,
         nudges: Receiver<()>,
         shutdown: Arc<AtomicBool>,
         uncovered: Arc<AtomicU64>,
@@ -1217,9 +1217,9 @@ impl WriteBufferPool {
         while nudges.recv().is_ok() {
             let mut failures = 0u32;
             loop {
-                let page_io = LV2_PAGE_IO.lock();
+                let page_io = packed.page_io.lock();
                 let (reserved, covered) = {
-                    let mut state = state.lock();
+                    let mut state = packed.lock();
                     (state.reserve_pending(), uncovered.load(Ordering::Acquire))
                 };
                 let result = reserved.and_then(|(generation, written)| {
@@ -1234,7 +1234,7 @@ impl WriteBufferPool {
                 });
                 match result {
                     Ok((generation, written)) => {
-                        state.lock().commit_written(generation, written);
+                        packed.lock().commit_written(generation, written);
                         // Epochs folded after the snapshot stay uncovered.
                         let _ = uncovered.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                             Some(n.saturating_sub(covered))
@@ -1270,7 +1270,7 @@ impl WriteBufferPool {
         checkpoint_epoch_interval: usize,
         shutdown: Arc<AtomicBool>,
         metrics: Arc<OnceLock<Arc<EngineMetrics>>>,
-        packed_checkpoint: Option<Arc<parking_lot::Mutex<PackedCheckpointState>>>,
+        packed_checkpoint: Option<Arc<PackedCheckpoint>>,
         lane_publish_forced: Arc<AtomicBool>,
     ) {
         struct PreparedBatch {
@@ -1404,7 +1404,7 @@ impl WriteBufferPool {
             members: &[(u64, Arc<BufferShard>, Receiver<()>)],
             written: Vec<WrittenBatch>,
             metrics: &OnceLock<Arc<EngineMetrics>>,
-            packed: Option<&parking_lot::Mutex<PackedCheckpointState>>,
+            packed: Option<&PackedCheckpoint>,
             uncovered: &AtomicU64,
             max_uncovered: u64,
         ) {
@@ -1446,7 +1446,7 @@ impl WriteBufferPool {
                 // gets its page written here, before anything is acknowledged.
                 let behind = uncovered.fetch_add(1, Ordering::AcqRel) + 1;
                 if fresh_shard || behind > max_uncovered {
-                    let _page_io = LV2_PAGE_IO.lock();
+                    let _page_io = packed.page_io.lock();
                     let mut state = packed.lock();
                     WriteBufferPool::write_lane_publish_page_locked(root_device, &mut state);
                     uncovered.store(0, Ordering::Release);
@@ -1964,7 +1964,7 @@ impl WriteBufferPool {
                 // Serialize table generations against explicit clean-shutdown
                 // persistence. The mutex is otherwise uncontended: only this
                 // coordinator advances hot-path generations.
-                let _page_io = packed_checkpoint.as_ref().map(|_| LV2_PAGE_IO.lock());
+                let _page_io = packed_checkpoint.as_ref().map(|packed| packed.page_io.lock());
                 let mut packed_guard = packed_checkpoint.as_ref().map(|state| state.lock());
                 // EVERY epoch folds its shards' positions into `pending`; only
                 // every `checkpoint_epoch_interval`-th epoch encodes and writes

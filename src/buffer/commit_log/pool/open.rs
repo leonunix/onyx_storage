@@ -495,9 +495,10 @@ impl WriteBufferPool {
                     checkpoint
                 })
                 .collect();
-            Some(Arc::new(parking_lot::Mutex::new(
-                PackedCheckpointState::new(packed_generation, checkpoints)?,
-            )))
+            Some(Arc::new(PackedCheckpoint::new(PackedCheckpointState::new(
+                packed_generation,
+                checkpoints,
+            )?)))
         } else {
             None
         };

@@ -177,8 +177,10 @@ pub(in crate::buffer::flush) struct CoalesceLaneState {
     last_foreground_writes: u64,
     last_foreground_append: Instant,
     /// Head-stuck diagnostic throttle: at most one warn per shard per
-    /// `DIAG_LOG_INTERVAL` while the head is older than the threshold.
+    /// `DIAG_LOG_INTERVAL` while one entry stays the head past the threshold.
     last_diag_log: Option<Instant>,
+    /// The entry last seen at the head of the ring, and since when.
+    diag_head: Option<(u64, Instant)>,
     /// Admission cursor: exclusive lower bound for the fast-path walk. Reset
     /// to `None` by the `retry_snapshot_interval` pass, so it can delay an
     /// entry by at most that interval and cannot strand one.
@@ -202,6 +204,7 @@ impl CoalesceLaneState {
             last_foreground_writes: metrics.zone_write_dispatches.load(Ordering::Relaxed),
             last_foreground_append: now,
             last_diag_log: None,
+            diag_head: None,
             admit_cursor: None,
         }
     }
@@ -446,7 +449,7 @@ impl BufferFlusher {
         // 5 s, not 30: a frozen ring frontier lasts ~10 s (nvme-box 2026-11-02),
         // and one line per lane per 30 s missed most of every episode.
         const DIAG_LOG_INTERVAL: Duration = Duration::from_secs(5);
-        const DIAG_AGE_THRESHOLD_MS: u64 = 3000;
+        const DIAG_HEAD_THRESHOLD_MS: u64 = 3000;
         let iter_start = Instant::now();
         let loop_start = iter_start;
         let mut this_iter_idle_ns: u64 = 0;
@@ -667,8 +670,19 @@ impl BufferFlusher {
                 window_cutoff,
                 bypass_write_window,
             );
+            // An entry's age is mostly its wait in the ring: 20 s in a full 64 GiB
+            // ring is normal. Stuck means that this entry stays the head.
+            let head_since = match st.diag_head {
+                Some((head, since)) if head == seq => since,
+                _ => {
+                    let now = Instant::now();
+                    st.diag_head = Some((seq, now));
+                    now
+                }
+            };
             if let Some((lba_count, flushed_count, age_ms, vol_id)) = diag_snapshot {
-                if age_ms >= DIAG_AGE_THRESHOLD_MS {
+                let head_ms = head_since.elapsed().as_millis() as u64;
+                if head_ms >= DIAG_HEAD_THRESHOLD_MS {
                     let due = match st.last_diag_log {
                         Some(ts) => ts.elapsed() >= DIAG_LOG_INTERVAL,
                         None => true,
@@ -683,6 +697,7 @@ impl BufferFlusher {
                         tracing::warn!(
                             shard = shard_idx,
                             seq,
+                            head_ms,
                             age_ms,
                             in_flight_count,
                             flushed_count,
@@ -690,7 +705,7 @@ impl BufferFlusher {
                             vol = %vol_id,
                             outcome = %outcome,
                             "head stuck >{}ms — diagnostic",
-                            DIAG_AGE_THRESHOLD_MS
+                            DIAG_HEAD_THRESHOLD_MS
                         );
                         st.last_diag_log = Some(Instant::now());
                     }

@@ -113,10 +113,8 @@ impl BufferShard {
         &self,
         pending: &PendingEntry,
     ) -> OnyxResult<Payload> {
-        let slot_bytes = pending.disk_len as usize;
-        let mut buf = vec![0u8; slot_bytes];
-        self.device.read_at(&mut buf, pending.disk_offset)?;
-        self.decode_hydrated_payload(pending, &buf)
+        let slots = self.read_entry_slots(&[pending])?;
+        self.decode_hydrated_payload(pending, &slots.as_slice()[..pending.disk_len as usize])
     }
 
     fn decode_hydrated_payload(&self, pending: &PendingEntry, bytes: &[u8]) -> OnyxResult<Payload> {
@@ -164,169 +162,108 @@ impl BufferShard {
         }
     }
 
+    /// Read the payloads of `entries` back from the ring, in rounds of at most
+    /// [`HYDRATE_ROUND_MAX_BYTES`]. One round is one batched read: the entries
+    /// wait for the disks together, not one after the other.
     fn hydrate_missing_payloads_batched(
         &self,
         entries: &[Arc<PendingEntry>],
         record_lookup_metrics: bool,
     ) -> HashMap<u64, Payload> {
         let mut hydrated = HashMap::with_capacity(entries.len());
-        if entries.is_empty() {
-            return hydrated;
-        }
-
-        let mut sorted: Vec<_> = entries.to_vec();
+        let mut sorted: Vec<_> = entries.iter().map(Arc::as_ref).collect();
         sorted.sort_by_key(|entry| entry.disk_offset);
 
-        let mut start_idx = 0usize;
-        while start_idx < sorted.len() {
-            let start_offset = sorted[start_idx].disk_offset;
-            let mut span_len = sorted[start_idx].disk_len as u64;
-            let mut end_idx = start_idx + 1;
+        let mut rest = sorted.as_slice();
+        while !rest.is_empty() {
+            let mut bytes = 0usize;
+            let count = rest
+                .iter()
+                .take_while(|entry| {
+                    let first = bytes == 0;
+                    bytes += entry.disk_len as usize;
+                    first || bytes <= HYDRATE_ROUND_MAX_BYTES
+                })
+                .count();
+            let (round, tail) = rest.split_at(count);
+            rest = tail;
 
-            while end_idx < sorted.len() {
-                let next = &sorted[end_idx];
-                if next.disk_offset != start_offset.saturating_add(span_len) {
-                    break;
-                }
-                let next_len = next.disk_len as u64;
-                let Some(candidate_len) = span_len.checked_add(next_len) else {
-                    break;
-                };
-                if candidate_len as usize > HYDRATE_BATCH_MAX_BYTES {
-                    break;
-                }
-                span_len = candidate_len;
-                end_idx += 1;
-            }
-
-            let group = &sorted[start_idx..end_idx];
-            if group.len() == 1 || span_len as usize > HYDRATE_BATCH_MAX_BYTES {
-                for entry in group {
-                    let hydrate_started = Instant::now();
-                    let result = self.read_payload_from_disk(entry.as_ref());
-                    if record_lookup_metrics {
-                        self.record_lookup_hydrate_metric(hydrate_started);
-                    }
-                    match result {
-                        Ok(payload) => {
-                            hydrated.insert(entry.seq, payload);
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                seq = entry.seq,
-                                error = %e,
-                                "failed to hydrate pending entry payload, evicting corrupt entry"
-                            );
-                            self.evict_corrupt_entry(entry.seq);
-                        }
-                    }
-                }
-                start_idx = end_idx;
-                continue;
-            }
-
-            let Ok(total_len) = usize::try_from(span_len) else {
-                start_idx = end_idx;
-                continue;
-            };
             let hydrate_started = Instant::now();
-            let mut buf = match AlignedBuf::new(total_len, false) {
-                Ok(buf) => buf,
-                Err(e) => {
+            let read = self.read_entry_slots(round);
+            if record_lookup_metrics {
+                self.record_lookup_hydrate_metric(hydrate_started);
+            }
+            match read {
+                Ok(slots) => {
+                    let mut at = 0usize;
+                    for entry in round {
+                        let slot = &slots.as_slice()[at..at + entry.disk_len as usize];
+                        at += slot.len();
+                        self.keep_hydrated(
+                            entry,
+                            self.decode_hydrated_payload(entry, slot),
+                            &mut hydrated,
+                        );
+                    }
+                }
+                Err(error) => {
                     tracing::warn!(
-                        start_offset,
-                        span_len,
-                        error = %e,
-                        "batched payload hydration allocation failed; retrying individually"
+                        first_offset = round[0].disk_offset,
+                        entries = round.len(),
+                        %error,
+                        "batched payload hydration read failed; retrying individually"
                     );
-                    for entry in group {
+                    for entry in round {
                         let one_started = Instant::now();
-                        let result = self.read_payload_from_disk(entry.as_ref());
+                        let result = self.read_payload_from_disk(entry);
                         if record_lookup_metrics {
                             self.record_lookup_hydrate_metric(one_started);
                         }
-                        match result {
-                            Ok(payload) => {
-                                hydrated.insert(entry.seq, payload);
-                            }
-                            Err(e) => {
-                                tracing::debug!(
-                                    seq = entry.seq,
-                                    error = %e,
-                                    "failed to hydrate pending entry payload, evicting corrupt entry"
-                                );
-                                self.evict_corrupt_entry(entry.seq);
-                            }
-                        }
-                    }
-                    start_idx = end_idx;
-                    continue;
-                }
-            };
-
-            let read_result = self
-                .device
-                .read_at(&mut buf.as_mut_slice()[..total_len], start_offset);
-            if read_result.is_ok() {
-                for entry in group {
-                    let local = (entry.disk_offset - start_offset) as usize;
-                    let end = local + entry.disk_len as usize;
-                    match self.decode_hydrated_payload(entry.as_ref(), &buf.as_slice()[local..end])
-                    {
-                        Ok(payload) => {
-                            hydrated.insert(entry.seq, payload);
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                seq = entry.seq,
-                                error = %e,
-                                "failed to parse batched hydrated payload, evicting corrupt entry"
-                            );
-                            self.evict_corrupt_entry(entry.seq);
-                        }
-                    }
-                }
-                if record_lookup_metrics {
-                    self.record_lookup_hydrate_metric(hydrate_started);
-                }
-            } else {
-                let err = read_result.err().unwrap();
-                if record_lookup_metrics {
-                    self.record_lookup_hydrate_metric(hydrate_started);
-                }
-                tracing::warn!(
-                    start_offset,
-                    span_len,
-                    entries = group.len(),
-                    error = %err,
-                    "batched payload hydration read failed; retrying individually"
-                );
-                for entry in group {
-                    let one_started = Instant::now();
-                    let result = self.read_payload_from_disk(entry.as_ref());
-                    if record_lookup_metrics {
-                        self.record_lookup_hydrate_metric(one_started);
-                    }
-                    match result {
-                        Ok(payload) => {
-                            hydrated.insert(entry.seq, payload);
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                seq = entry.seq,
-                                error = %e,
-                                "failed to hydrate pending entry payload, evicting corrupt entry"
-                            );
-                            self.evict_corrupt_entry(entry.seq);
-                        }
+                        self.keep_hydrated(entry, result, &mut hydrated);
                     }
                 }
             }
-
-            start_idx = end_idx;
         }
 
         hydrated
+    }
+
+    /// Read the slots of `round` (in ring order) into one buffer, back to back.
+    /// Slots that are neighbours in the ring are one read.
+    fn read_entry_slots(&self, round: &[&PendingEntry]) -> OnyxResult<AlignedBuf> {
+        let bytes = round.iter().map(|entry| entry.disk_len as usize).sum();
+        let mut slots = AlignedBuf::new(bytes, false)?;
+        let mut unread = &mut slots.as_mut_slice()[..bytes];
+        let mut ops: Vec<(u64, &mut [u8])> = Vec::with_capacity(round.len());
+        for run in round.chunk_by(|a, b| a.disk_offset + u64::from(a.disk_len) == b.disk_offset) {
+            let run_bytes = run.iter().map(|entry| entry.disk_len as usize).sum();
+            let (into, tail) = unread.split_at_mut(run_bytes);
+            unread = tail;
+            ops.push((run[0].disk_offset, into));
+        }
+        self.device.read_many_at(&mut ops)?;
+        Ok(slots)
+    }
+
+    fn keep_hydrated(
+        &self,
+        entry: &PendingEntry,
+        result: OnyxResult<Payload>,
+        hydrated: &mut HashMap<u64, Payload>,
+    ) {
+        match result {
+            Ok(payload) => {
+                hydrated.insert(entry.seq, payload);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    seq = entry.seq,
+                    %error,
+                    "failed to hydrate pending entry payload, evicting corrupt entry"
+                );
+                self.evict_corrupt_entry(entry.seq);
+            }
+        }
     }
 
     // `volatile_payload` / `remove_volatile_payload` / `is_seq_inflight`
@@ -622,14 +559,7 @@ impl BufferShard {
         };
         self.pending_count.fetch_sub(1, Ordering::Relaxed);
         let vid = self.intern_vol_id(&pending.vol_id);
-        for i in 0..pending.lba_count {
-            let key = LbaKey {
-                vol_id: vid.clone(),
-                lba: Lba(pending.start_lba.0 + i as u64),
-            };
-            self.lba_index.remove_if(&key, |_, value| value.seq == seq);
-            self.latest_lba_seq.remove_if(&key, |_, &(s, _)| s == seq);
-        }
+        self.forget_lbas(&vid, &pending);
         self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
         if let Some(ref p) = pending.payload {
             Self::release_payload_bytes(self.payload_bytes_in_memory.as_ref(), p.len() as u64);
