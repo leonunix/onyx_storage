@@ -249,12 +249,7 @@ fn setup_perf_env(cfg: &PerfConfig) -> PerfEnv {
             rescan_interval_ms: 100,
             ..Default::default()
         },
-        service: Default::default(),
-        ha: Default::default(),
-        threading: Default::default(),
-        numa: Default::default(),
-        chunklet: Default::default(),
-        mem: Default::default(),
+        ..OnyxConfig::default()
     };
 
     let engine = OnyxEngine::open(&config).unwrap();

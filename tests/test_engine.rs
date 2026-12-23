@@ -91,12 +91,7 @@ fn make_config() -> (OnyxConfig, tempfile::TempDir, NamedTempFile, NamedTempFile
             ..Default::default()
         },
         dedup: onyx_storage::dedup::config::DedupConfig::default(),
-        service: Default::default(),
-        ha: Default::default(),
-        threading: Default::default(),
-        numa: Default::default(),
-        chunklet: Default::default(),
-        mem: Default::default(),
+        ..OnyxConfig::default()
     };
 
     (config, meta_dir, buf_tmp, data_tmp)
@@ -697,7 +692,9 @@ fn engine_metrics_snapshot_tracks_reads_writes_and_dedup() {
 #[test]
 fn buffer_write_window_collapses_overwrites_before_lv3() {
     let (mut config, _md, _bf, _df) = make_config();
-    config.flush.buffer_write_window_ms = 300;
+    // Eight durable writes plus the sleep below must fit in one window even on
+    // a loaded machine; 300 ms did not.
+    config.flush.buffer_write_window_ms = 3_000;
     config.flush.buffer_write_window_pressure_pct = 95;
     let engine = OnyxEngine::open(&config).unwrap();
     engine
@@ -723,7 +720,7 @@ fn buffer_write_window_collapses_overwrites_before_lv3() {
     );
 
     assert!(
-        wait_for_buffer_drain(&engine, 5000),
+        wait_for_buffer_drain(&engine, 20_000),
         "windowed flush timeout"
     );
     let snapshot = engine.metrics_snapshot();

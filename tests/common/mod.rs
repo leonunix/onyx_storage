@@ -118,12 +118,7 @@ impl EngineHarness {
             },
             gc: options.gc,
             dedup: options.dedup,
-            service: Default::default(),
-            ha: Default::default(),
-            threading: Default::default(),
-            numa: Default::default(),
-            chunklet: Default::default(),
-            mem: Default::default(),
+            ..OnyxConfig::default()
         };
 
         let engine = OnyxEngine::open(&config).unwrap();

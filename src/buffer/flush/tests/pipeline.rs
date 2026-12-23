@@ -528,8 +528,13 @@ fn shared_compress_pool_with_nonblocking_handoff_flushes_every_entry() {
         let payload: Vec<u8> = (0..BLOCK_SIZE as usize)
             .map(|i| (lba as u8).wrapping_add(i as u8))
             .collect();
-        pool.append("flush-race", Lba(30_000 + lba), 1, &payload, 1).unwrap();
+        // Every other LBA, so that no two entries coalesce into one unit.
+        pool.append("flush-race", Lba(30_000 + lba * 2), 1, &payload, 1).unwrap();
     }
+    // Hold up the lane's commits until units have been parked. Whether the pool
+    // outruns the writer on its own depends on the machine's load.
+    let commit_lock = lifecycle.get_lock("flush-race");
+    let commits_held = commit_lock.write();
     let config = FlushConfig {
         shared_compress_pool: true,
         ..FlushConfig::default()
@@ -545,6 +550,11 @@ fn shared_compress_pool_with_nonblocking_handoff_flushes_every_entry() {
         &crate::dedup::config::DedupConfig::default(),
         metrics,
     );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while compress_nonblocking_stats().0 == pushes_before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    drop(commits_held);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while pool.pending_count() > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -558,9 +568,9 @@ fn shared_compress_pool_with_nonblocking_handoff_flushes_every_entry() {
     let vol = VolumeId("flush-race".into());
     for lba in 0..entries {
         assert!(
-            meta.get_mapping(&vol, Lba(30_000 + lba)).unwrap().is_some(),
+            meta.get_mapping(&vol, Lba(30_000 + lba * 2)).unwrap().is_some(),
             "lba {} mapped",
-            30_000 + lba
+            30_000 + lba * 2
         );
     }
     assert!(
