@@ -1405,47 +1405,20 @@ fn main() -> anyhow::Result<()> {
             println!("onyx-storage v{}", env!("CARGO_PKG_VERSION"));
             println!("config: {:?}", cli.config);
 
-            if sock.exists() {
-                // Prefer IPC query to running service
-                match service::send_status_command(sock) {
-                    Ok(lines) => {
-                        for line in &lines {
-                            println!("{}", line);
-                        }
-                    }
-                    Err(err) if is_stale_socket_error(&err) => {
-                        eprintln!(
-                            "stale socket {:?} detected, falling back to direct status",
-                            sock
-                        );
-                        match OnyxEngine::open(&config) {
-                            Ok(engine) => {
-                                print!("{}", engine.status_report()?);
-                                engine.shutdown()?;
-                            }
-                            Err(full_err) => {
-                                eprintln!("full status unavailable: {}", full_err);
-                                let engine = OnyxEngine::open_meta_only(&config)?;
-                                print!("{}", engine.status_report()?);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("failed to query running service: {}", e);
+            // Never open the pool for this: it would replay the write buffer, start
+            // the background work and keep a real `start` out, all for a query that
+            // monitoring repeats every few seconds.
+            match service::send_status_command(sock) {
+                Ok(lines) => {
+                    for line in &lines {
+                        println!("{}", line);
                     }
                 }
-            } else {
-                // No running service, try direct engine access
-                match OnyxEngine::open(&config) {
-                    Ok(engine) => {
-                        print!("{}", engine.status_report()?);
-                        engine.shutdown()?;
-                    }
-                    Err(full_err) => {
-                        eprintln!("full status unavailable: {}", full_err);
-                        let engine = OnyxEngine::open_meta_only(&config)?;
-                        print!("{}", engine.status_report()?);
-                    }
+                Err(err) if is_stale_socket_error(&err) => {
+                    println!("mode: stopped (no engine answers on {})", sock.display());
+                }
+                Err(e) => {
+                    eprintln!("failed to query running service: {}", e);
                 }
             }
         }

@@ -17,7 +17,7 @@ use onyx_chunklet::ld::LogicalDisk;
 use onyx_chunklet::ops;
 use onyx_chunklet::pool::LdSpec;
 use onyx_chunklet::types::LdId;
-use onyx_chunklet::{LockGroupOverrides, Pool, PoolConfig, MAX_LOCK_GROUP_SHIFT};
+use onyx_chunklet::{ChunkletError, LockGroupOverrides, Pool, PoolConfig, MAX_LOCK_GROUP_SHIFT};
 
 use crate::config::{ChunkletConfig, ChunkletIoBackend, ChunkletLdGeom};
 use crate::error::{OnyxError, OnyxResult};
@@ -450,7 +450,9 @@ fn open_pool_tolerant(paths: &[PathBuf], overrides: LockGroupOverrides) -> OnyxR
     let (raws, _probes, _pool_id) = ops::open_available_pool_devices(paths)?;
     match Pool::open_with_lock_group_overrides(raws, overrides.clone()) {
         Ok(pool) => Ok(pool),
-        Err(_strict_err) => {
+        Err(err @ ChunkletError::PoolLocked { .. }) => Err(err.into()),
+        Err(err) => {
+            tracing::warn!(%err, "the pool does not open with all disks, trying without some");
             // The first raws were consumed by the failed strict open; re-probe
             // for the degraded retry (flocks were released on drop).
             let (raws2, _p, _id) = ops::open_available_pool_devices(paths)?;
