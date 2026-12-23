@@ -4003,7 +4003,7 @@ mod tests {
                     status: 0,
                     request_id: hello.request_id,
                     bytes: 8,
-                    payload_len: 0,
+                    payload_len: HELLO_CAPABILITY_LEN as u32,
                     server_total_ns: 0,
                     submit_queue_ns: 0,
                     engine_submit_ns: 0,
@@ -4014,6 +4014,12 @@ mod tests {
                     server_send_ns: 0,
                 },
             );
+            let capability = HelloCapability {
+                capacity_bytes: 1 << 30,
+                block_size: BLOCK_SIZE,
+                max_io_bytes: MAX_DIRECT_IO_BYTES as u32,
+            };
+            stream.write_all(&capability.encode()).unwrap();
 
             let (first, first_payload) = read_request(&mut stream);
             let (second, second_payload) = read_request(&mut stream);
