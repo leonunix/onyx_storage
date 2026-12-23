@@ -1,15 +1,12 @@
-# Chunklet RAID backend profile (Phase 2): LV3 (RAID6) + LV2 (RAID10) both live
-# on chunklet LogicalDisks carved from ONE pool over the raw NVMe. metadb still
-# lives on its own XFS mount (Phase 3 will move it).
+# Whole-pool profile of nvme-box: LV3 (RAID6), LV2 (RAID10) and metadb (RAID10)
+# are three chunklet LogicalDisks carved from ONE pool over all ten raw NVMe
+# drives. No md-raid, no file system.
 #
-# Disk plan (⚠ NVMe names reshuffle across reboots — verify by CONTENT every
-# session: `lsblk -f` / `blkid`. NEVER touch sda = DELLBOSS system disk):
-#   nvme0n1 = XFS LABEL "onyx-meta" -> /mnt/onyx-meta (metadb)   [find by label!]
-#   nvme1n1..nvme9n1               -> chunklet pool (9 PDs, no fs signature)
-# (Pre-reboot this was nvme8=metadb, nvme0-7,9=pool — the post-reboot rename is
-#  why the device list below is by current name; re-check before chunklet-init.)
+# The ten Dell 7.68 TB NVMe drives are nvme0n1..nvme9n1. ⚠ NVMe names reshuffle
+# across reboots: check with `lsblk` before any destructive command. NEVER touch
+# sda = DELLBOSS system disk.
 #
-# Run:
+# Run (`chunklet-init --force` DESTROYS the pool):
 #   target/release/onyx-storage -c config/nvme-chunklet.toml chunklet-init --force
 #   # copy the printed lv3/lv2/meta ld ids into [chunklet] below, then:
 #   target/release/onyx-storage -c config/nvme-chunklet.toml create-volume -n fio-volume -s 274877906944 --compression lz4
@@ -23,10 +20,6 @@ cold_cache_policy = "auto"
 
 [chunklet]
 enabled = true
-# 9 raw NVMe PDs. ⚠ VERIFY BY CONTENT every reboot (blkid) — names reshuffle.
-# 2026-07-01 reboot: metadb = nvme2n1 (XFS LABEL onyx-meta) — EXCLUDED; pool =
-# the other 9 (nvme0,1,3-9). sda = DELLBOSS system disk — never touch.
-# RAID6 set width = 8, so the 9th PD leaves one-PD rebuild headroom.
 devices = [
     "/dev/nvme0n1",
     "/dev/nvme1n1",
@@ -79,36 +72,29 @@ watchdog_enabled = true
 watchdog_interval_secs = 10
 watchdog_fail_threshold = 3
 auto_failover = true
-# num_rows is no longer capped at ~13. The old wall was the 4 KiB superblock slot
-# (4028-byte manifest body) plus a row-major allocator whose fragmented placement
-# made the per-position RLE descriptor grow ~216 B/row. Two chunklet fixes removed
-# it: (S2) banded column-contiguous placement rotates the position->PD map per
-# row-band so the LD spreads balanced across ALL PDs (no idle disk, many-to-many
-# rebuild) while the descriptor stays O(N*positions), independent of num_rows;
-# (R3) the superblock slot is now 32 MiB (length-aware writes still touch only the
-# used ~4 KiB, no write amplification), giving fault-rebuild + large-pool headroom.
-# num_rows can now scale to fill the pool (all 9 PDs carry an even share; box:
-# rows=100 => ~89 chunklets/PD). Requires a fresh chunklet pool (superblock v3,
-# no migration) — re-run chunklet-init --force.
+# Layout of 2026-12-23: the whole pool. One drive holds ~7150 chunklets of 1 GiB,
+# the pool ~71500; the three LDs take ~63400 of them (89 %). The rest is more than
+# one drive's share, so a lost drive can be rebuilt without replacing it: keep LV3
+# at 7600 rows or less for that.
 #
-# LV3 = RAID6 (6 data + 2 parity), 100 rows, 4 KiB strip -> ~600 GiB usable (800 chunklets).
+# LV3 = RAID6 (6 data + 2 parity), 7400 rows -> 43.4 TiB usable.
 # 4 KiB strip => full-stripe = 6 data x 4 KiB = 24 KiB. Paired with
 # storage.raid_full_stripe_writes=true + the 24 KiB coalesce below, onyx aligns
 # stripe-multiple units to a 24 KiB boundary so chunklet takes its zero-RMW
 # full-stripe path (roadmap ③). NVMe: 4K is the sweet spot, no HDD big-block need.
-lv3 = { raid = "raid6", set_size = 6, row_size = 1, num_rows = 100, strip_kib = 4 }
-# LV2 = RAID10 (2-way mirror, 2-wide stripe), 6 rows -> ~12 GiB usable (24 chunklets).
-lv2 = { raid = "raid10", set_size = 2, row_size = 2, num_rows = 6, strip_kib = 0 }
-# metadb LD (Phase 3f: metadb now LIVES here). RAID10 2x mirror, 2-wide stripe,
-# 32 rows -> ~64 GiB usable (128 chunklets). Carve = 4 KiB superblock + 8 MiB
-# catalog A/B + 1 GiB journal ring + ~63 GiB page window (>> 64M-cuckoo ~9 GiB +
-# L2P/rc for a 256 GiB volume). Any single meta-LD member PD can fail without
-# taking metadb down (the SPOF that /mnt/onyx-meta XFS used to be).
-meta = { raid = "raid10", set_size = 2, row_size = 2, num_rows = 32, strip_kib = 0 }
-# Filled in after `chunklet-init --force` (Phase 3f re-init, 10 PDs, meta LD 64GiB):
-lv3_ld_id = "f77d3014-53b9-4caf-85a3-f6890697e050"
-lv2_ld_id = "17459f56-9b43-439f-9e77-5caa9304c7ad"
-meta_ld_id = "1766d54f-f546-4390-94b6-09f650f63858"
+lv3 = { raid = "raid6", set_size = 6, row_size = 1, num_rows = 7400, strip_kib = 4 }
+# LV2 = RAID10 (2-way mirror, 2-wide stripe), 32 rows -> 64 GiB usable: the ring of
+# writes that were acknowledged but not flushed to LV3 yet.
+lv2 = { raid = "raid10", set_size = 2, row_size = 2, num_rows = 32, strip_kib = 0 }
+# metadb = RAID10 (2-way mirror, 2-wide stripe), 1024 rows -> 2 TiB usable. Carve =
+# 4 KiB superblock + 8 MiB catalog A/B + 1 GiB journal ring + page window. A full
+# LV3 needs roughly 1 TiB of it (block map with snapshots, reference counts, dedup
+# index); running out stops all writes, so it is sized with room to spare.
+meta = { raid = "raid10", set_size = 2, row_size = 2, num_rows = 1024, strip_kib = 0 }
+# Printed by `chunklet-init --force`:
+lv3_ld_id = "5588e38e-6ff8-4a16-b27e-ea9a2ef77dbb"
+lv2_ld_id = "38febc8a-02f4-40c6-9e34-cf06f4ccceef"
+meta_ld_id = "d4424d3f-b00f-4660-83d1-8d4d8da20207"
 # Stripe-lock key grouping for the LV2 LD ONLY: chunklet hashes `key >> shift`,
 # so 10 collapses 1024 contiguous 4 KiB keys (4 MiB) onto one lock bucket, and
 # a ~512-key mirror write stops holding ~512 of the 65536 buckets for the whole
@@ -125,9 +111,8 @@ meta_ld_id = "1766d54f-f546-4390-94b6-09f650f63858"
 lv2_lock_group_shift = 0
 
 [meta]
-# Phase 3f: metadb persists on the chunklet meta LD (see [chunklet].meta_ld_id),
-# not the host FS. `path` is now only a diagnostic label; there is no
-# pages.onyx_meta / wal on disk. This retires the /mnt/onyx-meta XFS SPOF.
+# metadb persists on the chunklet meta LD (see [chunklet].meta_ld_id), not on a
+# file system. `path` is only a diagnostic label.
 backend = "chunklet"
 path = "/mnt/onyx-meta/metadb"
 block_cache_mb = 32768
