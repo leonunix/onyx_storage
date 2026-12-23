@@ -54,7 +54,7 @@ fn compress_loop_keeps_none_payload_scattered_until_writer() {
     drop(tx);
 
     let route = CompressRoute::Fixed(out_tx.clone());
-    BufferFlusher::compress_loop(&rx, &route, &running, &metrics, 12);
+    BufferFlusher::compress_loop(&rx, &route, &running, &metrics, 12, &no_fill());
     drop(out_tx);
 
     let unit = out_rx.try_recv().expect("raw unit should be emitted");
@@ -107,7 +107,7 @@ fn compress_loop_bypasses_low_savings_units() {
     drop(tx);
 
     let route = CompressRoute::Fixed(out_tx.clone());
-    BufferFlusher::compress_loop(&rx, &route, &running, &metrics, 12);
+    BufferFlusher::compress_loop(&rx, &route, &running, &metrics, 12, &no_fill());
     drop(out_tx);
 
     let unit = out_rx
@@ -756,4 +756,220 @@ fn an_unreadable_entry_waits_in_the_ring_until_it_can_be_read() {
     wait_pending(0);
     assert!(meta.get_mapping(&vol, Lba(3 * 8)).unwrap().is_some());
     flusher.stop();
+}
+
+fn no_fill() -> StripeFill {
+    StripeFill::new(false, 32, 1)
+}
+
+/// A block that LZ4 shrinks by about a quarter, different for every `tag`.
+fn compressible_block(tag: u64) -> Vec<u8> {
+    let mut block = vec![0u8; BLOCK_SIZE as usize];
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(tag);
+    rand::RngCore::fill_bytes(&mut rng, &mut block[1000..]);
+    block
+}
+
+fn random_block(tag: u64) -> Vec<u8> {
+    let mut block = vec![0u8; BLOCK_SIZE as usize];
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(tag);
+    rand::RngCore::fill_bytes(&mut rng, &mut block);
+    block
+}
+
+/// The compress stage cuts a run into units of a whole stripe each, which hold
+/// all of the run, and reports its seqs once, after the last of them.
+#[test]
+fn compress_loop_cuts_a_run_into_units_that_fill_a_stripe() {
+    for algo in [CompressionAlgo::Lz4, CompressionAlgo::Zstd { level: 3 }] {
+        let metrics = EngineMetrics::default();
+        let (tx, rx) = bounded::<CoalesceUnit>(1);
+        let (out_tx, out_rx) = unbounded::<CompressedUnit>();
+        let blocks: Vec<Vec<u8>> = (0..24).map(compressible_block).collect();
+        let raw_blocks = blocks.iter().map(|block| crate::buffer::pipeline::RawBlockRef {
+            payload: Payload::from(block.clone()),
+            offset: 0,
+            relocation_source: None,
+        });
+        tx.send(CoalesceUnit {
+            shard_idx: 3,
+            vol_id: "flush-race".into(),
+            start_lba: Lba(100),
+            lba_count: 24,
+            raw_blocks: raw_blocks.collect(),
+            compression: algo,
+            vol_created_at: 1,
+            seq_lba_ranges: vec![(1, Lba(100), 10), (2, Lba(110), 14)],
+            dedup_skipped: true,
+            block_hashes: None,
+            dedup_stale_repairs: None,
+            dedup_completion: None,
+            coalesced_at: Instant::now(),
+        })
+        .unwrap();
+        drop(tx);
+        let route = CompressRoute::Fixed(out_tx);
+        let running = AtomicBool::new(true);
+        let fill = StripeFill::new(true, 6, 6);
+        BufferFlusher::compress_loop(&rx, &route, &running, &metrics, 12, &fill);
+        drop(route);
+
+        let units: Vec<CompressedUnit> = out_rx.iter().collect();
+        let mut at = 0;
+        let mut done = Vec::new();
+        for unit in &units {
+            assert_eq!((unit.shard_idx, unit.start_lba), (3, Lba(100 + at as u64)));
+            assert!(unit.dedup_skipped);
+            let data = unit.materialize_payload();
+            assert_eq!(unit.crc32, crc32fast::hash(&data));
+            let mut raw = vec![0u8; unit.original_size as usize];
+            crate::compress::codec::create_compressor(algo)
+                .decompress(&data, &mut raw, unit.original_size as usize)
+                .unwrap();
+            let end = at + unit.lba_count as usize;
+            assert_eq!(raw, blocks[at..end].concat());
+            if end < blocks.len() {
+                assert_eq!(data.len().div_ceil(BLOCK_SIZE as usize), 6, "{algo:?} at {at}");
+            }
+            let in_ranges: u32 = unit.seq_lba_ranges.iter().map(|(_, _, count)| count).sum();
+            assert_eq!(in_ranges, unit.lba_count);
+            at = end;
+            done.push(unit.dedup_completion.as_ref().unwrap().decrement());
+        }
+        assert_eq!(at, blocks.len());
+        assert!(units.len() <= 4, "{} units", units.len());
+        assert_eq!(done.pop().unwrap(), Some(vec![1, 2]));
+        assert!(done.iter().all(Option::is_none));
+        assert_eq!(metrics.compress_run_lbas.load(Ordering::Relaxed), 24);
+        assert_eq!(metrics.compress_run_units.load(Ordering::Relaxed), units.len() as u64);
+    }
+}
+
+/// What the volume's mapping leads to on LV3.
+fn read_mapped(meta: &MetaStore, io: &IoEngine, vol: &VolumeId, lba: u64) -> Vec<u8> {
+    let map = meta.get_mapping(vol, Lba(lba)).unwrap().expect("mapped");
+    let size = map.unit_compressed_size as usize;
+    let slot = io.read_blocks(map.pba, map.slot_offset as usize + size).unwrap();
+    let data = &slot[map.slot_offset as usize..][..size];
+    assert_eq!(crc32fast::hash(data), map.crc32, "lba {lba}");
+    let mut raw = vec![0u8; map.unit_original_size as usize];
+    crate::compress::codec::create_compressor(CompressionAlgo::from_u8(map.compression).unwrap())
+        .decompress(data, &mut raw, map.unit_original_size as usize)
+        .unwrap();
+    raw[map.offset_in_unit as usize * BLOCK_SIZE as usize..][..BLOCK_SIZE as usize].to_vec()
+}
+
+/// Written with `flush.compress_fill_stripe`, a volume that compresses by a
+/// quarter takes less space, reads back right before and after overwrites, and
+/// data that does not compress is stored as before.
+#[test]
+fn compressed_units_that_fill_a_stripe_save_space_and_read_back() {
+    for dedup in [false, true] {
+        let mut used = Vec::new();
+        for fill in [false, true] {
+            let (meta, _, lifecycle, allocator, _, metrics, _meta_dir, _buf, data) =
+                setup_flush_test_env();
+            let ring = NamedTempFile::new().unwrap();
+            ring.as_file().set_len(64 << 20).unwrap();
+            let pool = WriteBufferPool::open(RawDevice::open(ring.path()).unwrap()).unwrap();
+            let pool = Arc::new(pool);
+            let vol = VolumeId("squeezed".into());
+            meta.put_volume(&VolumeConfig {
+                id: vol.clone(),
+                size_bytes: 1 << 30,
+                block_size: BLOCK_SIZE,
+                compression: CompressionAlgo::Lz4,
+                created_at: 1,
+                zone_count: 1,
+            })
+            .unwrap();
+            let io = stripe_io_engine(data.path(), 6, metrics.clone());
+            allocator.set_stripe_geometry(io.stripe_blocks(), io.stripe_phase());
+            let config = FlushConfig {
+                coalesce_max_lbas: 6,
+                coalesce_max_raw_bytes: 6 * BLOCK_SIZE as usize,
+                // Long enough for whole entries to be admitted together.
+                buffer_write_window_ms: 20,
+                compress_fill_stripe: fill,
+                ..FlushConfig::default()
+            };
+            let mut flusher = BufferFlusher::start_with_metrics(
+                pool.clone(),
+                meta.clone(),
+                lifecycle,
+                allocator.clone(),
+                io.clone(),
+                None,
+                &config,
+                &crate::dedup::config::DedupConfig {
+                    enabled: dedup,
+                    ..Default::default()
+                },
+                metrics.clone(),
+            );
+            assert_eq!(flusher.compress_fill_stripe(), fill);
+            let drain = || {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while pool.pending_count() > 0 {
+                    assert!(Instant::now() < deadline, "{} pending", pool.pending_count());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let mut expect: Vec<Vec<u8>> = (0..24 * 32).map(compressible_block).collect();
+            for (at, blocks) in expect.chunks(24).enumerate() {
+                pool.append("squeezed", Lba(at as u64 * 24), 24, &blocks.concat(), 1).unwrap();
+            }
+            drain();
+            let maps: Vec<BlockmapValue> = (0..expect.len() as u64)
+                .map(|lba| meta.get_mapping(&vol, Lba(lba)).unwrap().unwrap())
+                .collect();
+            let units: std::collections::HashMap<Pba, u32> = maps
+                .iter()
+                .map(|map| (map.pba, map.unit_compressed_size.div_ceil(BLOCK_SIZE)))
+                .collect();
+            let stripe = |pba: Pba| (pba.0 + u64::from(io.stripe_phase())) / 6;
+            for (pba, &blocks) in &units {
+                let last = Pba(pba.0 + u64::from(blocks) - 1);
+                assert_eq!(stripe(*pba), stripe(last), "{pba:?} of {blocks} blocks");
+            }
+            let whole = units.values().filter(|&&blocks| blocks == 6).count();
+            assert_eq!(whole, if fill { 3 * 32 } else { 0 });
+            let mut stripes: Vec<u64> = units.keys().copied().map(stripe).collect();
+            stripes.sort_unstable();
+            stripes.dedup();
+            used.push(stripes.len());
+
+            // Overwrites at odd places, and data that does not compress.
+            for n in 0..60u64 {
+                let (at, count) = (n * 97 % 740, n % 24 + 1);
+                let blocks: Vec<Vec<u8>> = (0..count)
+                    .map(|i| match n % 3 {
+                        0 => random_block(10_000 + n * 24 + i),
+                        _ => compressible_block(20_000 + n * 24 + i),
+                    })
+                    .collect();
+                pool.append("squeezed", Lba(at), count as u32, &blocks.concat(), 1).unwrap();
+                expect.splice(at as usize..(at + count) as usize, blocks);
+                if n == 40 {
+                    // Runs already on their way are finished either way.
+                    flusher.set_compress_fill_stripe(!fill);
+                }
+            }
+            drain();
+            for (lba, block) in expect.iter().enumerate() {
+                assert_eq!(&read_mapped(&meta, &io, &vol, lba as u64), block, "lba {lba}");
+            }
+            let longest = (0..expect.len() as u64)
+                .map(|lba| meta.get_mapping(&vol, Lba(lba)).unwrap().unwrap())
+                .filter(|map| map.compression == 0)
+                .map(|map| map.unit_lba_count)
+                .max();
+            assert!(longest <= Some(6), "raw unit of {longest:?} LBAs");
+            assert_eq!(metrics.flush_errors.load(Ordering::Relaxed), 0);
+            flusher.stop();
+        }
+        // 24 LBAs take 4 stripes, or 3 and half of one.
+        assert_eq!(used[0], 4 * 32, "dedup {dedup}");
+        assert!(used[1] <= 4 * 32 * 9 / 10, "dedup {dedup}: {used:?}");
+    }
 }

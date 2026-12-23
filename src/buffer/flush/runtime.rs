@@ -191,6 +191,11 @@ impl BufferFlusher {
             Self::per_lane_worker_count(config.compress_workers.max(1), lane_count);
         let max_raw = config.coalesce_max_raw_bytes;
         let max_lbas = config.coalesce_max_lbas;
+        let stripe_fill = StripeFill::new(
+            config.compress_fill_stripe,
+            max_lbas.min((max_raw / BLOCK_SIZE as usize) as u32),
+            io_engine.stripe_blocks(),
+        );
         let min_compression_savings_pct = config.min_compression_savings_pct.min(100);
         let skip_fully_superseded = config.skip_fully_superseded;
         let buffer_write_window = Duration::from_millis(config.buffer_write_window_ms);
@@ -469,6 +474,7 @@ impl BufferFlusher {
             let metrics_c = metrics.clone();
             let in_flight_c = in_flight.clone();
             let flush_admission_qos_c = flush_admission_qos.clone();
+            let fill_c = stripe_fill.clone();
             let coalesce_out_tx = if dedup_enabled {
                 dedup_tx.clone()
             } else {
@@ -504,6 +510,7 @@ impl BufferFlusher {
                                 &metrics_c,
                                 max_raw,
                                 max_lbas,
+                                &fill_c,
                                 skip_fully_superseded,
                                 buffer_write_window,
                                 buffer_write_window_pressure_pct,
@@ -582,6 +589,7 @@ impl BufferFlusher {
                     let route = CompressRoute::Fixed(write_tx.clone());
                     let running_w = running.clone();
                     let metrics_w = metrics.clone();
+                    let fill_w = stripe_fill.clone();
                     let h = thread::Builder::new()
                         .name(format!("flusher-compress-{}-{}", shard_idx, worker_idx))
                         .spawn(move || {
@@ -595,6 +603,7 @@ impl BufferFlusher {
                                 &running_w,
                                 &metrics_w,
                                 min_compression_savings_pct,
+                                &fill_w,
                             );
                         })
                         .expect("failed to spawn compress worker");
@@ -725,6 +734,7 @@ impl BufferFlusher {
                     let metrics_c = metrics.clone();
                     let in_flight_c = in_flight.clone();
                     let qos_c = flush_admission_qos.clone();
+                    let fill_c = stripe_fill.clone();
                     thread::Builder::new()
                         .name(format!("flusher-coalesce-shared-{worker_idx}"))
                         .spawn(move || {
@@ -732,6 +742,7 @@ impl BufferFlusher {
                             let params = super::stages::coalesce::CoalesceParams {
                                 max_raw,
                                 max_lbas,
+                                fill: &fill_c,
                                 skip_fully_superseded,
                                 write_window: buffer_write_window,
                                 write_window_pressure_pct: buffer_write_window_pressure_pct,
@@ -772,6 +783,7 @@ impl BufferFlusher {
                     let route = CompressRoute::Shared(write_txs.clone(), lane_inboxes.clone());
                     let running_w = running.clone();
                     let metrics_w = metrics.clone();
+                    let fill_w = stripe_fill.clone();
                     thread::Builder::new()
                         .name(format!("flusher-compress-shared-{worker_idx}"))
                         .spawn(move || {
@@ -782,6 +794,7 @@ impl BufferFlusher {
                                 &running_w,
                                 &metrics_w,
                                 min_compression_savings_pct,
+                                &fill_w,
                             );
                         })
                         .expect("failed to spawn shared compress worker")
@@ -1044,7 +1057,18 @@ impl BufferFlusher {
             shared_cleanup_handles,
             shared_dedup_handles,
             shared_coalesce_handles,
+            stripe_fill,
         }
+    }
+
+    /// Whether compressed units are made to fill a RAID stripe, see
+    /// `flush.compress_fill_stripe`. Always `false` where it does not apply.
+    pub fn compress_fill_stripe(&self) -> bool {
+        self.stripe_fill.enabled()
+    }
+
+    pub fn set_compress_fill_stripe(&self, enabled: bool) {
+        self.stripe_fill.set_enabled(enabled);
     }
 
     /// Handle to the per-shard RAM candidate cache. Exposed so the

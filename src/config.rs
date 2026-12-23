@@ -2454,6 +2454,15 @@ pub struct FlushConfig {
     /// Max number of LBAs to coalesce into one compression unit (default 32)
     #[serde(default = "default_coalesce_max_lbas")]
     pub coalesce_max_lbas: u32,
+    /// Give each compressed unit as many LBAs as it takes to fill a RAID stripe
+    /// of LV3. Units are otherwise cut to `coalesce_max_lbas`; where that is one
+    /// stripe of raw data and the data shrinks to more than half of it, nothing
+    /// fits beside a unit in its stripe and compression saves no space. Costs
+    /// longer reads: a 4 KiB read fetches its whole unit. Only applies where
+    /// `coalesce_max_lbas` is at most one stripe; incompressible data and volumes
+    /// without compression are not affected. Runtime switch: `compress-fill`.
+    #[serde(default)]
+    pub compress_fill_stripe: bool,
     /// Minimum space saving required to keep a compressed unit after the
     /// compression attempt. If compression saves less than this percentage,
     /// the flusher stores the unit raw to avoid read-time decompression and
@@ -2754,6 +2763,7 @@ impl Default for FlushConfig {
             coalesce_pool_workers: 0,
             coalesce_max_raw_bytes: default_coalesce_max_raw_bytes(),
             coalesce_max_lbas: default_coalesce_max_lbas(),
+            compress_fill_stripe: false,
             min_compression_savings_pct: default_min_compression_savings_pct(),
             skip_fully_superseded: default_skip_fully_superseded(),
             buffer_write_window_ms: 0,

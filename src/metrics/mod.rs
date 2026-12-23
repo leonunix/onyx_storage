@@ -589,6 +589,11 @@ pub struct EngineMetrics {
     pub compress_output_bytes: AtomicU64,
     pub compress_bypass_units: AtomicU64,
     pub compress_bypass_bytes: AtomicU64,
+    /// Runs cut into units that fill a stripe (`flush.compress_fill_stripe`):
+    /// the units, the LBAs in them, and how often data was compressed for them.
+    pub compress_run_units: AtomicU64,
+    pub compress_run_lbas: AtomicU64,
+    pub compress_run_attempts: AtomicU64,
     pub dedup_hits: AtomicU64,
     pub dedup_misses: AtomicU64,
     pub dedup_skipped_units: AtomicU64,

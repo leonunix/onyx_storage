@@ -1741,7 +1741,7 @@ impl EngineStatusSnapshot {
         );
         let _ = writeln!(
             out,
-            "flush: coalesce_runs={} units={} lbas={} raw_bytes={} superseded_entries={} superseded_lbas={} compressed_units={} compressed_in={} compressed_out={} compression_bypass_units={} compression_bypass_bytes={} written_units={} written_bytes={} packed_slots={} packed_fragments={} packed_bytes={} stale_discards={} seq_rejects={} errors={}",
+            "flush: coalesce_runs={} units={} lbas={} raw_bytes={} superseded_entries={} superseded_lbas={} compressed_units={} compressed_in={} compressed_out={} compression_bypass_units={} compression_bypass_bytes={} compress_run_units={} compress_run_lbas={} compress_run_attempts={} written_units={} written_bytes={} packed_slots={} packed_fragments={} packed_bytes={} stale_discards={} seq_rejects={} errors={}",
             self.metrics.coalesce_runs,
             self.metrics.coalesced_units,
             self.metrics.coalesced_lbas,
@@ -1753,6 +1753,9 @@ impl EngineStatusSnapshot {
             self.metrics.compress_output_bytes,
             self.metrics.compress_bypass_units,
             self.metrics.compress_bypass_bytes,
+            self.metrics.compress_run_units,
+            self.metrics.compress_run_lbas,
+            self.metrics.compress_run_attempts,
             self.metrics.flush_units_written,
             self.metrics.flush_unit_bytes,
             self.metrics.flush_packed_slots_written,

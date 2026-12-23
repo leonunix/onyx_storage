@@ -4,6 +4,7 @@ pub(in crate::buffer::flush) mod coalesce;
 mod compress;
 mod dedup;
 pub(in crate::buffer::flush) mod hit_completer;
+pub(in crate::buffer::flush) mod stripe_fill;
 
 impl BufferFlusher {
     const DEDUP_WORKER_BATCH_MAX_UNITS: usize = 64;

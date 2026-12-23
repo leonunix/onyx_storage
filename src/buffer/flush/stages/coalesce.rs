@@ -146,6 +146,7 @@ pub(in crate::buffer::flush) enum CoalesceCycle {
 pub(in crate::buffer::flush) struct CoalesceParams<'a> {
     pub max_raw: usize,
     pub max_lbas: u32,
+    pub fill: &'a StripeFill,
     pub skip_fully_superseded: bool,
     pub write_window: Duration,
     pub write_window_pressure_pct: u8,
@@ -262,6 +263,7 @@ impl BufferFlusher {
         metrics: &EngineMetrics,
         max_raw: usize,
         max_lbas: u32,
+        fill: &StripeFill,
         skip_fully_superseded: bool,
         write_window: Duration,
         write_window_pressure_pct: u8,
@@ -271,6 +273,7 @@ impl BufferFlusher {
         let params = CoalesceParams {
             max_raw,
             max_lbas,
+            fill,
             skip_fully_superseded,
             write_window,
             write_window_pressure_pct,
@@ -416,6 +419,7 @@ impl BufferFlusher {
         let CoalesceParams {
             max_raw,
             max_lbas,
+            fill,
             skip_fully_superseded,
             write_window,
             write_window_pressure_pct,
@@ -974,6 +978,7 @@ impl BufferFlusher {
             &new_entries,
             max_raw,
             max_lbas,
+            fill.run_lbas(),
             &|vid| cache_ref.get(vid).copied().unwrap_or(CompressionAlgo::None),
             &skip_offsets,
             Some(metrics),

@@ -961,6 +961,42 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Compressed units that fill a RAID stripe. The reply is what is in
+                // effect: `off` after `on` means it does not apply to this LV3.
+                "compress-fill" => {
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let Some(engine) = opt.as_ref() else {
+                        let _ = stream.write_all(b"error: compress-fill needs a started engine\n");
+                        let _ = stream.flush();
+                        continue;
+                    };
+                    if let Some(arg) = parts.get(1) {
+                        let want = match *arg {
+                            "on" | "true" | "1" => true,
+                            "off" | "false" | "0" => false,
+                            _ => {
+                                let _ =
+                                    stream.write_all(b"error: usage: compress-fill [on|off]\n");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        };
+                        engine.set_compress_fill_stripe(want);
+                        tracing::info!(enabled = want, "compressed units that fill a stripe");
+                    }
+                    let state = match engine.compress_fill_stripe() {
+                        Some(true) => "on",
+                        Some(false) => "off",
+                        None => {
+                            let _ = stream.write_all(b"error: the flusher is not running\n");
+                            let _ = stream.flush();
+                            continue;
+                        }
+                    };
+                    let _ = stream.write_all(format!("{state}\nok\n").as_bytes());
+                    let _ = stream.flush();
+                }
                 // Who commits a dedup worker's verified hits: the worker itself,
                 // blocking on the answer (off), or the hit completer (on).
                 // `handed_off` / `late_miss_units` / `hit_txs` move only under `on`.

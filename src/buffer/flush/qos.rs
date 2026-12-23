@@ -35,9 +35,11 @@ impl FlushAdmissionQosConfig {
         let emergency_pct = nonzero_or_u8(config.foreground_flush_emergency_pct, 65)
             .clamp(recovery_pct.saturating_add(1), 100);
         let configured_burst = nonzero_or(config.foreground_flush_burst_mib, 8).saturating_mul(MIB);
+        // `flush.compress_fill_stripe` admits longer runs, and can be switched on
+        // at any time.
         let max_unit_bytes = u64::try_from(config.coalesce_max_raw_bytes)
             .unwrap_or(u64::MAX)
-            .max(BLOCK_SIZE as u64);
+            .max(u64::from(RUN_MAX_LBAS) * u64::from(BLOCK_SIZE));
         Self {
             target_p99_ns: config
                 .foreground_flush_target_p99_ms

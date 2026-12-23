@@ -1,3 +1,4 @@
+use super::stripe_fill::LbaBytes;
 use super::*;
 
 impl BufferFlusher {
@@ -7,6 +8,7 @@ impl BufferFlusher {
         running: &AtomicBool,
         metrics: &EngineMetrics,
         min_compression_savings_pct: u8,
+        fill: &StripeFill,
     ) {
         // Reusable per-worker compression scratch. With `coalesce_max_raw_bytes`
         // capped at 128 KiB by config, LZ4's worst-case output is
@@ -27,6 +29,8 @@ impl BufferFlusher {
         // in place rather than allocating its own internal Vec.
         const COMPRESS_BUF_BYTES: usize = 256 * 1024;
         let mut compress_buf: Box<[u8]> = vec![0u8; COMPRESS_BUF_BYTES].into_boxed_slice();
+        let mut run_buf: Vec<u8> = Vec::new();
+        let mut lba_bytes = LbaBytes::default();
         while running.load(Ordering::Relaxed) {
             let recv_start = Instant::now();
             match rx.recv_timeout(Duration::from_millis(50)) {
@@ -39,22 +43,31 @@ impl BufferFlusher {
                     metrics
                         .flush_unit_age
                         .record_since(crate::metrics::FlushUnitStage::CompressIn, unit.coalesced_at);
-                    let CoalesceUnit {
-                        shard_idx,
-                        vol_id,
-                        start_lba,
-                        lba_count,
-                        raw_blocks,
-                        compression: algo,
-                        vol_created_at,
-                        seq_lba_ranges,
-                        dedup_skipped,
-                        block_hashes,
-                        dedup_stale_repairs,
-                        dedup_completion,
-                        coalesced_at,
-                    } = unit;
-
+                    if fill.is_run(unit.lba_count)
+                        && !matches!(unit.compression, CompressionAlgo::None)
+                    {
+                        let units = Self::compress_run(
+                            unit,
+                            fill,
+                            &mut lba_bytes,
+                            &mut run_buf,
+                            &mut compress_buf,
+                            min_compression_savings_pct,
+                            metrics,
+                        );
+                        for unit in units {
+                            if !Self::send_compressed(route, unit, metrics) {
+                                return;
+                            }
+                        }
+                        metrics
+                            .flush_compress_worker_active_ns
+                            .fetch_add(elapsed_ns(active_start), Ordering::Relaxed);
+                        continue;
+                    }
+                    let mut unit = unit;
+                    let algo = unit.compression;
+                    let raw_blocks = std::mem::take(&mut unit.raw_blocks);
                     let original_size = raw_blocks.len() * BLOCK_SIZE as usize;
                     // Phase A/B: materialisation + codec. None retains the
                     // existing 4 KiB Arc slices and lets the writer copy them
@@ -173,65 +186,15 @@ impl BufferFlusher {
                         Ordering::Relaxed,
                     );
 
-                    metrics.compress_units.fetch_add(1, Ordering::Relaxed);
-                    metrics
-                        .compress_input_bytes
-                        .fetch_add(original_size as u64, Ordering::Relaxed);
-                    metrics
-                        .compress_output_bytes
-                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                    if compression_bypassed {
-                        metrics
-                            .compress_bypass_units
-                            .fetch_add(1, Ordering::Relaxed);
-                        metrics
-                            .compress_bypass_bytes
-                            .fetch_add(original_size as u64, Ordering::Relaxed);
-                    }
-
-                    // Phase C: CRC32 over the final compressed (or
-                    // bypass-raw) payload.
-                    let crc_start = Instant::now();
-                    let crc32 = match &payload {
-                        CompressedPayload::Contiguous(data) => crc32fast::hash(data),
-                        CompressedPayload::RawBlocks(data) => data.crc32(),
-                    };
-                    metrics.flush_compress_crc_ns.fetch_add(
-                        crc_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                        Ordering::Relaxed,
-                    );
-
-                    let cu = CompressedUnit {
-                        shard_idx,
-                        vol_id,
-                        start_lba,
-                        lba_count,
-                        original_size: original_size as u32,
+                    let cu = Self::compressed_unit(
+                        unit,
+                        original_size,
+                        compression_byte,
                         payload,
-                        compression: compression_byte,
-                        crc32,
-                        vol_created_at,
-                        seq_lba_ranges,
-                        block_hashes,
-                        dedup_stale_repairs,
-                        dedup_skipped,
                         compression_bypassed,
-                        dedup_completion,
-                        coalesced_at,
-                    };
-
-                    let len_before = route.len();
-                    let started = Instant::now();
-                    let result = route.send(cu);
-                    Self::record_stage_send(
-                        &metrics.flush_stage_compress_send_ns,
-                        &metrics.flush_stage_compress_send_ops,
-                        &metrics.flush_stage_compress_send_len_sum,
-                        &metrics.flush_stage_compress_send_len_max,
-                        started,
-                        len_before,
+                        metrics,
                     );
-                    if result.is_err() {
+                    if !Self::send_compressed(route, cu, metrics) {
                         return;
                     }
                     let active_ns = active_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -251,6 +214,150 @@ impl BufferFlusher {
         }
     }
 
+    /// Compress a run of LBAs into units that fill a stripe each. See
+    /// [`StripeFill`].
+    fn compress_run(
+        unit: CoalesceUnit,
+        fill: &StripeFill,
+        lba_bytes: &mut LbaBytes,
+        run_buf: &mut Vec<u8>,
+        compress_buf: &mut [u8],
+        min_savings_pct: u8,
+        metrics: &EngineMetrics,
+    ) -> Vec<CompressedUnit> {
+        let bs = BLOCK_SIZE as usize;
+        let algo = unit.compression;
+        let raw_build_start = Instant::now();
+        run_buf.clear();
+        for block in &unit.raw_blocks {
+            run_buf.extend_from_slice(block.bytes());
+        }
+        metrics
+            .flush_compress_raw_build_ns
+            .fetch_add(elapsed_ns(raw_build_start), Ordering::Relaxed);
+
+        let codec_start = Instant::now();
+        let mut attempts = 0u64;
+        let lba_bytes = lba_bytes.of(&unit.vol_id);
+        let cuts = fill.cut(unit.raw_blocks.len(), lba_bytes, |at, count| {
+            attempts += 1;
+            let raw = &run_buf[at * bs..(at + count) * bs];
+            let saves = |size| Self::compression_saves_enough(raw.len(), size, min_savings_pct);
+            match algo {
+                CompressionAlgo::None => None,
+                CompressionAlgo::Lz4 => lz4_flex::block::compress_into(raw, compress_buf)
+                    .ok()
+                    .filter(|&size| saves(size))
+                    .map(|size| compress_buf[..size].to_vec()),
+                CompressionAlgo::Zstd { level } => zstd::encode_all(raw, level)
+                    .ok()
+                    .filter(|data| saves(data.len())),
+            }
+        });
+        metrics
+            .flush_compress_codec_ns
+            .fetch_add(elapsed_ns(codec_start), Ordering::Relaxed);
+        metrics
+            .compress_run_units
+            .fetch_add(cuts.len() as u64, Ordering::Relaxed);
+        metrics
+            .compress_run_lbas
+            .fetch_add(unit.lba_count as u64, Ordering::Relaxed);
+        metrics
+            .compress_run_attempts
+            .fetch_add(attempts, Ordering::Relaxed);
+
+        let lba_counts: Vec<u32> = cuts.iter().map(|(count, _)| *count as u32).collect();
+        unit.cut(&lba_counts)
+            .into_iter()
+            .zip(cuts)
+            .map(|(mut unit, (count, data))| {
+                let raw_blocks = std::mem::take(&mut unit.raw_blocks);
+                let (byte, payload, bypassed) = match data {
+                    Some(data) => (algo.to_u8(), CompressedPayload::Contiguous(data), false),
+                    None => {
+                        let raw = CompressedPayload::RawBlocks(RawBlockPayload::new(raw_blocks));
+                        (0, raw, true)
+                    }
+                };
+                Self::compressed_unit(unit, count * bs, byte, payload, bypassed, metrics)
+            })
+            .collect()
+    }
+
+    /// `unit` (its raw blocks no longer needed) with its final `payload`.
+    fn compressed_unit(
+        unit: CoalesceUnit,
+        original_size: usize,
+        compression: u8,
+        payload: CompressedPayload,
+        compression_bypassed: bool,
+        metrics: &EngineMetrics,
+    ) -> CompressedUnit {
+        metrics.compress_units.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .compress_input_bytes
+            .fetch_add(original_size as u64, Ordering::Relaxed);
+        metrics
+            .compress_output_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        if compression_bypassed {
+            metrics
+                .compress_bypass_units
+                .fetch_add(1, Ordering::Relaxed);
+            metrics
+                .compress_bypass_bytes
+                .fetch_add(original_size as u64, Ordering::Relaxed);
+        }
+        // CRC32 over the final compressed (or bypass-raw) payload.
+        let crc_start = Instant::now();
+        let crc32 = match &payload {
+            CompressedPayload::Contiguous(data) => crc32fast::hash(data),
+            CompressedPayload::RawBlocks(data) => data.crc32(),
+        };
+        metrics
+            .flush_compress_crc_ns
+            .fetch_add(elapsed_ns(crc_start), Ordering::Relaxed);
+        CompressedUnit {
+            shard_idx: unit.shard_idx,
+            vol_id: unit.vol_id,
+            start_lba: unit.start_lba,
+            lba_count: unit.lba_count,
+            original_size: original_size as u32,
+            payload,
+            compression,
+            crc32,
+            vol_created_at: unit.vol_created_at,
+            seq_lba_ranges: unit.seq_lba_ranges,
+            block_hashes: unit.block_hashes,
+            dedup_stale_repairs: unit.dedup_stale_repairs,
+            dedup_skipped: unit.dedup_skipped,
+            compression_bypassed,
+            dedup_completion: unit.dedup_completion,
+            coalesced_at: unit.coalesced_at,
+        }
+    }
+
+    /// `false` if nobody takes units any more.
+    fn send_compressed(
+        route: &CompressRoute,
+        unit: CompressedUnit,
+        metrics: &EngineMetrics,
+    ) -> bool {
+        let len_before = route.len();
+        let started = Instant::now();
+        let result = route.send(unit);
+        Self::record_stage_send(
+            &metrics.flush_stage_compress_send_ns,
+            &metrics.flush_stage_compress_send_ops,
+            &metrics.flush_stage_compress_send_len_sum,
+            &metrics.flush_stage_compress_send_len_max,
+            started,
+            len_before,
+        );
+        result.is_ok()
+    }
+
     fn compression_saves_enough(original_size: usize, compressed_size: usize, min_pct: u8) -> bool {
         if original_size == 0 || compressed_size >= original_size {
             return false;
@@ -261,4 +368,8 @@ impl BufferFlusher {
         let saved = original_size - compressed_size;
         saved.saturating_mul(100) >= original_size.saturating_mul(min_pct as usize)
     }
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }

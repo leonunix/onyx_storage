@@ -263,6 +263,8 @@ pub struct BufferFlusher {
     /// producer into dedup, so it must fully exit before that channel's senders
     /// count as dropped.
     shared_coalesce_handles: Vec<JoinHandle<()>>,
+    /// Shared with the coalesce and compress workers.
+    stripe_fill: StripeFill,
 }
 
 struct FlusherLane {
@@ -596,6 +598,7 @@ mod stages;
 mod writer;
 
 use qos::{FlushAdmissionQos, FlushAdmissionQosConfig};
+use stages::stripe_fill::{StripeFill, RUN_MAX_LBAS};
 
 #[cfg(test)]
 mod tests;

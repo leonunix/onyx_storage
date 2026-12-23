@@ -362,6 +362,12 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip compressed units that fill a RAID stripe
+    /// (`flush.compress_fill_stripe`). Default `off`.
+    CompressFill {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip splitting of uncompressed units that no free run can hold
     /// whole into one-block units. Default `on`; `off` = fail the allocation
     /// and retry (the old behaviour).
@@ -1920,6 +1926,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("raw-split {s}"),
                 None => "raw-split".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::CompressFill { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "compress-fill talks to a running engine (socket {:?} not found) — \
+                     start it first, or set [flush].compress_fill_stripe in its config",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("compress-fill {s}"),
+                None => "compress-fill".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

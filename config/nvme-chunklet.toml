@@ -508,6 +508,12 @@ compress_workers = 2
 # blocks → 0 pad. Box A/B sweep: try 6 (1 stripe) vs 12 LBAs / 49152 (2 stripes).
 coalesce_max_raw_bytes = 24576
 coalesce_max_lbas = 6
+# Units as long as it takes to fill a stripe once compressed, instead of always 6
+# LBAs. A unit that shrinks to 4 or 5 blocks otherwise pads its stripe: data that
+# compresses by a quarter throughout saves nothing. Real files, whose units are of
+# all sizes and fill each other's gaps, gain 0 .. 17 % (most of them 3 .. 10 %),
+# for random 4 KiB reads that fetch up to 30 % more. Live: `compress-fill on|off`.
+compress_fill_stripe = false
 min_compression_savings_pct = 12
 skip_fully_superseded = true
 packed_meta_batch_max_lbas = 1024

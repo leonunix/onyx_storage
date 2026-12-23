@@ -2420,6 +2420,20 @@ impl OnyxEngine {
             .ok_or_else(|| OnyxError::Config(format!("chunklet pool has no LD {ld_id}")))
     }
 
+    /// Whether compressed units are made to fill a stripe
+    /// (`flush.compress_fill_stripe`); `None` without a running flusher.
+    pub fn compress_fill_stripe(&self) -> Option<bool> {
+        let flusher = self.flusher.lock().unwrap();
+        flusher.as_ref().map(BufferFlusher::compress_fill_stripe)
+    }
+
+    /// Takes effect with the next unit; what is on disk stays as it is.
+    pub fn set_compress_fill_stripe(&self, enabled: bool) {
+        if let Some(flusher) = self.flusher.lock().unwrap().as_ref() {
+            flusher.set_compress_fill_stripe(enabled);
+        }
+    }
+
     /// LV3's `(range, stripe)` lock census, `None` without a chunklet LV3.
     pub fn lv3_lock_contention(
         &self,

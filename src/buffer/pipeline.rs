@@ -130,6 +130,61 @@ impl CoalesceUnit {
         }
         raw
     }
+
+    /// Cut the unit into pieces of `lba_counts` LBAs, which add up to all of
+    /// them. The pieces complete together: the unit's seqs are reported once the
+    /// last one is done.
+    pub(crate) fn cut(mut self, lba_counts: &[u32]) -> Vec<CoalesceUnit> {
+        debug_assert_eq!(lba_counts.iter().sum::<u32>(), self.lba_count);
+        if lba_counts.len() <= 1 {
+            return vec![self];
+        }
+        let pieces = lba_counts.len() as u32;
+        let completion = match self.dedup_completion.take() {
+            Some(completion) => {
+                completion.add_pending(pieces - 1);
+                completion
+            }
+            None => {
+                let seqs = self.seq_lba_ranges.iter().map(|(seq, _, _)| *seq);
+                DedupCompletion::new(pieces, seqs.collect())
+            }
+        };
+        let mut blocks = std::mem::take(&mut self.raw_blocks).into_iter();
+        let mut at = 0u32;
+        let mut cut = Vec::with_capacity(lba_counts.len());
+        for &count in lba_counts {
+            let range = at as usize..(at + count) as usize;
+            let start = self.start_lba.0 + u64::from(at);
+            let end = start + u64::from(count);
+            at += count;
+            let seq_lba_ranges = self.seq_lba_ranges.iter().filter_map(|&(seq, from, len)| {
+                let from_lba = from.0.max(start);
+                let to_lba = (from.0 + u64::from(len)).min(end);
+                (from_lba < to_lba).then(|| (seq, Lba(from_lba), (to_lba - from_lba) as u32))
+            });
+            cut.push(CoalesceUnit {
+                shard_idx: self.shard_idx,
+                vol_id: self.vol_id.clone(),
+                start_lba: Lba(start),
+                lba_count: count,
+                raw_blocks: blocks.by_ref().take(count as usize).collect(),
+                compression: self.compression,
+                vol_created_at: self.vol_created_at,
+                seq_lba_ranges: seq_lba_ranges.collect(),
+                dedup_skipped: self.dedup_skipped,
+                block_hashes: self.block_hashes.as_ref().map(|all| all[range.clone()].to_vec()),
+                dedup_stale_repairs: self
+                    .dedup_stale_repairs
+                    .as_ref()
+                    .map(|all| all[range].to_vec())
+                    .filter(|repairs| repairs.iter().any(Option::is_some)),
+                dedup_completion: Some(completion.clone()),
+                coalesced_at: self.coalesced_at,
+            });
+        }
+        cut
+    }
 }
 
 /// A dedup hit: this 4KB block matches an existing entry in the dedup index.
@@ -424,13 +479,17 @@ pub fn coalesce(
             }
         }
     }
-    coalesce_slices(all_slices, max_raw_bytes, max_lbas, vol_compression, None)
+    coalesce_slices(all_slices, max_raw_bytes, max_lbas, 0, vol_compression, None)
 }
 
+/// [`coalesce`] for pending entries. On volumes that compress up to
+/// `compressed_run_lbas` LBAs stay together, if that is more than the limits
+/// allow otherwise: the compress stage cuts them.
 pub fn coalesce_pending(
     entries: &[Arc<PendingEntry>],
     max_raw_bytes: usize,
     max_lbas: u32,
+    compressed_run_lbas: u32,
     vol_compression: &dyn Fn(&str) -> CompressionAlgo,
     skip_offsets: &HashMap<u64, HashSet<u16>>,
     metrics: Option<&EngineMetrics>,
@@ -468,6 +527,7 @@ pub fn coalesce_pending(
         all_slices,
         max_raw_bytes,
         max_lbas,
+        compressed_run_lbas,
         vol_compression,
         metrics,
     )
@@ -477,6 +537,7 @@ fn coalesce_slices(
     all_slices: Vec<LbaSlice<'_>>,
     max_raw_bytes: usize,
     max_lbas: u32,
+    compressed_run_lbas: u32,
     vol_compression: &dyn Fn(&str) -> CompressionAlgo,
     metrics: Option<&EngineMetrics>,
 ) -> Vec<CoalesceUnit> {
@@ -542,8 +603,9 @@ fn coalesce_slices(
         let should_extend = if let Some(ref cur) = current {
             cur.vol_id == ds.latest.vol_id
                 && ds.latest.lba.0 == cur.start_lba.0 + cur.lba_count as u64
-                && cur.raw_len() + bs <= max_raw_bytes
-                && cur.lba_count + 1 <= max_lbas
+                && ((cur.raw_len() + bs <= max_raw_bytes && cur.lba_count < max_lbas)
+                    || (cur.lba_count < compressed_run_lbas
+                        && !matches!(cur.compression, CompressionAlgo::None)))
         } else {
             false
         };
@@ -640,6 +702,7 @@ mod tests {
             &[entry],
             2 * BLOCK_SIZE as usize,
             2,
+            0,
             &|_| CompressionAlgo::None,
             &HashMap::new(),
             None,
@@ -651,6 +714,66 @@ mod tests {
             .raw_blocks
             .iter()
             .all(|block| block.relocation_source == Some(source)));
+    }
+
+    /// A volume that compresses gets longer runs, others stay within the limits.
+    #[test]
+    fn coalesce_pending_leaves_longer_runs_to_volumes_that_compress() {
+        let entry = |seq, vol: &str, lba, count| {
+            let payload: Payload = vec![1; count as usize * BLOCK_SIZE as usize].into();
+            Arc::new(PendingEntry::test_entry(seq, vol, Lba(lba), count, payload, 0, None))
+        };
+        let entries = [
+            entry(1, "lz4", 0, 20),
+            entry(2, "lz4", 20, 10),
+            entry(3, "raw", 0, 14),
+        ];
+        let compression = |vol: &str| match vol {
+            "lz4" => CompressionAlgo::Lz4,
+            _ => CompressionAlgo::None,
+        };
+        let lengths = |run| {
+            let limit = 6 * BLOCK_SIZE as usize;
+            let skip = HashMap::new();
+            let units = coalesce_pending(&entries, limit, 6, run, &compression, &skip, None);
+            let mut all: Vec<_> = units
+                .iter()
+                .map(|unit| (unit.vol_id.clone(), unit.start_lba.0, unit.lba_count))
+                .collect();
+            all.sort();
+            all.into_iter().map(|(_, _, count)| count).collect::<Vec<_>>()
+        };
+        assert_eq!(lengths(6), [6, 6, 6, 6, 6, 6, 6, 2]);
+        assert_eq!(lengths(24), [24, 6, 6, 6, 2]);
+    }
+
+    #[test]
+    fn cut_shares_out_everything_a_unit_carries() {
+        let entries: Vec<_> = (0..3).map(|i| make_entry("v", i * 4, 4, i + 1, i as u8)).collect();
+        let mut unit = coalesce(&entries, 1 << 20, 32, &|_| CompressionAlgo::Lz4).remove(0);
+        assert_eq!(unit.lba_count, 12);
+        let hash = |i: usize| [i as u8; 8];
+        unit.block_hashes = Some((0..12).map(hash).collect());
+        unit.dedup_completion = Some(DedupCompletion::new(2, vec![1, 2, 3]));
+        let completion = unit.dedup_completion.clone().unwrap();
+        let raw = unit.materialize_raw_data();
+
+        let pieces = unit.cut(&[5, 1, 6]);
+        let ranges: Vec<_> = pieces.iter().map(|piece| piece.seq_lba_ranges.clone()).collect();
+        assert_eq!(ranges[0], [(1, Lba(0), 4), (2, Lba(4), 1)]);
+        assert_eq!(ranges[1], [(2, Lba(5), 1)]);
+        assert_eq!(ranges[2], [(2, Lba(6), 2), (3, Lba(8), 4)]);
+        let starts: Vec<_> =
+            pieces.iter().map(|piece| (piece.start_lba.0, piece.lba_count)).collect();
+        assert_eq!(starts, [(0, 5), (5, 1), (6, 6)]);
+        let data: Vec<_> = pieces.iter().map(CoalesceUnit::materialize_raw_data).collect();
+        assert_eq!(data.concat(), raw);
+        let hashes: Vec<_> =
+            pieces.iter().map(|piece| piece.block_hashes.clone().unwrap()).collect();
+        assert_eq!(hashes.concat(), (0..12).map(hash).collect::<Vec<_>>());
+        // The other half of the original unit, then the three pieces.
+        let done: Vec<_> = (0..4).map(|_| completion.decrement().is_some()).collect();
+        assert_eq!(done, [false, false, false, true]);
     }
 
     #[test]
