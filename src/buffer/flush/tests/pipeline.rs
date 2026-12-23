@@ -648,3 +648,40 @@ fn async_dedup_hits_flush_through_a_real_flusher_and_stop_cleanly() {
     assert!(handed_after > handed_before, "hits went through the completer");
     assert!(txs_after > txs_before);
 }
+
+/// Two units of 4 blocks do not fit into a stripe of 6, so in a stream of them
+/// no stripe ever fills up. They are written all the same, while it lasts.
+#[test]
+fn units_that_fill_no_stripe_are_written_during_a_steady_stream() {
+    let (meta, _, lifecycle, allocator, _, metrics, _meta_dir, _buf, data) =
+        setup_flush_test_env();
+    // Room for the whole stream: a full ring would interrupt it.
+    let ring = NamedTempFile::new().unwrap();
+    ring.as_file().set_len(64 << 20).unwrap();
+    let pool = Arc::new(WriteBufferPool::open(RawDevice::open(ring.path()).unwrap()).unwrap());
+    let mut flusher = BufferFlusher::start_with_metrics(
+        pool.clone(),
+        meta.clone(),
+        lifecycle,
+        allocator,
+        stripe_io_engine(data.path(), 6, metrics.clone()),
+        None,
+        &FlushConfig::default(),
+        &crate::dedup::config::DedupConfig::default(),
+        metrics,
+    );
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1);
+    let vol = VolumeId("flush-race".into());
+    let mut payload = vec![0u8; 4 * BLOCK_SIZE as usize];
+    let started = Instant::now();
+    let mut lba = 0;
+    // The stream never pauses for the 50 ms after which the writer calls it idle.
+    while meta.get_mapping(&vol, Lba(0)).unwrap().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(8), "{} entries wait", pool.pending_count());
+        rand::RngCore::fill_bytes(&mut rng, &mut payload);
+        pool.append("flush-race", Lba(lba), 4, &payload, 1).unwrap();
+        lba += 5;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    flusher.stop();
+}

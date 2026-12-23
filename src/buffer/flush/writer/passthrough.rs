@@ -1,3 +1,6 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use super::*;
 use crate::error::OnyxError;
 
@@ -92,24 +95,27 @@ fn pack_size_first(
 ) -> Vec<Vec<usize>> {
     candidates.sort_by(|&a, &b| blocks_per_unit[b].cmp(&blocks_per_unit[a]).then(a.cmp(&b)));
 
-    // Open bins: (remaining_capacity, members). First-fit placement.
-    let mut bins: Vec<(u32, Vec<usize>)> = Vec::new();
+    // The bins with room left, by how much: the first one a unit fits in is
+    // found without passing all the full ones (a backlog is 100,000s of units).
+    let mut open = vec![BinaryHeap::new(); stripe as usize];
+    let mut bins: Vec<Vec<usize>> = Vec::new();
     for idx in candidates {
-        let b = blocks_per_unit[idx];
-        let mut placed = false;
-        for bin in bins.iter_mut() {
-            if bin.0 >= b {
-                bin.0 -= b;
-                bin.1.push(idx);
-                placed = true;
-                break;
-            }
+        let blocks = blocks_per_unit[idx];
+        let first_fit = (blocks..stripe)
+            .filter_map(|left| open[left as usize].peek().map(|&Reverse(bin)| (bin, left)))
+            .min();
+        let (bin, left) = first_fit.unwrap_or((bins.len(), stripe));
+        if first_fit.is_some() {
+            open[left as usize].pop();
+        } else {
+            bins.push(Vec::new());
         }
-        if !placed {
-            bins.push((stripe - b, vec![idx]));
+        bins[bin].push(idx);
+        if left > blocks {
+            open[(left - blocks) as usize].push(Reverse(bin));
         }
     }
-    bins.into_iter().map(|(_, members)| members).collect()
+    bins
 }
 
 /// Blocks that will be written as stripe padding under this plan: every group
@@ -1835,6 +1841,42 @@ mod stripe_group_tests {
             seen[i] = true;
         }
         assert!(seen.iter().all(|&s| s), "every index placed once");
+    }
+
+    #[test]
+    fn packing_is_first_fit_decreasing() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        for _ in 0..2_000 {
+            let stripe = rng.gen_range(2..=12);
+            let blocks: Vec<u32> = (0..rng.gen_range(1..60))
+                .map(|_| rng.gen_range(0..=stripe))
+                .collect();
+            let mut order: Vec<usize> = (0..blocks.len())
+                .filter(|&i| (1..stripe).contains(&blocks[i]))
+                .collect();
+            order.sort_by_key(|&i| (std::cmp::Reverse(blocks[i]), i));
+            let mut bins: Vec<Vec<usize>> = Vec::new();
+            for unit in order {
+                let fits = |bin: &&mut Vec<usize>| {
+                    bin.iter().map(|&i| blocks[i]).sum::<u32>() + blocks[unit] <= stripe
+                };
+                match bins.iter_mut().find(fits) {
+                    Some(bin) => bin.push(unit),
+                    None => bins.push(vec![unit]),
+                }
+            }
+            assert_eq!(plan_stripe_groups(&blocks, None, stripe).0, bins, "{blocks:?}");
+        }
+    }
+
+    /// A backlog of units that all leave a block over in their stripe.
+    #[test]
+    fn packing_time_is_linear() {
+        let started = std::time::Instant::now();
+        let (groups, _) = plan_stripe_groups(&vec![5; 1_000_000], None, 6);
+        assert_eq!(groups.len(), 1_000_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]

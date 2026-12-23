@@ -215,6 +215,7 @@ impl BufferFlusher {
     }
     pub(super) const RETRY_BACKOFF: Duration = Duration::from_secs(1);
     pub(super) const PACKED_SLOT_MAX_AGE: Duration = Duration::from_millis(200);
+    /// How long units wait for others that fill up their stripe.
     pub(super) const PARTIAL_STRIPE_MAX_AGE: Duration = Duration::from_millis(200);
     pub(super) const PARTIAL_STRIPE_PRESSURE_PCT: u8 = 80;
 
@@ -341,6 +342,9 @@ impl BufferFlusher {
         let mut pt_carry_completions: Vec<Option<Arc<crate::buffer::pipeline::DedupCompletion>>> =
             Vec::new();
         let mut pt_carry_since: Option<Instant> = None;
+        let carry_is_old = |since: Option<Instant>| {
+            since.is_some_and(|since| since.elapsed() >= Self::PARTIAL_STRIPE_MAX_AGE)
+        };
         let mut last_read_submit_calls = metrics.read_submit_calls.load(Ordering::Relaxed);
 
         /// Helper: hand off accumulated Passthrough units to the
@@ -416,11 +420,9 @@ impl BufferFlusher {
                             commit_workers_per_volume,
                         );
                     }
-                    if !pt_carry.is_empty()
-                        && (pt_carry_since
-                            .is_some_and(|since| since.elapsed() >= Self::PARTIAL_STRIPE_MAX_AGE)
-                            || pool.physical_fill_percentage_for_shard(shard_idx)
-                                >= Self::PARTIAL_STRIPE_PRESSURE_PCT)
+                    if carry_is_old(pt_carry_since)
+                        || pool.physical_fill_percentage_for_shard(shard_idx)
+                            >= Self::PARTIAL_STRIPE_PRESSURE_PCT
                     {
                         flush_pt_batch!(pt_carry, pt_carry_seqs, pt_carry_completions);
                         pt_carry_since = None;
@@ -718,6 +720,12 @@ impl BufferFlusher {
                     ready_seqs.reverse();
                     ready_completions.reverse();
                     flush_pt_batch!(ready_units, ready_seqs, ready_completions);
+                }
+                // Here too, not only once the stream pauses: units that leave the
+                // same odd rest in every stripe never find a partner, and each one
+                // that waits keeps its data in memory and its LV2 entry in the ring.
+                if carry_is_old(pt_carry_since) {
+                    flush_pt_batch!(pt_carry, pt_carry_seqs, pt_carry_completions);
                 }
                 if pt_carry.is_empty() {
                     pt_carry_since = None;
