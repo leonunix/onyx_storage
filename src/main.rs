@@ -413,6 +413,12 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip exact write locks plus unlocked reads on the metadata LD
+    /// (`chunklet.meta_exact_locks`).
+    MetaExactLocks {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip lane-affine region walks: each flush lane's region walks
     /// start at its own slice of regions instead of region 0
     /// (`storage.lane_affine_regions`). Default `off`.
@@ -2032,6 +2038,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("lv3-exact-locks {s}"),
                 None => "lv3-exact-locks".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::MetaExactLocks { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "meta-exact-locks talks to a running engine (socket {:?} not found) — \
+                     start it first, or set [chunklet].meta_exact_locks in its config",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("meta-exact-locks {s}"),
+                None => "meta-exact-locks".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

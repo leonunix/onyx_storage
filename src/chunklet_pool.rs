@@ -184,7 +184,24 @@ pub fn open_pool(cfg: &ChunkletConfig) -> OnyxResult<Arc<Pool>> {
         }
         tracing::info!(ld = %ld_id, "chunklet LV3 key locks: exact");
     }
+    if let Some(id) = cfg.meta_ld_id.as_deref().filter(|_| cfg.meta_exact_locks) {
+        // On by default, so an id the metadata does not use must not stop the
+        // engine here: whoever opens that LD reports it.
+        match ops::parse_ld_id(id).map_err(OnyxError::from).and_then(|ld_id| {
+            set_meta_exact_locks(&pool, ld_id, true)
+        }) {
+            Ok(_) => tracing::info!(ld = id, "metadata LD: exact write locks, unlocked reads"),
+            Err(e) => tracing::warn!(ld = id, error = %e, "metadata LD keeps its hashed locks"),
+        }
+    }
     Ok(pool)
+}
+
+/// See `ChunkletConfig::meta_exact_locks`. Returns the previous mode.
+pub fn set_meta_exact_locks(pool: &Pool, ld_id: LdId, exact: bool) -> OnyxResult<bool> {
+    let was = pool.set_exact_key_locks(ld_id, exact);
+    pool.set_unlocked_reads(ld_id, exact);
+    was.ok_or_else(|| OnyxError::Config(format!("chunklet pool has no metadata LD {ld_id}")))
 }
 
 /// Per-LD stripe-lock grouping handed to chunklet at pool open.
@@ -802,6 +819,33 @@ mod tests {
 
         let pool2 = open_pool(&discover_cfg).unwrap();
         assert_eq!(pool2.pd_count(), 8);
+    }
+
+    /// Opening the pool switches the locks of the metadata LD alone, and an id
+    /// it does not hold does not keep it from opening.
+    #[test]
+    fn open_gives_only_the_metadata_ld_exact_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = init_cfg(dir.path(), 8);
+        let (pool, lv3, lv2, meta) = init_pool(&cfg).unwrap();
+        drop(pool);
+        let exact = |pool: &Pool, id| pool.lock_contention_of(id).unwrap().0.exact_mode;
+
+        cfg.meta_ld_id = Some(meta.to_string());
+        let pool = open_pool(&cfg).unwrap();
+        assert_eq!([lv3, lv2, meta].map(|id| exact(&pool, id)), [false, false, true]);
+        assert!(set_meta_exact_locks(&pool, meta, false).unwrap());
+        assert!(!exact(&pool, meta));
+        drop(pool);
+
+        cfg.meta_exact_locks = false;
+        let pool = open_pool(&cfg).unwrap();
+        assert!(!exact(&pool, meta));
+        drop(pool);
+
+        cfg.meta_exact_locks = true;
+        cfg.meta_ld_id = Some("not-an-id".into());
+        open_pool(&cfg).unwrap();
     }
 
     /// The auto-reintegrate detector finds exactly the Failed tombstone's device

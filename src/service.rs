@@ -1201,6 +1201,43 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Exact write locks plus unlocked reads on the metadata LD.
+                "meta-exact-locks" => {
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let want = match parts.get(1).copied() {
+                        None => Ok(None),
+                        Some("on" | "true" | "1") => Ok(Some(true)),
+                        Some("off" | "false" | "0") => Ok(Some(false)),
+                        Some(_) => Err("usage: meta-exact-locks [on|off]".to_string()),
+                    };
+                    let msg = match (opt.as_ref(), want) {
+                        (None, _) => Err("meta-exact-locks needs a started engine".to_string()),
+                        (_, Err(e)) => Err(e),
+                        (Some(engine), Ok(want)) => want
+                            .map_or(Ok(()), |exact| {
+                                tracing::info!(exact, "metadata LD locks switched");
+                                engine.set_meta_exact_locks(exact).map(|_| ())
+                            })
+                            .and_then(|()| engine.meta_lock_contention())
+                            .map_err(|e| e.to_string()),
+                    };
+                    let msg = match msg {
+                        Ok((range, stripe)) => format!(
+                            "range_alias_ns={} range_exact_waits={} range_exact_wait_ns={} stripe_alias_ns={} stripe_exact_waits={} stripe_exact_wait_ns={}\n{}\nok\n",
+                            range.alias_ns,
+                            range.exact_waits,
+                            range.exact_wait_ns,
+                            stripe.alias_ns,
+                            stripe.exact_waits,
+                            stripe.exact_wait_ns,
+                            if range.exact_mode { "on" } else { "off" }
+                        ),
+                        Err(e) => format!("error: {e}\n"),
+                    };
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Lane-affine region walks. The reply's census is the self-proof
                 // AND the mechanism: lane refills inside vs outside each lane's
                 // slice, counted under both arms.

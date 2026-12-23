@@ -2420,6 +2420,32 @@ impl OnyxEngine {
             .ok_or_else(|| OnyxError::Config(format!("chunklet pool has no LD {ld_id}")))
     }
 
+    /// Switch `chunklet.meta_exact_locks` on the running engine. Returns the
+    /// previous mode.
+    pub fn set_meta_exact_locks(&self, exact: bool) -> OnyxResult<bool> {
+        let (pool, ld_id) = self.meta_ld()?;
+        crate::chunklet_pool::set_meta_exact_locks(&pool, ld_id, exact)
+    }
+
+    /// The metadata LD's `(range, stripe)` lock census.
+    pub fn meta_lock_contention(
+        &self,
+    ) -> OnyxResult<(onyx_chunklet::LockContentionStats, onyx_chunklet::LockContentionStats)> {
+        let (pool, ld_id) = self.meta_ld()?;
+        pool.lock_contention_of(ld_id)
+            .ok_or_else(|| OnyxError::Config(format!("chunklet pool has no LD {ld_id}")))
+    }
+
+    fn meta_ld(&self) -> OnyxResult<(Arc<onyx_chunklet::Pool>, onyx_chunklet::types::LdId)> {
+        let pool = self
+            .chunklet_pool()
+            .ok_or_else(|| OnyxError::Config("chunklet backend not enabled".into()))?;
+        let id = self.config.chunklet.meta_ld_id.as_deref().ok_or_else(|| {
+            OnyxError::Config("[chunklet] meta_ld_id is not configured".into())
+        })?;
+        Ok((pool, onyx_chunklet::ops::parse_ld_id(id)?))
+    }
+
     /// Whether compressed units are made to fill a stripe
     /// (`flush.compress_fill_stripe`); `None` without a running flusher.
     pub fn compress_fill_stripe(&self) -> Option<bool> {

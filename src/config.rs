@@ -1658,6 +1658,22 @@ pub struct ChunkletConfig {
     /// OFF segment before it left in the ring.
     #[serde(default)]
     pub lv3_exact_locks: bool,
+    /// The metadata LD's batch writes exclude each other by exact range instead
+    /// of by hashed bucket, and its reads take no range lock at all
+    /// (`onyx_chunklet::Pool::{set_exact_key_locks, set_unlocked_reads}`). Safe
+    /// because metadb never reads a page it is writing: a checkpoint writes
+    /// fresh pages, and nobody knows their ids before it is installed.
+    ///
+    /// Box 2026-12-23, mixed load over 44 TiB: a checkpoint writes 16 batches of
+    /// 256 scattered pages side by side, and they waited 5.7 thread-seconds per
+    /// second for each other's buckets against 1.1 for the disks. A third of
+    /// the time of all metadata reads (the L2P leaves a commit needs) went into
+    /// the same buckets.
+    /// Default on: over two on/off pairs in one process it gave +20 % writes,
+    /// +28 % reads and +47 % commits (4.9 instead of 7.9 ms each).
+    /// Applied at pool open from `meta_ld_id`; runtime switch `meta-exact-locks`.
+    #[serde(default = "default_true")]
+    pub meta_exact_locks: bool,
     /// SQEs per stop-and-wait wave inside chunklet's batched submit paths. A
     /// many-strip write must fully drain each wave before the next is pushed, so
     /// a small wave leaves the disks idle at every barrier (box-measured: an
@@ -1870,6 +1886,7 @@ impl Default for ChunkletConfig {
             uring_coalesced_wait: false,
             unlocked_healthy_reads: true,
             lv3_exact_locks: false,
+            meta_exact_locks: true,
             uring_write_chunk_ops: 0,
             uring_writev_coalesce: default_uring_writev_coalesce(),
             pd_write_foreground_workers: 0,
