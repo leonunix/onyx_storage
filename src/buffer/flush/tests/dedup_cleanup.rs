@@ -1380,3 +1380,110 @@ fn hit_batching_merges_hand_offs_into_one_transaction() {
     assert_eq!(job_sizes, vec![4], "the completer merged both hand-offs");
     assert_eq!(done, vec![400, 401, 410, 411]);
 }
+
+/// A batch parked on its hit commit must be finished once the commit has
+/// answered, however busy the worker is. It carries misses too, and until they
+/// are applied the buffer entries behind them pin the applied frontier — on the
+/// box one parked batch with a single hit held the whole LV2 ring for seconds.
+///
+/// The worker never idles here (every unit is queued up front) and only one
+/// batch ever parks, so neither the pipeline depth nor the idle timeout can
+/// finish it: before the fix it came out last, after the channel disconnected.
+#[test]
+fn dedup_worker_finishes_an_answered_batch_while_more_work_is_queued() {
+    // `true`: the commit accepts the hit. `false`: the commit worker drops the
+    // job without an answer, which must release the batch just the same.
+    for commit_answers in [true, false] {
+        let (meta, pool, lifecycle, allocator, _io, metrics, _d, _b, _t) = setup_flush_test_env();
+        pool.durable_seq_handle().store(u64::MAX, Ordering::Release);
+        let (hit_rx, _) = async_hit_units(&meta, &pool, 50_000, 100, 1);
+        // More than one worker batch of unique blocks behind the hit.
+        const FRESH: u64 = 400;
+        let (tx, rx) = bounded::<CoalesceUnit>(FRESH as usize + 1);
+        tx.send(hit_rx.recv().unwrap()).unwrap();
+        for i in 0..FRESH {
+            let lba = Lba(60_000 + i);
+            let mut block = vec![1u8; BLOCK_SIZE as usize];
+            block[..8].copy_from_slice(&(lba.0 + 0xF00D).to_le_bytes());
+            tx.send(CoalesceUnit {
+                shard_idx: 0,
+                vol_id: "flush-race".into(),
+                start_lba: lba,
+                lba_count: 1,
+                raw_blocks: vec![crate::buffer::pipeline::RawBlockRef {
+                    payload: crate::mem::payload::Payload::from(block),
+                    offset: 0,
+                    relocation_source: None,
+                }],
+                compression: CompressionAlgo::None,
+                vol_created_at: 1,
+                seq_lba_ranges: vec![(200 + i, lba, 1)],
+                dedup_skipped: false,
+                block_hashes: None,
+                dedup_stale_repairs: None,
+                dedup_completion: None,
+                coalesced_at: std::time::Instant::now(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        // One slot: the worker cannot run ahead of this test's drain below.
+        let (miss_tx, miss_rx) = bounded::<CoalesceUnit>(1);
+        let (done_tx, _done_rx) = unbounded::<Vec<u64>>();
+        let (cleanup_tx, _cleanup_rx) = unbounded::<CleanupBatch>();
+        let (job_tx, job_rx) = unbounded::<writer::CommitJob>();
+        let (answered_tx, answered_rx) = bounded::<()>(1);
+        let order: Vec<u64> = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let Ok(writer::CommitJob::DedupHit(job)) = job_rx.recv() else {
+                    panic!("exactly one dedup hit job expected");
+                };
+                if commit_answers {
+                    job.response_tx.send(accept_all(job.hits.len())).unwrap();
+                }
+                drop(job);
+                answered_tx.send(()).unwrap();
+            });
+            scope.spawn(|| {
+                let miss_tx = miss_tx;
+                BufferFlusher::dedup_loop(
+                    0,
+                    &rx,
+                    &MissRoute::Fixed(miss_tx),
+                    &meta,
+                    &pool,
+                    &lifecycle,
+                    &allocator,
+                    &DoneRoute::Fixed(done_tx),
+                    &AtomicBool::new(true),
+                    100,
+                    0,
+                    &metrics,
+                    &cleanup_tx,
+                    &crate::dedup::CandidateCache::new(8, 64),
+                    None,
+                    &[job_tx],
+                    1,
+                    4,
+                    None,
+                );
+            });
+            // Nothing is drained until the answer is in.
+            answered_rx.recv().unwrap();
+            miss_rx.iter().map(|unit| unit.start_lba.0).collect()
+        });
+
+        // An accepted hit leaves its unit's unique LBA as the only miss. An
+        // unanswered one is demoted, so the unit goes on whole.
+        let parked = if commit_answers { 50_001 } else { 50_000 };
+        let at = |lba: u64| order.iter().position(|got| *got == lba);
+        let parked_at = at(parked).expect("the parked batch never left the dedup worker");
+        let last_fresh = at(60_000 + FRESH - 1).expect("a fresh unit went missing");
+        assert!(
+            parked_at < last_fresh,
+            "the parked batch waited for the worker to run dry (answers={commit_answers})"
+        );
+        assert_eq!(order.len() as u64, FRESH + 1);
+    }
+}

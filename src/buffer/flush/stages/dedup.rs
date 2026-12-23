@@ -43,13 +43,44 @@ struct PendingDedupHitChunk {
     promote_hashes: Vec<ContentHash>,
     claimed_promotes: Vec<ContentHash>,
     response_rx: Receiver<writer::DedupHitCommitResponse>,
+    /// The commit worker's answer once `poll_answer` has picked it up.
+    answer: Option<writer::DedupHitCommitResponse>,
     batch_len: usize,
     vol_id_str: String,
+}
+
+impl PendingDedupHitChunk {
+    fn disconnected() -> writer::DedupHitCommitResponse {
+        writer::DedupHitCommitResponse::Failed(
+            "dedup hit commit response disconnected".to_string(),
+        )
+    }
+
+    /// Pick the answer up without blocking; `true` once there is one. A
+    /// commit worker that went away counts as a (failed) answer: waiting for
+    /// it would never end.
+    fn poll_answer(&mut self) -> bool {
+        if self.answer.is_none() {
+            self.answer = match self.response_rx.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Self::disconnected()),
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+            };
+        }
+        self.answer.is_some()
+    }
 }
 
 struct PendingPreparedDedupBatch {
     prepared: Vec<PreparedDedupUnit>,
     chunks: Vec<PendingDedupHitChunk>,
+}
+
+impl PendingPreparedDedupBatch {
+    /// Every hit commit this batch waits for has answered.
+    fn answered(&mut self) -> bool {
+        self.chunks.iter_mut().all(PendingDedupHitChunk::poll_answer)
+    }
 }
 
 impl BufferFlusher {
@@ -93,6 +124,25 @@ impl BufferFlusher {
                     ) {
                         return;
                     }
+                }
+            }
+            // Finish a parked batch as soon as its hit commits have answered.
+            // It carries the batch's MISSES too, so parking it until the
+            // pipeline is full or the worker idles pins their buffer entries:
+            // with rare hits a busy worker reaches neither, the applied
+            // frontier freezes, no checkpoint can release the LV2 ring, and
+            // only the resulting full stop lets the worker idle again.
+            while pending_batches
+                .front_mut()
+                .is_some_and(PendingPreparedDedupBatch::answered)
+            {
+                let pending = pending_batches
+                    .pop_front()
+                    .expect("front of the dedup commit pipeline was just checked");
+                if !Self::finish_pending_prepared_batch(
+                    shard_idx, pending, miss_route, pool, done_route, metrics, cleanup_tx, candidate,
+                ) {
+                    return;
                 }
             }
             if pending_batches.len() >= pipeline_depth {
@@ -1046,6 +1096,7 @@ impl BufferFlusher {
             promote_hashes,
             claimed_promotes,
             response_rx,
+            answer: None,
             batch_len,
             vol_id_str: vol_id_str.to_string(),
         }
@@ -1063,14 +1114,15 @@ impl BufferFlusher {
             promote_hashes,
             claimed_promotes,
             response_rx,
+            answer,
             batch_len,
             vol_id_str,
         } = pending;
         let wait_start = Instant::now();
-        let batch_result = response_rx.recv().unwrap_or_else(|_| {
-            writer::DedupHitCommitResponse::Failed(
-                "dedup hit commit response disconnected".to_string(),
-            )
+        let batch_result = answer.unwrap_or_else(|| {
+            response_rx
+                .recv()
+                .unwrap_or_else(|_| PendingDedupHitChunk::disconnected())
         });
         metrics
             .flush_unit_age
@@ -1605,6 +1657,7 @@ mod relocation_tests {
                 promote_hashes: Vec::new(),
                 claimed_promotes: Vec::new(),
                 response_rx,
+                answer: None,
                 batch_len: 0,
                 vol_id_str: "guard-vol".into(),
             }],
