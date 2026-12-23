@@ -147,12 +147,12 @@ impl FreePools {
     /// pre-region `set_geometry` did the same, pinned by
     /// `geometry_change_preserves_quarantined_free_blocks`).
     pub(super) fn take_all_runs(&mut self) -> Vec<Extent> {
-        let mut runs: Vec<Extent> = self.general.by_addr().iter().copied().collect();
-        runs.extend(self.stripe_reserve.by_addr().iter().copied());
+        let mut runs: Vec<Extent> = self.general.runs().collect();
+        runs.extend(self.stripe_reserve.runs());
         runs.extend(
             self.quarantines
                 .values()
-                .flat_map(|target| target.free_parts.by_addr().iter().copied()),
+                .flat_map(|target| target.free_parts.runs()),
         );
         self.general = FreeSet::new();
         self.stripe_reserve = FreeSet::new();
@@ -169,7 +169,8 @@ impl FreePools {
         self.quarantines.clear();
     }
 
-    pub(super) fn replace_general(&mut self, free: BTreeSet<Extent>) {
+    /// Empty the pool, keeping its geometry.
+    pub(super) fn clear(&mut self) {
         let geometry = self.geometry();
         self.general = FreeSet::new();
         self.stripe_reserve = FreeSet::new();
@@ -178,9 +179,6 @@ impl FreePools {
             self.stripe_reserve.set_geometry(stripe, phase);
         }
         self.quarantines.clear();
-        for run in free {
-            self.insert_classified(run);
-        }
     }
 
     /// Insert a free run into the canonical policy partition. Adjacent runs in
@@ -198,21 +196,17 @@ impl FreePools {
                 } else {
                     &mut self.general
                 };
-                let probe = Extent::single(Pba(start));
-                if let Some(before) = set.by_addr().range(..=probe).next_back().copied() {
+                if let Some(before) = set.reaching(Pba(start)) {
                     if before.end_pba().0 == start {
                         set.remove(&before);
                         start = before.start.0;
                         changed = true;
                     }
                 }
-                let probe = Extent::single(Pba(end));
-                if let Some(after) = set.by_addr().range(probe..).next().copied() {
-                    if after.start.0 == end {
-                        set.remove(&after);
-                        end = after.end_pba().0;
-                        changed = true;
-                    }
+                if let Some(after) = set.starting_at(Pba(end)) {
+                    set.remove(&after);
+                    end = after.end_pba().0;
+                    changed = true;
                 }
             }
             if !changed {
@@ -298,25 +292,19 @@ impl FreePools {
                 .sum::<u64>()
     }
 
-    fn overlapping_in_set(set: &FreeSet, extent: Extent) -> Option<Extent> {
-        SpaceAllocator::overlapping_extent(set.by_addr(), extent)
-    }
-
     pub(super) fn overlapping_free(&self, extent: Extent) -> Option<Extent> {
-        Self::overlapping_in_set(&self.general, extent)
-            .or_else(|| Self::overlapping_in_set(&self.stripe_reserve, extent))
+        self.general
+            .overlapping(extent)
+            .or_else(|| self.stripe_reserve.overlapping(extent))
             .or_else(|| {
                 self.quarantine_starts_overlapping(extent)
                     .into_iter()
                     .find_map(|start| {
-                        Self::overlapping_in_set(
-                            &self
-                                .quarantines
-                                .get(&start)
-                                .expect("quarantine key remains present")
-                                .free_parts,
-                            extent,
-                        )
+                        self.quarantines
+                            .get(&start)
+                            .expect("quarantine key remains present")
+                            .free_parts
+                            .overlapping(extent)
                     })
             })
     }
@@ -342,7 +330,7 @@ impl FreePools {
     }
 
     pub(super) fn overlaps_reserve(&self, extent: Extent) -> bool {
-        Self::overlapping_in_set(&self.stripe_reserve, extent).is_some()
+        self.stripe_reserve.overlapping(extent).is_some()
     }
 
     pub(super) fn overlapping_quarantine(&self, extent: Extent) -> Option<Extent> {
@@ -367,17 +355,15 @@ impl FreePools {
     /// the batched [`SpaceAllocator::classify_stripe_windows`], so the two can
     /// never disagree.
     pub(super) fn overlap_free_blocks(&self, range: Extent) -> u64 {
-        let mut covered = free_set_overlap_blocks(&self.general, range)
-            + free_set_overlap_blocks(&self.stripe_reserve, range);
+        let mut covered =
+            self.general.overlap_blocks(range) + self.stripe_reserve.overlap_blocks(range);
         for start in self.quarantine_starts_overlapping(range) {
-            covered += free_set_overlap_blocks(
-                &self
-                    .quarantines
-                    .get(&start)
-                    .expect("quarantine key remains present")
-                    .free_parts,
-                range,
-            );
+            covered += self
+                .quarantines
+                .get(&start)
+                .expect("quarantine key remains present")
+                .free_parts
+                .overlap_blocks(range);
         }
         covered
     }
@@ -399,24 +385,7 @@ impl FreePools {
     }
 
     pub(super) fn extract_from_general(&mut self, range: Extent) -> Vec<Extent> {
-        let mut overlaps = Vec::new();
-        if let Some(before) = self
-            .general
-            .by_addr()
-            .range(..Extent::single(range.start))
-            .next_back()
-            .copied()
-        {
-            if before.end_pba().0 > range.start.0 {
-                overlaps.push(before);
-            }
-        }
-        for extent in self.general.by_addr().range(Extent::single(range.start)..) {
-            if extent.start.0 >= range.end_pba().0 {
-                break;
-            }
-            overlaps.push(*extent);
-        }
+        let overlaps: Vec<Extent> = self.general.runs_overlapping(range).collect();
         let mut extracted = Vec::with_capacity(overlaps.len());
         for extent in overlaps {
             self.general.remove(&extent);
@@ -476,30 +445,6 @@ impl FreePools {
             self.insert_classified(Extent::new(Pba(cursor), (end - cursor) as u32));
         }
     }
-}
-
-/// Blocks of `range` covered by `set` — O(log N + overlaps in range). Callers
-/// hand in the UNCLIPPED range and apply it per region: a region's sets only
-/// hold in-region extents, so clamping to the full range is equivalent to
-/// clipping first (see [`RegionPools`]'s containment invariant).
-fn free_set_overlap_blocks(set: &FreeSet, range: Extent) -> u64 {
-    let (s, e) = (range.start.0, range.end_pba().0);
-    let mut covered = 0u64;
-    // The last extent starting at/before `s` may reach into the range.
-    if let Some(prev) = set
-        .by_addr()
-        .range(..=Extent::single(range.start))
-        .next_back()
-    {
-        covered += prev.end_pba().0.min(e).saturating_sub(s);
-    }
-    for ext in set.by_addr().range(Extent::single(Pba(s + 1))..) {
-        if ext.start.0 >= e {
-            break;
-        }
-        covered += ext.end_pba().0.min(e) - ext.start.0;
-    }
-    covered
 }
 
 /// The free space, sharded by PBA address into independently-locked regions.

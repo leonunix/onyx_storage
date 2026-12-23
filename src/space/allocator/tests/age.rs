@@ -672,13 +672,13 @@ fn batch_free_equals_sequence() {
     let seq_pools = a_seq.test_region_pools(0);
     let batch_pools = a_batch.test_region_pools(0);
     assert_eq!(
-        *seq_pools.general.by_addr(),
-        *batch_pools.general.by_addr(),
+        seq_pools.general.runs().collect::<Vec<_>>(),
+        batch_pools.general.runs().collect::<Vec<_>>(),
         "end-state general free lists must be identical"
     );
     assert_eq!(
-        *seq_pools.stripe_reserve.by_addr(),
-        *batch_pools.stripe_reserve.by_addr(),
+        seq_pools.stripe_reserve.runs().collect::<Vec<_>>(),
+        batch_pools.stripe_reserve.runs().collect::<Vec<_>>(),
         "end-state stripe reserves must be identical"
     );
 }

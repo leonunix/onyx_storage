@@ -664,12 +664,13 @@ pub struct MetaConfig {
     /// behind a dedup-shared sibling, so `gc_lineage_freed_blocks` stayed ~0
     /// and a 320 GiB volume grew to multiples of its logical size.
     ///
-    /// Safe for onyx because onyx exposes NO snapshot/clone (CLI + meta layer
-    /// both lack it), so every `rc > 0` PBA is a dedup target whose reclaim is
-    /// owned by the dedup orphan-reclaim path — dropping the redundant dead-list
-    /// record cannot leak. Defaults ON. **Must stay OFF if onyx ever gains
-    /// snapshot/clone** (a clone-promotion-shared PBA has no dedup entry and
-    /// would then leak). metadb standalone defaults this OFF.
+    /// Safe for onyx because onyx never promotes a clone, so every `rc > 0` PBA
+    /// is a dedup target whose reclaim is owned by the dedup orphan-reclaim path
+    /// — dropping the redundant dead-list record cannot leak. (With
+    /// `rc_authoritative_reclaim` there are no dead-list records at all.)
+    /// Defaults ON. **Must be OFF once onyx promotes clones**: a PBA shared by a
+    /// promotion has no dedup entry and would then leak. metadb standalone
+    /// defaults this OFF.
     #[serde(default = "default_metadb_lineage_gc_drop_dedup_shared")]
     pub lineage_gc_drop_dedup_shared: bool,
     /// Experimental NVMe mode: ordinary flusher metadata commits bypass the
@@ -2930,11 +2931,11 @@ fn default_metadb_lineage_gc_max_cycles_per_wake() -> usize {
     256
 }
 fn default_metadb_lineage_gc_drop_dedup_shared() -> bool {
-    // ON for onyx. onyx exposes no snapshot/clone, so every rc>0 dead-list
+    // ON for onyx. onyx promotes no clone, so every rc>0 dead-list
     // record is a dedup-membership PBA reclaimed by the dedup orphan-reclaim
     // path; dropping the redundant record lets lineage GC advance the head and
     // surface the rc==0 exclusive siblings (the reclaim-lag fix). Set to false
-    // only if onyx ever gains snapshot/clone.
+    // only if onyx ever promotes clones.
     true
 }
 fn default_metadb_flush_select_budget() -> u64 {

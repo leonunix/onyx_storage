@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::config::MetaConfig;
 use crate::error::{OnyxError, OnyxResult};
-use crate::meta::backend::metadb::MetadbBackend;
+use crate::meta::backend::metadb::{Deletion, MetadbBackend, OnFreed};
 use crate::meta::schema::{
     encode_blockmap_key, encode_blockmap_value, BlockmapValue, ContentHash, DedupEntry,
     MAX_VOLUME_ID_BYTES,
@@ -342,8 +342,50 @@ impl MetaStore {
         self.backend.list_volumes()
     }
 
+    /// Delete a volume with its snapshots and return what that freed. Refused
+    /// while a clone of the volume exists.
     pub fn delete_volume(&self, id: &VolumeId) -> OnyxResult<Vec<RemapCleanup>> {
-        self.backend.delete_volume(id)
+        let mut cleanups = Vec::new();
+        if let Some(deletion) = self.begin_delete_volume(id)? {
+            self.finish_deletion(deletion, &mut |freed| {
+                cleanups.extend(freed);
+                Ok(())
+            })?;
+        }
+        Ok(cleanups)
+    }
+
+    /// An error if clones of the volume keep it from being deleted.
+    pub(crate) fn refuse_if_cloned(&self, id: &VolumeId) -> OnyxResult<()> {
+        self.backend.refuse_if_cloned(id)
+    }
+
+    /// Take a volume and its snapshots away from the user, for good.
+    /// [`finish_deletion`](Self::finish_deletion) gives up what they hold; that
+    /// takes as long as they are large and needs no lock.
+    pub(crate) fn begin_delete_volume(&self, id: &VolumeId) -> OnyxResult<Option<Deletion>> {
+        self.backend.begin_delete_volume(id)
+    }
+
+    /// The same for one snapshot. Refused while a clone of it exists.
+    pub(crate) fn begin_delete_snapshot(
+        &self,
+        vol_id: &VolumeId,
+        snap_name: &str,
+    ) -> OnyxResult<Option<Deletion>> {
+        self.backend.begin_delete_snapshot(vol_id, snap_name)
+    }
+
+    /// Deletions that have begun and not ended.
+    pub(crate) fn unfinished_deletions(&self) -> Vec<Deletion> {
+        self.backend.unfinished_deletions()
+    }
+
+    /// Give up what a deleted volume or snapshot holds, handing `on_freed` what
+    /// each step freed. Its error stops the deletion between two steps; calling
+    /// again goes on from there.
+    pub(crate) fn finish_deletion(&self, deletion: Deletion, on_freed: OnFreed) -> OnyxResult<()> {
+        self.backend.finish_deletion(deletion, on_freed)
     }
 
     // ── Snapshot lifecycle (see docs/onyx-phase2-snapshots.md) ──────────────
@@ -365,14 +407,6 @@ impl MetaStore {
         self.backend.list_snapshots(volume)
     }
 
-    /// Drop a named snapshot. Returns the PBAs whose refcount hit zero as a
-    /// result — the caller MUST retire (not direct-free) these via the
-    /// `PbaLifecycle` retire path so `GcRunner` Gate 1/2 reclaims them (same
-    /// contract as lineage-GC-surfaced freed PBAs).
-    pub fn delete_snapshot(&self, vol_id: &VolumeId, snap_name: &str) -> OnyxResult<Vec<Pba>> {
-        self.backend.delete_snapshot(vol_id, snap_name)
-    }
-
     /// Clone a snapshot into a new writable volume `new_name`. The clone shares
     /// the snapshot's L2P pages copy-on-write; the source volume is untouched.
     /// Returns the new volume's config.
@@ -390,7 +424,8 @@ impl MetaStore {
     /// Restore `vol_id` in place to a named snapshot (destructive rollback).
     /// Replays the snapshot→current diff through metadb's atomic remap path;
     /// the caller MUST have quiesced the volume (stopped, buffer drained,
-    /// metadb synced) first. Diverged PBAs are reclaimed by the lineage path.
+    /// metadb synced) first. Diverged PBAs come
+    /// out of the freed-extent drains.
     pub fn restore_snapshot(
         &self,
         vol_id: &VolumeId,
@@ -752,11 +787,37 @@ impl MetaStore {
         self.backend.multi_dedup_entries_are_live(entries)
     }
 
+    /// Mappings of `count` LBAs from `start` on whose write skipped dedup, in
+    /// LBA order.
     pub fn scan_dedup_skipped(
         &self,
-        limit: usize,
-    ) -> OnyxResult<Vec<(String, Lba, BlockmapValue)>> {
-        self.backend.scan_dedup_skipped(limit)
+        vol_id: &VolumeId,
+        start: Lba,
+        count: u64,
+    ) -> OnyxResult<Vec<(Lba, BlockmapValue)>> {
+        self.backend.scan_dedup_skipped(vol_id, start, count)
+    }
+
+    pub(crate) fn dedup_lap_steps(&self) -> usize {
+        self.backend.dedup_lap_steps()
+    }
+
+    /// One step of a background lap over the dedup index.
+    pub(crate) fn visit_dedup_lap_step(
+        &self,
+        step: usize,
+        visit: impl FnMut(ContentHash, DedupEntry),
+    ) -> OnyxResult<()> {
+        self.backend.visit_dedup_lap_step(step, visit)
+    }
+
+    /// Delete the entries that still have the given value, in one commit.
+    /// Returns which ones were deleted.
+    pub(crate) fn delete_dedup_entries_if_match(
+        &self,
+        entries: &[(ContentHash, BlockmapValue)],
+    ) -> OnyxResult<Vec<bool>> {
+        self.backend.delete_dedup_entries_if_match(entries)
     }
 
     pub fn update_blockmap_flags(
@@ -858,15 +919,25 @@ impl MetaStore {
     /// reused pool those blocks are absent from the blockmap, so
     /// `rebuild_from_metadata` treated a still-referenced PBA as a free gap → the
     /// next allocation reused a live block → foreground CRC. The dedup-union fix
-    /// had been applied to `MetadbBackend::iter_allocated_blocks`, but rebuild
+    /// had been applied to the backend's version of this scan, but rebuild
     /// reaches the free-list through THIS wrapper, so the fix never ran on the
     /// live path (root-caused 2026-07-02).
+    pub(crate) fn for_each_allocated_block(
+        &self,
+        threads: usize,
+        mark: impl Fn(Pba) + Sync,
+    ) -> OnyxResult<()> {
+        self.backend.for_each_allocated_block(threads, mark)
+    }
+
+    /// [`Self::for_each_allocated_block`] as a sorted list. Tests and small
+    /// stores only: 8 B per block in use.
     pub fn iter_allocated_blocks(&self) -> OnyxResult<Vec<Pba>> {
-        Ok(self
-            .backend
-            .iter_allocated_blocks()?
-            .into_iter()
-            .map(|(pba, _)| pba)
-            .collect())
+        let blocks = parking_lot::Mutex::new(Vec::new());
+        self.for_each_allocated_block(1, |pba| blocks.lock().push(pba))?;
+        let mut blocks = blocks.into_inner();
+        blocks.sort_unstable();
+        blocks.dedup();
+        Ok(blocks)
     }
 }

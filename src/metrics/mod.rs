@@ -1222,6 +1222,8 @@ pub struct EngineMetrics {
     pub dedup_orphan_demoted: AtomicU64,
     pub dedup_orphan_retired: AtomicU64,
     pub dedup_orphan_skipped_hot: AtomicU64,
+    /// Completed count + delete lap pairs of the exact orphan release.
+    pub dedup_orphan_laps: AtomicU64,
     /// Stale (hash-mismatch) scrub entries whose now-rc==0 PBA was retired for
     /// reclaim (previously leaked — the decref's freed PBA was dropped).
     pub dedup_scrub_retired: AtomicU64,

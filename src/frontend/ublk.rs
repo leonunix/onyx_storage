@@ -609,7 +609,7 @@ impl IoWorkerContext {
 
     fn handle_discard(&self, offset_bytes: u64, io_bytes: u64) -> i32 {
         let start_lba = Lba(offset_bytes / self.block_size);
-        let lba_count = (io_bytes / self.block_size) as u32;
+        let lba_count = io_bytes / self.block_size;
         if lba_count == 0 {
             return 0;
         }

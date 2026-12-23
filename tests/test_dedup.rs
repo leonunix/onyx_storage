@@ -513,11 +513,8 @@ fn scan_dedup_skipped() {
     store.put_mapping(&vol_id, Lba(1), &val_normal).unwrap();
 
     // Scan should find only the skipped one
-    let results = store.scan_dedup_skipped(100).unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].0, "test-vol");
-    assert_eq!(results[0].1, Lba(0));
-    assert_eq!(results[0].2.flags & FLAG_DEDUP_SKIPPED, FLAG_DEDUP_SKIPPED);
+    let results = store.scan_dedup_skipped(&vol_id, Lba(0), 100).unwrap();
+    assert_eq!(results, vec![(Lba(0), val_skipped)]);
 }
 
 #[test]
@@ -561,7 +558,10 @@ fn update_blockmap_flags_clears_dedup_skipped() {
     assert_eq!(loaded.flags, 0);
 
     // Scan should now find nothing
-    assert!(store.scan_dedup_skipped(100).unwrap().is_empty());
+    assert!(store
+        .scan_dedup_skipped(&vol_id, Lba(0), 100)
+        .unwrap()
+        .is_empty());
 }
 
 // --- DedupConfig tests ---

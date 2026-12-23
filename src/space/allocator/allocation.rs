@@ -1377,16 +1377,14 @@ impl SpaceAllocator {
         // hit usually consumes the whole budget on its own, so the walk normally
         // exits on `budget` after zero iterations.
         //
-        // Width-biased, the same walk runs over `by_size` descending instead, and
+        // Width-biased, the same walk goes from wide to narrow instead, and
         // it skips the run already planned rather than starting past an address.
         let mut examined = 0usize;
         let ascending = (!width_biased)
             .then(|| {
                 pools
                     .stripe_reserve
-                    .by_addr()
-                    .range(Extent::single(Pba(first.start.0 + 1))..)
-                    .copied()
+                    .runs_from(Pba(first.start.0 + 1))
             })
             .into_iter()
             .flatten();

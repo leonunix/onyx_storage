@@ -32,6 +32,8 @@ pub struct OnyxVolume {
     alive: VolumeAliveFlag,
     /// Cached per-volume lifecycle lock — avoids global Mutex<HashMap> lookup on every IO.
     vol_lock: Arc<RwLock<()>>,
+    /// See [`VolumeLifecycleManager::write_gate`](crate::lifecycle::VolumeLifecycleManager::write_gate).
+    write_gate: Arc<RwLock<()>>,
     metrics: Arc<EngineMetrics>,
     vol_metrics: Arc<VolumeMetrics>,
 }
@@ -209,6 +211,7 @@ impl OnyxVolume {
         zone_manager: Arc<ZoneManager>,
         alive: VolumeAliveFlag,
         vol_lock: Arc<RwLock<()>>,
+        write_gate: Arc<RwLock<()>>,
         metrics: Arc<EngineMetrics>,
     ) -> Self {
         let vol_metrics = metrics.get_volume_metrics(&vol_id);
@@ -220,6 +223,7 @@ impl OnyxVolume {
             zone_manager,
             alive,
             vol_lock,
+            write_gate,
             metrics,
             vol_metrics,
         }
@@ -275,7 +279,7 @@ impl OnyxVolume {
             return Ok(());
         }
 
-        let lba_count = (end_lba.0 - start_lba.0) as u32;
+        let lba_count = end_lba.0 - start_lba.0;
         self.zone_manager
             .submit_discard(&self.vol_id, start_lba, lba_count)?;
 
@@ -284,7 +288,7 @@ impl OnyxVolume {
             .fetch_add(1, Ordering::Relaxed);
         self.metrics
             .volume_discard_lbas
-            .fetch_add(lba_count as u64, Ordering::Relaxed);
+            .fetch_add(lba_count, Ordering::Relaxed);
 
         Ok(())
     }
@@ -314,6 +318,7 @@ impl OnyxVolume {
             return Ok(());
         }
 
+        let _entering = self.write_gate.read().unwrap();
         let _guard = self.vol_lock.read().unwrap();
         let result = self.write_locked(offset_bytes, data);
         crate::diagnostic_metrics! {
@@ -363,6 +368,7 @@ impl OnyxVolume {
             )));
         }
 
+        let _entering = self.write_gate.read().unwrap();
         self.check_alive()?;
         let zone_started = VolumeMetricInstant::now();
         let tickets = self.zone_manager.submit_write_deferred(

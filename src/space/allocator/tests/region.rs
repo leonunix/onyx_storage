@@ -42,13 +42,13 @@ fn layout_of(allocator: &SpaceAllocator) -> RegionLayout {
 /// Free runs a region currently holds, across all three policy classes.
 fn region_runs(allocator: &SpaceAllocator, idx: usize) -> Vec<Extent> {
     let pools = allocator.test_region_pools(idx);
-    let mut runs: Vec<Extent> = pools.general.by_addr().iter().copied().collect();
-    runs.extend(pools.stripe_reserve.by_addr().iter().copied());
+    let mut runs: Vec<Extent> = pools.general.runs().collect();
+    runs.extend(pools.stripe_reserve.runs());
     runs.extend(
         pools
             .quarantines
             .values()
-            .flat_map(|target| target.free_parts.by_addr().iter().copied()),
+            .flat_map(|target| target.free_parts.runs()),
     );
     runs.sort_unstable_by_key(|extent| extent.start.0);
     runs

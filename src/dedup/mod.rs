@@ -1,6 +1,7 @@
 pub mod candidate;
 pub mod cold_tail;
 pub mod config;
+mod orphans;
 pub mod scanner;
 pub mod verify;
 

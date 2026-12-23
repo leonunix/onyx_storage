@@ -560,56 +560,30 @@ impl SpaceAllocator {
     /// all occupied PBAs, not just the starting block.
     /// PBAs below RESERVED_BLOCKS are excluded (reserved for superblock/HA).
     pub fn rebuild_from_metadata(&self, meta: &MetaStore) -> OnyxResult<()> {
-        // Collect all allocated PBAs into a sorted vec, filtering out reserved region
-        let mut allocated: Vec<u64> = meta
-            .iter_allocated_blocks()?
-            .into_iter()
-            .map(|pba| pba.0)
-            .filter(|&pba| pba >= RESERVED_BLOCKS)
-            .collect();
-        allocated.sort_unstable();
-
-        // Build free extents from gaps (starting at RESERVED_BLOCKS)
-        let mut free = BTreeSet::new();
-        let mut pos: u64 = RESERVED_BLOCKS;
-
-        for &alloc_pba in &allocated {
-            if alloc_pba > pos {
-                let gap = alloc_pba - pos;
-                // Split into u32-sized extents if needed
-                let mut start = pos;
-                let mut remaining = gap;
-                while remaining > 0 {
-                    let count = remaining.min(u32::MAX as u64) as u32;
-                    free.insert(Extent::new(Pba(start), count));
-                    start += count as u64;
-                    remaining -= count as u64;
-                }
+        let started = std::time::Instant::now();
+        let total_blocks = self.total_blocks.load(Ordering::Relaxed);
+        let in_use = BlockBitmap::new(total_blocks);
+        let beyond_device = AtomicU64::new(0);
+        meta.for_each_allocated_block(REBUILD_THREADS, |pba| {
+            // The reserved blocks are outside the pool in any case.
+            if pba.0 >= RESERVED_BLOCKS && !in_use.mark(pba) {
+                beyond_device.fetch_add(1, Ordering::Relaxed);
             }
-            pos = alloc_pba + 1;
+        })?;
+        let beyond_device = beyond_device.into_inner();
+        if beyond_device > 0 {
+            tracing::error!(
+                beyond_device,
+                total = total_blocks,
+                "metadata references blocks beyond the end of the data device"
+            );
         }
+        let scanned = started.elapsed();
 
-        // Trailing free space
-        if pos < self.total_blocks.load(Ordering::Relaxed) {
-            let gap = self.total_blocks.load(Ordering::Relaxed) - pos;
-            let mut start = pos;
-            let mut remaining = gap;
-            while remaining > 0 {
-                let count = remaining.min(u32::MAX as u64) as u32;
-                free.insert(Extent::new(Pba(start), count));
-                start += count as u64;
-                remaining -= count as u64;
-            }
-        }
+        let alloc_count = in_use.marked_count();
+        let free_count = total_blocks.saturating_sub(RESERVED_BLOCKS) - alloc_count;
 
-        let usable_blocks = self
-            .total_blocks
-            .load(Ordering::Relaxed)
-            .saturating_sub(RESERVED_BLOCKS);
-        let alloc_count = allocated.len() as u64;
-        let free_count = usable_blocks - alloc_count;
-
-        self.replace_general_regionwise(&free);
+        self.replace_free_space(&in_use);
         for idx in 0..self.retired.count() {
             let mut shard = self.lock_retired_shard(RetiredLockSite::Setup, idx);
             shard.set.clear();
@@ -620,8 +594,8 @@ impl SpaceAllocator {
         if let Some(tracker) = &self.alloc_tracker {
             let mut tracker = tracker.lock().unwrap();
             tracker.clear();
-            for &pba in &allocated {
-                tracker.insert(Pba(pba));
+            for (start, end) in in_use.runs(0, total_blocks, true) {
+                tracker.extend((start..end).map(Pba));
             }
         }
         self.allocated_blocks.store(alloc_count, Ordering::Relaxed);
@@ -633,41 +607,45 @@ impl SpaceAllocator {
             free = free_count,
             extents = self.pool_extent_count(),
             regions = self.regions.count(),
+            scan_ms = scanned.as_millis() as u64,
+            total_ms = started.elapsed().as_millis() as u64,
             "space allocator rebuilt from metadata"
         );
 
         Ok(())
     }
 
-    /// Reset every region to hold exactly the free runs in `free`, clipped to the
-    /// region that owns each piece. Regions are visited ascending and locked ONE
-    /// AT A TIME: this is the startup/rebuild path, and `free` can hold tens of
-    /// millions of extents, so holding all region locks across it would be a
-    /// long global stall for no benefit (no allocator client is running yet).
-    pub(super) fn replace_general_regionwise(&self, free: &BTreeSet<Extent>) {
+    /// Reset every region to hold exactly the blocks of its range that `in_use`
+    /// does not mark. Startup path: no allocator client is running yet, so each
+    /// region is simply filled under its own lock, many regions at a time.
+    pub(super) fn replace_free_space(&self, in_use: &BlockBitmap) {
         let layout = self.regions.layout();
-        let mut runs = free.iter().peekable();
-        for idx in 0..layout.count {
+        let total_blocks = self.total_blocks.load(Ordering::Relaxed);
+        let next = AtomicUsize::new(0);
+        let fill_regions = || loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= layout.count {
+                return;
+            }
             let mut guard = self.lock_region(FreeLockSite::Setup, idx);
             let pools = guard.region_mut(idx);
-            pools.replace_general(BTreeSet::new());
-            let end = layout.end(idx);
-            while let Some(&&run) = runs.peek() {
-                if run.start.0 >= end {
-                    break;
-                }
-                if let Some(part) = layout.clip(idx, run) {
-                    pools.insert_classified(part);
-                }
-                if run.end_pba().0 <= end {
-                    runs.next();
-                } else {
-                    // Straddles the boundary — the remainder belongs to the next
-                    // region, so leave it in place for the next iteration.
-                    break;
+            pools.clear();
+            let start = layout.start(idx).max(RESERVED_BLOCKS);
+            let end = layout.end(idx).min(total_blocks);
+            for (mut start, end) in in_use.runs(start, end, false) {
+                while start < end {
+                    let count = (end - start).min(u32::MAX as u64) as u32;
+                    pools.insert_classified(Extent::new(Pba(start), count));
+                    start += count as u64;
                 }
             }
-        }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..REBUILD_THREADS.min(layout.count) {
+                scope.spawn(fill_regions);
+            }
+            fill_regions();
+        });
     }
 
     /// Free extents across all regions (general + reserve). One region lock at a

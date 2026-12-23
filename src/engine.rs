@@ -17,7 +17,7 @@ use crate::io::read_pool::ReadPool;
 use crate::io::superblock::{self, HeartbeatWriter};
 use crate::io::uring::IoUringSession;
 use crate::lifecycle::VolumeLifecycleManager;
-use crate::meta::store::{MetaStore, SnapshotInfo};
+use crate::meta::store::{MetaStore, RemapCleanup, SnapshotInfo};
 use crate::metrics::{
     ChunkletLockContentionSnapshot, EngineMetrics, EngineMetricsSnapshot, EngineStatusSnapshot,
 };
@@ -26,10 +26,12 @@ use crate::types::{CompressionAlgo, Pba, VolumeConfig, VolumeId};
 use crate::volume::OnyxVolume;
 use crate::zone::manager::ZoneManager;
 
+mod deletions;
 mod durability;
 mod lineage;
 
 use durability::DurabilityWatermarkHandle;
+use deletions::Deletions;
 use lineage::LineageFreedPbaDrainHandle;
 
 /// TTL for the per-volume usage cache. Usage is cold capacity data derived from
@@ -107,6 +109,7 @@ pub struct OnyxEngine {
     /// allocator's free list. Started in full mode, `None` in
     /// meta-only mode (no allocator to feed).
     lineage_drain: Mutex<Option<LineageFreedPbaDrainHandle>>,
+    deletions: Deletions,
     #[allow(dead_code)]
     read_pool: Option<Arc<ReadPool>>,
     zone_manager: Option<Arc<ZoneManager>>,
@@ -1201,7 +1204,12 @@ impl OnyxEngine {
         let scanner_heat = config.gc.heat_enabled.then(|| heat.clone());
         // Stage-5 per-PBA orphan-reclaim bitmap (None unless per-PBA mode on):
         // GC fills it on the heat sweep, the dedup scanner reads it.
-        let ref_bitmap = build_ref_bitmap(&config.gc, &config.dedup, &allocator);
+        let ref_bitmap = build_ref_bitmap(
+            &config.gc,
+            &config.dedup,
+            &allocator,
+            meta.rc_authoritative_reclaim(),
+        );
 
         // 9. Dedup scanner (after flusher; re-processes skipped blocks)
         let dedup_scanner = if config.dedup.enabled {
@@ -1282,6 +1290,8 @@ impl OnyxEngine {
             config.meta.flush_dirty_pages_threshold,
             config.meta.checkpoint_ring_fill_pct,
         );
+        let deletions = Deletions::new(&meta, Some(&pba_lifecycle));
+        deletions.resume();
         let lineage_drain = LineageFreedPbaDrainHandle::start(
             meta.clone(),
             pba_lifecycle.clone(),
@@ -1305,6 +1315,7 @@ impl OnyxEngine {
             heartbeat_writer: Mutex::new(heartbeat_writer),
             durability_watermark: Mutex::new(Some(watermark)),
             lineage_drain: Mutex::new(Some(lineage_drain)),
+            deletions,
             read_pool,
             zone_manager: Some(zone_manager),
             live_handles: Mutex::new(Vec::new()),
@@ -1347,6 +1358,7 @@ impl OnyxEngine {
 
         tracing::info!("onyx engine opened (meta-only mode)");
 
+        let deletions = Deletions::new(&meta, None);
         Ok(Self {
             meta,
             io_engine: None,
@@ -1361,6 +1373,7 @@ impl OnyxEngine {
             heartbeat_writer: Mutex::new(None),
             durability_watermark: Mutex::new(None),
             lineage_drain: Mutex::new(None),
+            deletions,
             read_pool: None,
             zone_manager: None,
             live_handles: Mutex::new(Vec::new()),
@@ -1407,90 +1420,52 @@ impl OnyxEngine {
         })
     }
 
-    /// Delete a volume, purge its buffer entries, and free its physical blocks.
+    /// Delete a volume with its snapshots, returning the number of blocks freed.
     ///
-    /// Steps:
-    /// 1. Take the per-volume lifecycle write lock.
-    /// 2. Purge pending buffer entries.
-    /// 3. Delete metadata (volume config + blockmap + refcounts) atomically.
-    /// 4. Return freed PBAs to the in-memory SpaceAllocator.
-    /// 5. Wait for old-generation flusher work to retire, then clean orphaned refcounts.
-    /// 6. Invalidate existing handles after delete succeeds.
+    /// Under the volume's lifecycle write lock it only disappears: buffered
+    /// writes are purged, the name is given up and handles stop working. What it
+    /// holds is given up after that, which on a large volume takes long enough
+    /// to matter to the flusher lanes that take this lock. If the engine stops
+    /// meanwhile, the next start goes on.
     pub fn delete_volume(&self, name: &str) -> OnyxResult<usize> {
-        let deleted = self
-            .lifecycle
-            .with_write_lock(name, || -> OnyxResult<Option<(usize, u64)>> {
+        let begun = self.lifecycle.with_write_lock(name, || {
             let vol_id = VolumeId(name.to_string());
             let Some(volume) = self.meta.get_volume(&vol_id)? else {
                 tracing::info!(name, "delete_volume: volume not found, nothing to do");
                 return Ok(None);
             };
-            let deleted_generation = volume.created_at;
-
+            // Before the purge: a refused deletion must not cost a write.
+            self.meta.refuse_if_cloned(&vol_id)?;
             if let Some(pool) = &self.buffer_pool {
                 pool.purge_volume(name)?;
             }
-
-            let cleanups = self.meta.delete_volume(&vol_id)?;
-            let freed_blocks: usize = cleanups
-                .iter()
-                .filter(|cleanup| cleanup.pba_freed)
-                .map(|cleanup| cleanup.blocks as usize)
-                .sum();
-
-            let pba_lifecycle = self
-                .flusher
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|flusher| flusher.pba_lifecycle());
-            if let Some(pba_lifecycle) = pba_lifecycle {
-                BufferFlusher::cleanup_dead_pbas_batch(&pba_lifecycle, &cleanups, "volume_delete");
-            } else if cleanups.iter().any(|cleanup| cleanup.pba_freed) {
-                tracing::warn!(
-                    name,
-                    cleanup_count = cleanups.len(),
-                    "delete_volume: meta-only mode cannot return freed PBAs to allocator; dedup_index is left to verified repair/scrub"
-                );
-            }
-
+            let deletion = self.meta.begin_delete_volume(&vol_id)?;
             self.invalidate_live_handles(name);
             self.metrics.remove_volume_metrics(name);
             self.usage_cache.remove(name);
             self.metrics
                 .volume_delete_ops
                 .fetch_add(1, Ordering::Relaxed);
-
-            tracing::info!(
-                name,
-                generation = deleted_generation,
-                freed_extents = cleanups.iter().filter(|cleanup| cleanup.pba_freed).count(),
-                freed_blocks,
-                "volume deleted"
-            );
-            Ok(Some((freed_blocks, deleted_generation)))
+            Ok::<_, OnyxError>(deletion.map(|deletion| (deletion, volume.created_at)))
         })?;
-
-        let Some((freed_blocks, deleted_generation)) = deleted else {
+        let Some((deletion, generation)) = begun else {
             return Ok(0);
         };
 
         if let Some(flusher) = self.flusher.lock().unwrap().as_ref() {
             let timeout = std::time::Duration::from_secs(60);
-            if !flusher.wait_volume_generation_idle(name, deleted_generation, timeout) {
+            if !flusher.wait_volume_generation_idle(name, generation, timeout) {
                 tracing::warn!(
                     name,
-                    generation = deleted_generation,
+                    generation,
                     timeout_secs = timeout.as_secs(),
                     "timed out waiting for old-generation flusher work to retire"
                 );
             }
         }
 
-        // Rc-neutral path: lineage GC + FreePbas drive PBA retirement; the
-        // per-write refcount cleanup loop that used to fire here is
-        // gone. Any rc that survived `delete_volume` will be retired by
-        // the next Lineage GC pass.
+        let freed_blocks = self.deletions.finish(deletion)?;
+        tracing::info!(name, generation, freed_blocks, "volume deleted");
         Ok(freed_blocks)
     }
 
@@ -1501,9 +1476,14 @@ impl OnyxEngine {
 
     // ── Snapshot lifecycle (see docs/onyx-phase2-snapshots.md) ──────────────
 
-    /// Take a named point-in-time snapshot of `volume`. O(1) in metadb: the COW
-    /// L2P roots are ref-counted, no data is copied.
+    /// Take a named point-in-time snapshot of `volume`: every write that has
+    /// returned is in it. O(1) in metadb: the COW L2P roots are ref-counted, no
+    /// data is copied. New writes to the volume wait while the write buffer
+    /// works off what it holds.
     pub fn create_snapshot(&self, volume: &str, snap_name: &str) -> OnyxResult<SnapshotInfo> {
+        let gate = self.lifecycle.write_gate(volume);
+        let _no_new_writes = gate.write().unwrap();
+        self.wait_buffer_applied()?;
         self.lifecycle.with_write_lock(volume, || {
             let created_at = self.next_volume_generation();
             let info =
@@ -1520,6 +1500,31 @@ impl OnyxEngine {
             );
             Ok(info)
         })
+    }
+
+    /// Wait until metadb has everything the write buffer holds now.
+    fn wait_buffer_applied(&self) -> OnyxResult<()> {
+        const STALLED: std::time::Duration = std::time::Duration::from_secs(60);
+        let Some(pool) = &self.buffer_pool else {
+            return Ok(());
+        };
+        let last = pool.next_sequence().saturating_sub(1);
+        let mut applied = pool.applied_frontier();
+        let mut progressed = std::time::Instant::now();
+        while applied < last {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let now = pool.applied_frontier();
+            if now > applied {
+                progressed = std::time::Instant::now();
+            } else if progressed.elapsed() > STALLED {
+                return Err(OnyxError::Config(format!(
+                    "the write buffer has made no progress for {} s",
+                    STALLED.as_secs()
+                )));
+            }
+            applied = now;
+        }
+        Ok(())
     }
 
     /// List snapshots, optionally filtered to one volume.
@@ -1608,20 +1613,21 @@ impl OnyxEngine {
         })
     }
 
-    /// Drop a named snapshot and retire the PBAs its drop freed (rc hit zero).
-    /// Returns the number of freed physical blocks. The freed PBAs are RETIRED
-    /// (not direct-freed) so `GcRunner` Gate 1/2 reclaims them — same contract
-    /// as lineage-GC-surfaced PBAs (avoids the premature-free CRC).
+    /// Delete a snapshot, returning the number of blocks freed: those that only
+    /// it still held. As with a volume, only the name goes under the volume's
+    /// lock, which its reads and writes take too.
     pub fn delete_snapshot(&self, volume: &str, snap_name: &str) -> OnyxResult<usize> {
-        let freed = self.lifecycle.with_write_lock(volume, || {
+        let begun = self.lifecycle.with_write_lock(volume, || {
             self.meta
-                .delete_snapshot(&VolumeId(volume.to_string()), snap_name)
+                .begin_delete_snapshot(&VolumeId(volume.to_string()), snap_name)
         })?;
-        let freed_blocks = freed.len();
-        self.retire_freed_pbas(freed, "snapshot_drop_surfaced");
+        let Some(deletion) = begun else {
+            return Ok(0);
+        };
         self.metrics
             .snapshot_delete_ops
             .fetch_add(1, Ordering::Relaxed);
+        let freed_blocks = self.deletions.finish(deletion)?;
         tracing::info!(
             volume,
             snapshot = snap_name,
@@ -1640,7 +1646,8 @@ impl OnyxEngine {
         snap_name: &str,
         new_name: &str,
     ) -> OnyxResult<VolumeConfig> {
-        self.lifecycle.with_write_lock(new_name, || {
+        // The source must stay; the new name appears at once and needs no lock.
+        self.lifecycle.with_read_lock(volume, || {
             let created_at = self.next_volume_generation();
             let cfg = self.meta.clone_snapshot(
                 &VolumeId(volume.to_string()),
@@ -1663,9 +1670,9 @@ impl OnyxEngine {
 
     /// Restore a volume in place to a named snapshot (destructive rollback):
     /// every write made since the snapshot is discarded. Backed by metadb's
-    /// atomic `restore_volume_to_snapshot` (snapshot→current diff replayed
-    /// through the remap path); the diverged PBAs are reclaimed by the usual
-    /// lineage path.
+    /// `restore_volume_to_snapshot` (snapshot→current diff replayed through the
+    /// remap path), which can be run again if it is cut short; the diverged PBAs
+    /// are retired by the drain thread.
     ///
     /// The volume must be **stopped** (no live IO handle) — restore rewrites the
     /// L2P out from under any reader. The engine quiesces residual buffered
@@ -1732,32 +1739,6 @@ impl OnyxEngine {
         })
     }
 
-    /// Retire PBAs surfaced as freed by a snapshot drop. These are one-shot
-    /// (a snapshot drops once, unlike lineage GC's re-surfacing), so they go
-    /// straight through the lock-amortized batch retire — the same path
-    /// `delete_volume`'s freed PBAs take via `cleanup_dead_pbas_batch`.
-    fn retire_freed_pbas(&self, pbas: Vec<Pba>, reason: &'static str) {
-        if pbas.is_empty() {
-            return;
-        }
-        let pba_lifecycle = self
-            .flusher
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|flusher| flusher.pba_lifecycle());
-        let Some(pba_lifecycle) = pba_lifecycle else {
-            tracing::warn!(
-                count = pbas.len(),
-                reason,
-                "cannot retire snapshot-freed PBAs in meta-only mode; left for next GC pass"
-            );
-            return;
-        };
-        let extents = crate::meta::backend::coalesce_free_pbas_to_extents(&pbas);
-        pba_lifecycle.retire_committed_batch(reason, &extents);
-    }
-
     /// Open a volume for IO. Requires full engine mode.
     pub fn open_volume(&self, name: &str) -> OnyxResult<OnyxVolume> {
         self.lifecycle.with_read_lock(name, || {
@@ -1778,6 +1759,7 @@ impl OnyxEngine {
             self.metrics.volume_open_ops.fetch_add(1, Ordering::Relaxed);
 
             let vol_lock = self.lifecycle.get_lock(name);
+            let write_gate = self.lifecycle.write_gate(name);
             Ok(OnyxVolume::new(
                 name.to_string(),
                 vol_ord,
@@ -1786,6 +1768,7 @@ impl OnyxEngine {
                 zm.clone(),
                 alive,
                 vol_lock,
+                write_gate,
                 self.metrics.clone(),
             ))
         })
@@ -1841,6 +1824,8 @@ impl OnyxEngine {
         if let Some(pool) = self.buffer_pool.as_ref() {
             pool.cancel_relocation_appends();
         }
+
+        self.deletions.stop();
 
         // Stop GC (it injects into buffer pool)
         if let Some(mut gc) = self.gc_runner.lock().unwrap().take() {
@@ -2223,7 +2208,12 @@ impl OnyxEngine {
         let heat = build_heat_map(&config.gc, &allocator);
         let scanner_heat = config.gc.heat_enabled.then(|| heat.clone());
         // Stage-5 per-PBA orphan-reclaim bitmap (None unless per-PBA mode on).
-        let ref_bitmap = build_ref_bitmap(&config.gc, &config.dedup, &allocator);
+        let ref_bitmap = build_ref_bitmap(
+            &config.gc,
+            &config.dedup,
+            &allocator,
+            meta.rc_authoritative_reclaim(),
+        );
 
         // Dedup scanner
         let dedup_scanner = if config.dedup.enabled {
@@ -2293,6 +2283,8 @@ impl OnyxEngine {
             config.meta.flush_dirty_pages_threshold,
             config.meta.checkpoint_ring_fill_pct,
         );
+        let deletions = Deletions::new(&meta, Some(&pba_lifecycle));
+        deletions.resume();
         let lineage_drain = LineageFreedPbaDrainHandle::start(
             meta.clone(),
             pba_lifecycle.clone(),
@@ -2316,6 +2308,7 @@ impl OnyxEngine {
             heartbeat_writer: Mutex::new(heartbeat_writer),
             durability_watermark: Mutex::new(Some(watermark)),
             lineage_drain: Mutex::new(Some(lineage_drain)),
+            deletions,
             read_pool,
             zone_manager: Some(zone_manager),
             live_handles: Mutex::new(Vec::new()),
@@ -2666,7 +2659,8 @@ fn build_heat_map(gc: &crate::gc::config::GcConfig, allocator: &Arc<SpaceAllocat
 }
 
 /// Build the Stage-5 per-PBA referenced bitmap, or `None` when per-PBA orphan
-/// reclaim is off. Returning `None` allocates nothing — the GC writer and dedup
+/// reclaim is off or refcounts are authoritative (then `dedup::orphans` decides
+/// from the refcounts, without a bitmap). Returning `None` allocates nothing — the GC writer and dedup
 /// reader stay on the §6 region-selector path. Only built when the heat refresh
 /// is on (the bitmap rides the heat sweep's live-L2P walk), orphan reclaim is
 /// enabled, and the per-PBA selector flag is set. Sized from device capacity ×
@@ -2675,8 +2669,11 @@ fn build_ref_bitmap(
     gc: &crate::gc::config::GcConfig,
     dedup: &crate::dedup::config::DedupConfig,
     allocator: &Arc<SpaceAllocator>,
+    rc_authoritative: bool,
 ) -> Option<RefBitmap> {
-    if !(gc.heat_enabled && dedup.orphan_reclaim_enabled && dedup.orphan_reclaim_per_pba) {
+    if rc_authoritative
+        || !(gc.heat_enabled && dedup.orphan_reclaim_enabled && dedup.orphan_reclaim_per_pba)
+    {
         return None;
     }
     let k = dedup.orphan_reclaim_clean_sweeps.clamp(1, 4) as usize;

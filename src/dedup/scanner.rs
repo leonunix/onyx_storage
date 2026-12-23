@@ -11,6 +11,7 @@ use crate::buffer::flush::BufferFlusher;
 use crate::buffer::pool::WriteBufferPool;
 use crate::compress::codec::create_compressor;
 use crate::dedup::config::DedupConfig;
+use crate::dedup::orphans::{delete_entries_and_retire, OrphanReclaim};
 use crate::dedup::{CandidateCache, ColdTailTarget};
 use crate::error::OnyxResult;
 use crate::gc::heatmap::HeatMap;
@@ -24,7 +25,7 @@ use crate::metrics::EngineMetrics;
 use crate::space::allocator::SpaceAllocator;
 use crate::space::extent::Extent;
 use crate::space::pba_lifecycle::PbaLifecycle;
-use crate::types::{Lba, VolumeId, BLOCK_SIZE};
+use crate::types::{Lba, VolumeConfig, VolumeId, BLOCK_SIZE};
 use onyx_metadb::DedupScanCursor;
 
 /// Background dedup scanner.
@@ -50,10 +51,14 @@ use onyx_metadb::DedupScanCursor;
 ///    fanned out through the engine's `ReadPool` (io_uring batched at
 ///    high queue depth) so the cycle's IO is amortised across the
 ///    drain instead of paying serial round-trips per block.
+///
+/// With authoritative refcounts, blocks only the index still holds are released
+/// by a thread of their own ([`OrphanReclaim`]): that is mandatory work, which
+/// must not wait for the optional passes above or for buffer pressure to ease.
 pub struct DedupScanner {
     running: Arc<AtomicBool>,
     config: Arc<ArcSwap<DedupConfig>>,
-    handle: Option<JoinHandle<()>>,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl DedupScanner {
@@ -114,7 +119,30 @@ impl DedupScanner {
         let config = Arc::new(ArcSwap::from_pointee(config));
         let config_clone = config.clone();
 
-        let handle = thread::Builder::new()
+        let mut handles = Vec::new();
+        if meta.rc_authoritative_reclaim() {
+            let (metrics, meta, candidate, allocator, config, running) = (
+                metrics.clone(),
+                meta.clone(),
+                candidate.clone(),
+                allocator.clone(),
+                config.clone(),
+                running.clone(),
+            );
+            handles.push(
+                thread::Builder::new()
+                    .name("dedup-orphans".into())
+                    .spawn(move || {
+                        crate::affinity::bind_current(crate::affinity::ThreadRole::Background, 0);
+                        OrphanReclaim::run(
+                            &metrics, &meta, &candidate, &allocator, &config, &running,
+                        );
+                    })
+                    .expect("failed to spawn dedup orphan release thread"),
+            );
+        }
+
+        let scanner = thread::Builder::new()
             .name("dedup-scanner".into())
             .spawn(move || {
                 crate::affinity::bind_current(crate::affinity::ThreadRole::Background, 0);
@@ -136,11 +164,12 @@ impl DedupScanner {
                 );
             })
             .expect("failed to spawn dedup scanner thread");
+        handles.push(scanner);
 
         Self {
             running,
             config,
-            handle: Some(handle),
+            handles,
         }
     }
 
@@ -167,11 +196,7 @@ impl DedupScanner {
         config: &ArcSwap<DedupConfig>,
         running: &AtomicBool,
     ) {
-        let mut last_drained_skipped_units = metrics.dedup_skipped_units.load(Ordering::Relaxed);
-        // Scan once on startup even if the in-memory skipped counter did not
-        // move. This covers scanner restarts and tests that inject skipped
-        // mappings before the scanner shares runtime metrics with the flusher.
-        let mut rescan_debt = true;
+        let mut skipped_sweep = SkippedSweep::default();
         // Per-volume lap state for cold-tail warming. The scanner walks
         // live blockmap entries in chunked passes; each lap starts at a
         // random phase and advances `cold_tail_max_per_cycle` LBAs per
@@ -204,9 +229,11 @@ impl DedupScanner {
                 continue;
             }
 
+            // Whether this cycle's rescan found as many skipped blocks as it may
+            // process: then there are more where it stopped, and they go first.
+            let mut rescan_debt = false;
             let skipped_units = metrics.dedup_skipped_units.load(Ordering::Relaxed);
-            let need_skipped_pass = rescan_debt || skipped_units != last_drained_skipped_units;
-            if need_skipped_pass {
+            if skipped_sweep.pending(skipped_units) {
                 match Self::rescan_skipped_blocks(
                     metrics,
                     meta,
@@ -214,6 +241,7 @@ impl DedupScanner {
                     lifecycle,
                     candidate,
                     pba_lifecycle,
+                    &mut skipped_sweep,
                     cfg.max_rescan_per_cycle,
                 ) {
                     Ok(stats) => {
@@ -234,25 +262,18 @@ impl DedupScanner {
                                 "dedup scanner: re-processed skipped blocks"
                             );
                         }
-                        if cfg.max_rescan_per_cycle > 0
-                            && stats.rescanned >= cfg.max_rescan_per_cycle
-                        {
-                            rescan_debt = true;
-                        } else {
-                            rescan_debt = false;
-                            last_drained_skipped_units = skipped_units;
-                        }
+                        rescan_debt = cfg.max_rescan_per_cycle > 0
+                            && stats.found >= cfg.max_rescan_per_cycle;
                     }
                     Err(e) => {
-                        rescan_debt = true;
                         metrics.dedup_rescan_errors.fetch_add(1, Ordering::Relaxed);
                         tracing::error!(error = %e, "dedup scanner: rescan failed");
                     }
                 }
             }
 
-            // Cold-tail warming runs in cycles where DEDUP_SKIPPED debt
-            // is drained. The skipped path is higher-value (it knows
+            // Cold-tail warming runs in cycles without DEDUP_SKIPPED
+            // debt. The skipped path is higher-value (it knows
             // which entries were never hashed); cold-tail is a
             // background sweep that recovers ratio for entries warmed
             // by prior runs of the engine.
@@ -350,7 +371,8 @@ impl DedupScanner {
                 }
             }
 
-            // Orphan dedup-PBA reclaim: demote dedup entries with no live L2P
+            // Orphan dedup-PBA reclaim without authoritative refcounts (with
+            // them, the `dedup-orphans` thread does it): demote dedup entries with no live L2P
             // reference, then let the GC confirm scan free them. Two selectors:
             //   • §6 region mode (default): the 1 MiB heat region is cold.
             //   • Stage-5 per-PBA mode (`orphan_reclaim_per_pba`): the per-PBA
@@ -360,7 +382,11 @@ impl DedupScanner {
             //     retire→Gate-2 free path; only the selector differs.
             // Needs the relevant structure refreshed; default-OFF via
             // `orphan_reclaim_max_per_cycle == 0` / `orphan_reclaim_enabled`.
-            if !rescan_debt && cfg.orphan_reclaim_enabled && cfg.orphan_reclaim_max_per_cycle > 0 {
+            if !rescan_debt
+                && !meta.rc_authoritative_reclaim()
+                && cfg.orphan_reclaim_enabled
+                && cfg.orphan_reclaim_max_per_cycle > 0
+            {
                 let budget = cfg.orphan_reclaim_max_per_cycle;
                 // Both modes run the SAME bounded scan + retire path
                 // (`orphan_reclaim_scan`); only the per-entry orphan predicate and
@@ -507,6 +533,7 @@ impl DedupScanner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rescan_skipped_blocks(
         metrics: &EngineMetrics,
         meta: &MetaStore,
@@ -514,18 +541,25 @@ impl DedupScanner {
         lifecycle: &VolumeLifecycleManager,
         candidate: &CandidateCache,
         pba_lifecycle: &PbaLifecycle,
+        sweep: &mut SkippedSweep,
         max_per_cycle: usize,
     ) -> OnyxResult<RescanStats> {
-        let skipped = meta.scan_dedup_skipped(max_per_cycle)?;
-        let mut stats = RescanStats::default();
+        let skipped = sweep.next_skipped(
+            meta,
+            max_per_cycle,
+            metrics.dedup_skipped_units.load(Ordering::Relaxed),
+        )?;
+        let mut stats = RescanStats {
+            found: skipped.len(),
+            ..RescanStats::default()
+        };
 
-        for (vol_id_str, lba, bv) in &skipped {
+        for (vol_id, lba, bv) in &skipped {
             if bv.is_zero() {
                 continue;
             }
-            let vol_id = VolumeId(vol_id_str.clone());
 
-            let result = lifecycle.with_read_lock(vol_id_str, || -> OnyxResult<bool> {
+            let result = lifecycle.with_read_lock(&vol_id.0, || -> OnyxResult<bool> {
                 // Same-LBA concurrent commits are arbitrated by
                 // metadb's per-LBA seq_guard CAS; no onyx-side
                 // stripe lock here. The re-check below guards the
@@ -551,7 +585,7 @@ impl DedupScanner {
                     // newer write — see the
                     // `metadb_seq0_in_l2p_remap_bypasses_guard_and_clobbers_newer_write`
                     // regression test.
-                    let Some((current, observed_seq)) = meta.get_mapping_with_seq(&vol_id, *lba)?
+                    let Some((current, observed_seq)) = meta.get_mapping_with_seq(vol_id, *lba)?
                     else {
                         return Ok(false);
                     };
@@ -594,7 +628,7 @@ impl DedupScanner {
                                 metrics
                                     .gc_defrag_dedup_hits_rejected
                                     .fetch_add(1, Ordering::Relaxed);
-                                meta.update_blockmap_flags(&vol_id, *lba, 0)?;
+                                meta.update_blockmap_flags(vol_id, *lba, 0)?;
                                 stats.misses += 1;
                                 return Ok(true);
                             };
@@ -607,7 +641,7 @@ impl DedupScanner {
                             // tx.commit can take >100 us during which a
                             // newer commit may land.
                             let decremented =
-                                meta.atomic_dedup_hit(&vol_id, *lba, &new_bv, &hash, observed_seq)?;
+                                meta.atomic_dedup_hit(vol_id, *lba, &new_bv, &hash, observed_seq)?;
                             if let Some(cleanup) = decremented {
                                 BufferFlusher::cleanup_dead_pba_post_commit(
                                     pba_lifecycle,
@@ -639,7 +673,7 @@ impl DedupScanner {
                                     },
                                 );
                             }
-                            meta.update_blockmap_flags(&vol_id, *lba, 0)?;
+                            meta.update_blockmap_flags(vol_id, *lba, 0)?;
                             stats.misses += 1;
                         }
                     }
@@ -1213,32 +1247,11 @@ impl DedupScanner {
         hash: &ContentHash,
         mapping: &BlockmapValue,
     ) -> OnyxResult<DemoteOutcome> {
-        let pba = mapping.pba;
-        candidate.remove_by_pba(pba);
-        let deleted = meta.delete_dedup_index_if_matches(hash, mapping)?;
-        if !deleted {
-            return Ok(DemoteOutcome {
-                deleted: false,
-                retired: false,
-            });
-        }
-        let mut retired = false;
-        if meta.get_refcount(pba)? == 0 && !allocator.is_retired(pba) {
-            match allocator.retire_one(pba) {
-                Ok(newly) => retired = newly > 0,
-                Err(e) => {
-                    tracing::warn!(
-                        pba = pba.0,
-                        error = %e,
-                        trail = crate::space::free_trace::describe_pba(pba).as_deref().unwrap_or("-"),
-                        "orphan dedup reclaim: retire_one failed"
-                    );
-                }
-            }
-        }
+        let (deleted, retired_blocks) =
+            delete_entries_and_retire(meta, candidate, allocator, &[(*hash, *mapping)])?;
         Ok(DemoteOutcome {
-            deleted: true,
-            retired,
+            deleted: deleted[0],
+            retired: retired_blocks > 0,
         })
     }
 
@@ -1301,8 +1314,8 @@ impl DedupScanner {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
         }
     }
 }
@@ -1313,8 +1326,97 @@ impl Drop for DedupScanner {
     }
 }
 
+/// LBAs read at a time while looking for skipped mappings.
+const SKIPPED_SCAN_CHUNK: u64 = 65_536;
+/// LBAs a cycle looks at, at least...
+const SKIPPED_SCAN_MIN_PER_CYCLE: u64 = 1 << 20;
+/// ...and enough to cover all volumes in this many cycles (a day at the default
+/// 30 s).
+const SKIPPED_SCAN_LAP_CYCLES: u64 = 2880;
+
+/// Progress of the walk that looks for DEDUP_SKIPPED mappings.
+///
+/// Nothing records where they are, so finding them takes a full lap over the
+/// volumes, a bounded piece per cycle. The walk rests once a lap has started
+/// after the last skipped write and finished.
+#[derive(Default)]
+struct SkippedSweep {
+    /// Volume and LBA to continue at; `None` between laps.
+    at: Option<(VolumeId, Lba)>,
+    /// `dedup_skipped_units` when the current (or last) lap started. `None`
+    /// before the first: flags left by an earlier run count as work.
+    units_at_start: Option<u64>,
+}
+
+impl SkippedSweep {
+    fn pending(&self, skipped_units: u64) -> bool {
+        self.at.is_some() || self.units_at_start != Some(skipped_units)
+    }
+
+    /// Walk on until `limit` skipped mappings are found or the cycle's share of
+    /// LBAs has been looked at.
+    fn next_skipped(
+        &mut self,
+        meta: &MetaStore,
+        limit: usize,
+        skipped_units: u64,
+    ) -> OnyxResult<Vec<(VolumeId, Lba, BlockmapValue)>> {
+        let volumes = meta.list_volumes()?; // ascending by id
+        let lbas = |vol: &VolumeConfig| vol.size_bytes / u64::from(vol.block_size.max(1));
+        let total: u64 = volumes.iter().map(lbas).sum();
+        let mut budget = SKIPPED_SCAN_MIN_PER_CYCLE.max(total / SKIPPED_SCAN_LAP_CYCLES);
+        let mut found = Vec::new();
+        if limit == 0 {
+            return Ok(found);
+        }
+        let (from_vol, mut from_lba) = match self.at.take() {
+            Some((vol, lba)) => (vol.0, lba.0),
+            None => {
+                self.units_at_start = Some(skipped_units);
+                (String::new(), 0)
+            }
+        };
+        for vol in volumes.iter().filter(|vol| vol.id.0 >= from_vol) {
+            if vol.id.0 > from_vol {
+                from_lba = 0;
+            }
+            while from_lba < lbas(vol) {
+                if budget == 0 || found.len() >= limit {
+                    self.at = Some((vol.id.clone(), Lba(from_lba)));
+                    return Ok(found);
+                }
+                let count = SKIPPED_SCAN_CHUNK.min(lbas(vol) - from_lba);
+                let chunk = match meta.scan_dedup_skipped(&vol.id, Lba(from_lba), count) {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
+                        // Go on behind this piece next cycle rather than fail on
+                        // it again.
+                        self.at = Some((vol.id.clone(), Lba(from_lba + count)));
+                        return Err(e);
+                    }
+                };
+                budget = budget.saturating_sub(count);
+                from_lba += count;
+                let room = limit - found.len();
+                if let Some((lba, _)) = chunk.get(room) {
+                    from_lba = lba.0;
+                }
+                found.extend(
+                    chunk
+                        .into_iter()
+                        .take(room)
+                        .map(|(lba, value)| (vol.id.clone(), lba, value)),
+                );
+            }
+        }
+        Ok(found)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct RescanStats {
+    /// Skipped mappings found, whether or not they could be processed.
+    found: usize,
     rescanned: usize,
     hits: usize,
     misses: usize,
@@ -1481,4 +1583,67 @@ fn same_physical_mapping(a: &BlockmapValue, b: &BlockmapValue) -> bool {
         && a.offset_in_unit == b.offset_in_unit
         && a.compression == b.compression
         && a.crc32 == b.crc32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MetaConfig;
+    use crate::types::CompressionAlgo;
+
+    #[test]
+    fn skipped_sweep_finds_every_flagged_mapping_once_per_lap() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = MetaStore::open(&MetaConfig {
+            path: Some(dir.path().to_path_buf()),
+            dedup_cuckoo_buckets: 10_000,
+            ..MetaConfig::default()
+        })
+        .unwrap();
+        // 3 M LBAs in all: three cycles' worth.
+        for (id, lbas) in [("a", 10u64), ("b", 3_000_000), ("c", 100)] {
+            meta.put_volume(&VolumeConfig {
+                id: VolumeId(id.into()),
+                size_bytes: lbas * u64::from(BLOCK_SIZE),
+                block_size: BLOCK_SIZE,
+                compression: CompressionAlgo::None,
+                created_at: 0,
+                zone_count: 1,
+            })
+            .unwrap();
+        }
+        let flagged = [("a", 9), ("b", 0), ("b", 1), ("b", 70_000), ("b", 2_999_999), ("c", 0)];
+        for (n, (vol, lba)) in flagged.into_iter().chain([("b", 5), ("c", 7)]).enumerate() {
+            let value = BlockmapValue {
+                pba: crate::types::Pba(100 + n as u64),
+                compression: 0,
+                unit_compressed_size: BLOCK_SIZE,
+                unit_original_size: BLOCK_SIZE,
+                unit_lba_count: 1,
+                offset_in_unit: 0,
+                crc32: 0,
+                slot_offset: 0,
+                flags: if n < flagged.len() { FLAG_DEDUP_SKIPPED } else { 0 },
+            };
+            meta.put_mapping(&VolumeId(vol.into()), Lba(lba), &value).unwrap();
+        }
+        let expected: Vec<(String, u64)> = flagged.map(|(vol, lba)| (vol.into(), lba)).into();
+        let mut sweep = SkippedSweep::default();
+        let mut lap = |limit: usize, units: u64| {
+            let (mut seen, mut cycles) = (Vec::new(), 0);
+            while sweep.pending(units) {
+                let found = sweep.next_skipped(&meta, limit, units).unwrap();
+                assert!(found.len() <= limit);
+                seen.extend(found.into_iter().map(|(vol, lba, _)| (vol.0, lba.0)));
+                cycles += 1;
+            }
+            (seen, cycles)
+        };
+        assert_eq!(lap(100, 0), (expected.clone(), 3), "bounded per cycle");
+        assert_eq!(lap(100, 0), (vec![], 0), "rests until a write skips dedup");
+        // The limit cuts inside a piece: nothing is lost or seen twice.
+        for limit in 1..4 {
+            assert_eq!(lap(limit, limit as u64).0, expected);
+        }
+    }
 }

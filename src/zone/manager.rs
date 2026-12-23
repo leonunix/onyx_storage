@@ -1514,11 +1514,22 @@ impl ZoneManager {
     /// Invalidates buffer index entries, deletes blockmap mappings,
     /// decrements refcounts, and frees PBAs with zero refcount.
     /// No LV3 IO is performed — this is purely a metadata operation.
-    pub fn submit_discard(&self, vol_id: &str, start_lba: Lba, lba_count: u32) -> OnyxResult<()> {
-        if lba_count == 0 {
-            return Ok(());
+    ///
+    /// Works through the range in pieces, since the mappings of a piece are held
+    /// in memory: a discard of a whole multi-TiB volume is one call.
+    pub fn submit_discard(&self, vol_id: &str, start_lba: Lba, lba_count: u64) -> OnyxResult<()> {
+        const PIECE_LBAS: u64 = 1 << 20;
+        let end = start_lba.0 + lba_count;
+        let mut start = start_lba.0;
+        while start < end {
+            let count = PIECE_LBAS.min(end - start);
+            self.discard_piece(vol_id, Lba(start), count as u32)?;
+            start += count;
         }
+        Ok(())
+    }
 
+    fn discard_piece(&self, vol_id: &str, start_lba: Lba, lba_count: u32) -> OnyxResult<()> {
         // Step 1: invalidate buffer index so reads see unmapped immediately
         self.buffer_pool
             .invalidate_lba_range(vol_id, start_lba, lba_count);

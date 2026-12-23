@@ -12,11 +12,22 @@ use crate::types::VolumeConfig;
 
 pub(super) const CATALOG_FILE: &str = "onyx-volume-catalog.bin";
 // v1: volumes only. v2: adds the snapshot registry (name → metadb SnapshotId).
-// v1 files load with an empty snapshot set; persist always writes v2.
-const CATALOG_VERSION: u32 = 2;
+// v3: adds the deletions that have begun. Older files load with those
+// sets empty; persist always writes the current version.
+const CATALOG_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct VolumeCatalogFile {
+    version: u32,
+    volumes: Vec<VolumeCatalogEntry>,
+    snapshots: Vec<SnapshotCatalogEntry>,
+    deleting: Vec<Deletion>,
+}
+
+/// v2 on-disk shape (no deletions), kept for backward-compatible read.
+#[derive(Clone, Debug, Deserialize)]
+struct VolumeCatalogFileV2 {
+    #[allow(dead_code)]
     version: u32,
     volumes: Vec<VolumeCatalogEntry>,
     snapshots: Vec<SnapshotCatalogEntry>,
@@ -36,6 +47,15 @@ pub(super) struct VolumeCatalogEntry {
     pub(super) config: VolumeConfig,
 }
 
+/// Something that is gone for the user and still being taken apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Deletion {
+    /// Volume ordinal; its snapshots go with it.
+    Volume(VolumeOrdinal),
+    /// Snapshot id.
+    Snapshot(u64),
+}
+
 /// One named snapshot. `(volume, name)` is the user-facing identity; `snapshot_id`
 /// is the metadb `SnapshotId` (u64) the COW primitives operate on.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -53,6 +73,9 @@ pub(super) struct SnapshotCatalogEntry {
 pub(super) struct VolumeCatalog {
     pub(super) by_id: HashMap<String, VolumeCatalogEntry>,
     pub(super) snapshots: Vec<SnapshotCatalogEntry>,
+    /// A deletion cut short by a crash, an error or a shutdown is finished
+    /// after the next open.
+    pub(super) deleting: Vec<Deletion>,
 }
 impl VolumeCatalog {
     pub(super) fn load(path: &Path) -> OnyxResult<Self> {
@@ -74,16 +97,21 @@ impl VolumeCatalog {
             ));
         }
         let version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let (volumes, snapshots) = match version {
+        let (volumes, snapshots, deleting) = match version {
             1 => {
                 let file: VolumeCatalogFileV1 =
                     bincode::deserialize(bytes).map_err(|e| OnyxError::Config(e.to_string()))?;
-                (file.volumes, Vec::new())
+                (file.volumes, Vec::new(), Vec::new())
             }
             2 => {
+                let file: VolumeCatalogFileV2 =
+                    bincode::deserialize(bytes).map_err(|e| OnyxError::Config(e.to_string()))?;
+                (file.volumes, file.snapshots, Vec::new())
+            }
+            3 => {
                 let file: VolumeCatalogFile =
                     bincode::deserialize(bytes).map_err(|e| OnyxError::Config(e.to_string()))?;
-                (file.volumes, file.snapshots)
+                (file.volumes, file.snapshots, file.deleting)
             }
             other => {
                 return Err(OnyxError::Config(format!(
@@ -102,10 +130,14 @@ impl VolumeCatalog {
                 )));
             }
         }
-        Ok(Self { by_id, snapshots })
+        Ok(Self {
+            by_id,
+            snapshots,
+            deleting,
+        })
     }
 
-    /// Serialize to the current (v2) bincode wire form. Shared by the file path
+    /// Serialize to the current bincode wire form. Shared by the file path
     /// and the meta-LD A/B slots.
     pub(super) fn encode(&self) -> OnyxResult<Vec<u8>> {
         let mut volumes: Vec<VolumeCatalogEntry> = self.by_id.values().cloned().collect();
@@ -116,6 +148,7 @@ impl VolumeCatalog {
             version: CATALOG_VERSION,
             volumes,
             snapshots,
+            deleting: self.deleting.clone(),
         };
         bincode::serialize(&file).map_err(|e| OnyxError::Config(e.to_string()))
     }
@@ -131,17 +164,23 @@ impl VolumeCatalog {
             .find(|s| s.volume == volume && s.name == name)
     }
 
-    /// Remove and return a named snapshot, if present.
-    pub(super) fn remove_snapshot(
-        &mut self,
-        volume: &str,
-        name: &str,
-    ) -> Option<SnapshotCatalogEntry> {
-        let pos = self
-            .snapshots
-            .iter()
-            .position(|s| s.volume == volume && s.name == name)?;
-        Some(self.snapshots.remove(pos))
+    /// Forget what a crash between metadb and this catalog left behind: deleted
+    /// volumes and snapshots whose last trace is their entry here.
+    pub(super) fn forget_deleted(&mut self, db: &Db) {
+        let volumes = db.volumes();
+        let snapshots: std::collections::HashSet<u64> =
+            db.snapshots().into_iter().map(|s| s.id).collect();
+        self.deleting.retain(|deletion| match deletion {
+            Deletion::Volume(ordinal) => volumes.contains(ordinal),
+            Deletion::Snapshot(id) => snapshots.contains(id),
+        });
+        self.snapshots.retain(|s| {
+            let exists = snapshots.contains(&s.snapshot_id);
+            if !exists {
+                tracing::info!(volume = %s.volume, snapshot = %s.name, "snapshot was deleted");
+            }
+            exists
+        });
     }
 
     pub(super) fn validate_against_db(&self, db: &Db) -> OnyxResult<()> {

@@ -3260,6 +3260,19 @@ impl ServiceController {
 
 /// Send a command to a running service via its Unix socket.
 fn send_ipc_command(socket_path: &Path, command: &str) -> OnyxResult<Vec<String>> {
+    send_ipc_command_timeout(socket_path, command, Some(std::time::Duration::from_secs(30)))
+}
+
+/// The same for commands whose answer takes as long as the volume is large.
+fn send_long_ipc_command(socket_path: &Path, command: &str) -> OnyxResult<Vec<String>> {
+    send_ipc_command_timeout(socket_path, command, None)
+}
+
+fn send_ipc_command_timeout(
+    socket_path: &Path,
+    command: &str,
+    timeout: Option<std::time::Duration>,
+) -> OnyxResult<Vec<String>> {
     let mut stream = UnixStream::connect(socket_path).map_err(|e| {
         OnyxError::Config(format!(
             "cannot connect to {:?} — is the engine running? ({})",
@@ -3268,7 +3281,7 @@ fn send_ipc_command(socket_path: &Path, command: &str) -> OnyxResult<Vec<String>
     })?;
 
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .set_read_timeout(timeout)
         .map_err(OnyxError::Io)?;
     stream
         .write_all(format!("{}\n", command).as_bytes())
@@ -3393,7 +3406,7 @@ pub fn send_create_volume(
 }
 
 pub fn send_delete_volume(socket_path: &Path, name: &str) -> OnyxResult<u64> {
-    let lines = send_ipc_command(socket_path, &format!("delete-volume {}", name))?;
+    let lines = send_long_ipc_command(socket_path, &format!("delete-volume {}", name))?;
     if let Some(line) = lines.first() {
         if let Some(freed_str) = line.strip_prefix("ok ") {
             return freed_str
@@ -3463,14 +3476,14 @@ fn ok_suffix(lines: &[String]) -> Option<&str> {
 }
 
 pub fn send_snapshot_create(socket_path: &Path, volume: &str, name: &str) -> OnyxResult<u64> {
-    let lines = send_ipc_command(socket_path, &format!("snapshot-create {} {}", volume, name))?;
+    let lines = send_long_ipc_command(socket_path, &format!("snapshot-create {} {}", volume, name))?;
     ok_suffix(&lines)
         .and_then(|s| s.trim().parse().ok())
         .ok_or_else(|| OnyxError::Config("snapshot-create: missing snapshot id in reply".into()))
 }
 
 pub fn send_snapshot_delete(socket_path: &Path, volume: &str, name: &str) -> OnyxResult<u64> {
-    let lines = send_ipc_command(socket_path, &format!("snapshot-delete {} {}", volume, name))?;
+    let lines = send_long_ipc_command(socket_path, &format!("snapshot-delete {} {}", volume, name))?;
     Ok(ok_suffix(&lines)
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0))
@@ -3491,7 +3504,7 @@ pub fn send_snapshot_clone(
     name: &str,
     to: &str,
 ) -> OnyxResult<String> {
-    let lines = send_ipc_command(
+    let lines = send_long_ipc_command(
         socket_path,
         &format!("snapshot-clone {} {} {}", volume, name, to),
     )?;
@@ -3501,7 +3514,7 @@ pub fn send_snapshot_clone(
 }
 
 pub fn send_snapshot_restore(socket_path: &Path, volume: &str, name: &str) -> OnyxResult<()> {
-    send_ipc_command(
+    send_long_ipc_command(
         socket_path,
         &format!("snapshot-restore {} {}", volume, name),
     )?;
@@ -3510,7 +3523,7 @@ pub fn send_snapshot_restore(socket_path: &Path, volume: &str, name: &str) -> On
 
 /// Returns the `volume-usage` JSON payload line from a running engine.
 pub fn send_volume_usage(socket_path: &Path, volume: &str) -> OnyxResult<String> {
-    let lines = send_ipc_command(socket_path, &format!("volume-usage {}", volume))?;
+    let lines = send_long_ipc_command(socket_path, &format!("volume-usage {}", volume))?;
     lines
         .into_iter()
         .find(|l| l != "ok" && l.starts_with('{'))

@@ -92,9 +92,16 @@ pub struct DedupConfig {
     #[serde(default = "default_orphan_reclaim_enabled")]
     pub orphan_reclaim_enabled: bool,
     /// Max dedup_index entries the orphan-reclaim pass examines per cycle
-    /// (default 256). `0` disables the pass.
+    /// (default 256). `0` disables the pass. With
+    /// `meta.rc_authoritative_reclaim` only that `0` matters: release then runs
+    /// on its own thread, paced by `orphan_reclaim_lap_secs`, and none of the
+    /// selector settings below apply (see `dedup::orphans`).
     #[serde(default = "default_orphan_reclaim_max_per_cycle")]
     pub orphan_reclaim_max_per_cycle: usize,
+    /// Time one lap over the dedup index takes in the exact mode. A block that
+    /// lost its last mapping is released after one to three laps.
+    #[serde(default = "default_orphan_reclaim_lap_secs")]
+    pub orphan_reclaim_lap_secs: u64,
     /// A dedup entry is demoted only when its PBA region has NOT been bumped by
     /// the heat refresh for more than this many completed sweeps (i.e. it is no
     /// longer hot+fresh). Larger = more conservative (wait longer before
@@ -173,6 +180,7 @@ impl Default for DedupConfig {
             index_scrub_max_per_cycle: default_index_scrub_max_per_cycle(),
             orphan_reclaim_enabled: default_orphan_reclaim_enabled(),
             orphan_reclaim_max_per_cycle: default_orphan_reclaim_max_per_cycle(),
+            orphan_reclaim_lap_secs: default_orphan_reclaim_lap_secs(),
             orphan_reclaim_fresh_max_age: default_orphan_reclaim_fresh_max_age(),
             orphan_reclaim_per_pba: default_orphan_reclaim_per_pba(),
             orphan_reclaim_clean_sweeps: default_orphan_reclaim_clean_sweeps(),
@@ -221,6 +229,9 @@ fn default_orphan_reclaim_enabled() -> bool {
 }
 fn default_orphan_reclaim_max_per_cycle() -> usize {
     256
+}
+fn default_orphan_reclaim_lap_secs() -> u64 {
+    600
 }
 fn default_orphan_reclaim_fresh_max_age() -> u32 {
     2

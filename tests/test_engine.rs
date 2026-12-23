@@ -1,5 +1,6 @@
 use std::thread;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use onyx_storage::buffer::flush::{clear_test_failpoint, install_test_failpoint, FlushFailStage};
 use onyx_storage::buffer::pool::WriteBufferPool;
@@ -519,6 +520,229 @@ fn full_engine_restore_snapshot_rolls_back() {
             "post-snapshot lba {i} removed"
         );
     }
+}
+
+/// Blocks only a snapshot still maps must not be handed out after a restart,
+/// which rebuilds the free space from the metadata.
+#[test]
+fn snapshot_blocks_stay_allocated_across_a_restart() {
+    for rc_authoritative_reclaim in [false, true] {
+        let (mut config, _md, _bf, _df) = make_config();
+        config.dedup.enabled = false;
+        config.meta.rc_authoritative_reclaim = rc_authoritative_reclaim;
+        let fill = |vol: &onyx_storage::volume::OnyxVolume, tag: u8| {
+            for i in 0u8..32 {
+                let block = vec![tag.wrapping_add(i); 4096];
+                vol.write(u64::from(i) * 4096, &block).unwrap();
+            }
+        };
+        let engine = OnyxEngine::open(&config).unwrap();
+        engine
+            .create_volume("v", 32 * 4096, CompressionAlgo::None)
+            .unwrap();
+        fill(&engine.open_volume("v").unwrap(), 0x10);
+        assert!(wait_for_flush(&engine.buffer_pool().unwrap(), 5000));
+        engine.create_snapshot("v", "s").unwrap();
+        fill(&engine.open_volume("v").unwrap(), 0x40);
+        assert!(wait_for_flush(&engine.buffer_pool().unwrap(), 5000));
+        engine.shutdown().unwrap();
+        drop(engine);
+
+        let engine = OnyxEngine::open(&config).unwrap();
+        for round in 0..4 {
+            fill(&engine.open_volume("v").unwrap(), 0x70 + round);
+            assert!(wait_for_flush(&engine.buffer_pool().unwrap(), 5000));
+        }
+        engine.restore_snapshot("v", "s").unwrap();
+        let vol = engine.open_volume("v").unwrap();
+        for i in 0u8..32 {
+            assert_eq!(
+                vol.read(u64::from(i) * 4096, 4096).unwrap(),
+                vec![0x10 + i; 4096],
+                "lba {i}, rc_authoritative_reclaim={rc_authoritative_reclaim}"
+            );
+        }
+    }
+}
+
+/// Every block a volume, its snapshots and its clones took comes back once the
+/// last of them is gone, and none before that.
+#[test]
+fn deleting_snapshots_clones_and_volumes_returns_every_block() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    config.meta.rc_authoritative_reclaim = true;
+    config.gc.reclaim_grace_secs = 0;
+    config.gc.scan_interval_ms = 50;
+    let engine = OnyxEngine::open(&config).unwrap();
+    let free = || engine.allocator().unwrap().free_block_count();
+    let empty = free();
+    const WRITE: usize = 32 * 1024;
+    const WRITES: u64 = 16;
+    let data = |tag: u64, i: u64| {
+        // Does not compress, so that a unit takes several blocks.
+        let mut x = (tag << 32 | i) + 1;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+        (0..WRITE).map(|_| next()).collect::<Vec<u8>>()
+    };
+    let fill = |name: &str, tag: u64, writes: std::ops::Range<u64>| {
+        let vol = engine.open_volume(name).unwrap();
+        for i in writes {
+            vol.write(i * WRITE as u64, &data(tag, i)).unwrap();
+        }
+        assert!(wait_for_flush(&engine.buffer_pool().unwrap(), 5000));
+    };
+    let check = |name: &str, tag: u64, writes: std::ops::Range<u64>| {
+        let vol = engine.open_volume(name).unwrap();
+        for i in writes {
+            let read = vol.read(i * WRITE as u64, WRITE).unwrap();
+            assert!(read == data(tag, i), "{name} write {i}");
+        }
+    };
+    let bytes = WRITES * WRITE as u64;
+    engine
+        .create_volume("v", bytes, CompressionAlgo::Lz4)
+        .unwrap();
+    fill("v", 1, 0..WRITES);
+    engine.create_snapshot("v", "s").unwrap();
+    engine.clone_snapshot("v", "s", "c").unwrap();
+    fill("v", 2, 0..WRITES);
+    fill("c", 3, 0..WRITES / 2);
+
+    for refused in [
+        engine.delete_snapshot("v", "s").unwrap_err(),
+        engine.delete_volume("v").unwrap_err(),
+    ] {
+        assert!(refused.to_string().contains("'c'"), "{refused}");
+    }
+    // Enough new data to land on anything that was given away too early.
+    engine
+        .create_volume("other", bytes, CompressionAlgo::Lz4)
+        .unwrap();
+    for tag in 10..14 {
+        fill("other", tag, 0..WRITES);
+    }
+    check("v", 2, 0..WRITES);
+    check("c", 3, 0..WRITES / 2);
+    check("c", 1, WRITES / 2..WRITES);
+
+    engine.delete_volume("c").unwrap();
+    engine.restore_snapshot("v", "s").unwrap();
+    check("v", 1, 0..WRITES);
+    fill("v", 4, 0..WRITES / 2);
+    engine.delete_snapshot("v", "s").unwrap();
+    engine.delete_volume("other").unwrap();
+    check("v", 4, 0..WRITES / 2);
+    check("v", 1, WRITES / 2..WRITES);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let blocks = bytes / 4096;
+    while free() + blocks < empty && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let taken = empty - free();
+    assert!((blocks..blocks + WRITES).contains(&taken), "{taken} blocks taken by {blocks}");
+    engine.delete_volume("v").unwrap();
+    while free() < empty && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(free(), empty);
+}
+
+/// A write that has returned is in every snapshot taken afterwards, also if it is
+/// still in the write buffer.
+#[test]
+fn a_snapshot_has_every_write_that_returned() {
+    let (mut config, _md, buffer, data) = make_config();
+    // Enough at once for the flusher to be behind, and all of it fits the buffer.
+    const WRITE: usize = 1 << 20;
+    const WRITES: u64 = 8;
+    buffer.as_file().set_len(64 << 20).unwrap();
+    data.as_file().set_len(256 << 20).unwrap();
+    config.buffer.capacity_mb = 64;
+    config.dedup.enabled = false;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine
+        .create_volume("v", WRITES * WRITE as u64, CompressionAlgo::None)
+        .unwrap();
+    let vol = engine.open_volume("v").unwrap();
+    let write = |i: u64, round: u8| vol.write(i * WRITE as u64, &vec![round; WRITE]).unwrap();
+    for round in 1..=3u8 {
+        std::thread::scope(|s| {
+            for i in 0..WRITES {
+                s.spawn(move || write(i, round));
+            }
+        });
+        let name = format!("s{round}");
+        engine.create_snapshot("v", &name).unwrap();
+        engine.clone_snapshot("v", &name, &name).unwrap();
+        let clone = engine.open_volume(&name).unwrap();
+        for i in 0..WRITES {
+            let read = clone.read(i * WRITE as u64, WRITE).unwrap();
+            let stale = read.iter().filter(|&&byte| byte != round).count();
+            assert_eq!(stale, 0, "round {round} write {i}");
+        }
+    }
+}
+
+/// Deleting takes as long as the volume is large: it must serve meanwhile, and a
+/// shutdown must not wait for the end.
+#[test]
+fn a_volume_works_while_its_snapshot_is_deleted_and_a_shutdown_interrupts_that() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    config.meta.rc_authoritative_reclaim = true;
+    config.gc.reclaim_grace_secs = 0;
+    config.gc.scan_interval_ms = 50;
+    let engine = Arc::new(OnyxEngine::open(&config).unwrap());
+    let empty = engine.allocator().unwrap().free_block_count();
+    // Far enough apart for each to take a step of the deletion.
+    const STRIDE: u64 = 1 << 30;
+    const WRITES: u64 = 400;
+    engine
+        .create_volume("v", WRITES * STRIDE, CompressionAlgo::None)
+        .unwrap();
+    let vol = engine.open_volume("v").unwrap();
+    let fill = |tag: u8| {
+        for i in 0..WRITES {
+            vol.write(i * STRIDE, &[tag; 4096]).unwrap();
+        }
+        assert!(wait_for_flush(&engine.buffer_pool().unwrap(), 20_000));
+    };
+    fill(1);
+    engine.create_snapshot("v", "s").unwrap();
+    fill(2);
+
+    let deleting = std::thread::spawn({
+        let engine = engine.clone();
+        move || engine.delete_snapshot("v", "s")
+    });
+    while !engine.list_snapshots(Some("v")).unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    vol.write(0, &[3; 4096]).unwrap();
+    assert_eq!(vol.read(STRIDE, 4096).unwrap(), [2; 4096]);
+    assert!(!deleting.is_finished(), "over before the volume was used");
+    engine.shutdown().unwrap();
+    let stopped = deleting.join().unwrap().unwrap_err().to_string();
+    assert!(stopped.contains("next start"), "{stopped}");
+    drop(vol);
+    drop(engine);
+
+    let engine = OnyxEngine::open(&config).unwrap();
+    let free = || engine.allocator().unwrap().free_block_count();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while free() + WRITES < empty && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(free() + WRITES, empty);
+    let vol = engine.open_volume("v").unwrap();
+    assert_eq!(vol.read(0, 4096).unwrap(), [3; 4096]);
+    assert_eq!(vol.read(STRIDE, 4096).unwrap(), [2; 4096]);
 }
 
 #[test]

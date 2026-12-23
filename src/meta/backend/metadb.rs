@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -104,6 +105,7 @@ impl CatalogStore {
     }
 }
 
+pub(crate) use catalog::Deletion;
 use catalog::{SnapshotCatalogEntry, VolumeCatalog, VolumeCatalogEntry, CATALOG_FILE};
 use checkpoint::AsyncCheckpoint;
 pub(crate) use values::coalesce_free_pbas_to_extents;
@@ -112,6 +114,60 @@ use values::{
     from_l2p_value, from_metadb_pba, newly_zeroed_from_remaps, seq_for, to_dedup_value,
     to_l2p_value, to_l2p_value_with_seq, to_metadb_pba,
 };
+
+/// Gets what a deletion freed, one step at a time and with no lock held. An
+/// error ends the deletion there.
+pub(crate) type OnFreed<'a> = &'a mut dyn FnMut(Vec<RemapCleanup>) -> OnyxResult<()>;
+
+fn freed_mappings(freed: onyx_metadb::FreedMappings) -> onyx_metadb::Result<Vec<RemapCleanup>> {
+    freed
+        .into_iter()
+        .map(|(_, value)| {
+            let value = decode_l2p_value(value)
+                .map_err(|err| onyx_metadb::MetaDbError::Corruption(err.to_string()))?;
+            let blocks = freed_blocks_for_l2p_value(&value);
+            let mut cleanup = RemapCleanup::new(value, blocks);
+            cleanup.pba_freed = true;
+            Ok(cleanup)
+        })
+        .collect()
+}
+
+/// Freed blocks metadb reports without the mapping they had.
+fn freed_heads(pbas: Vec<onyx_metadb::Pba>) -> Vec<RemapCleanup> {
+    pbas.into_iter()
+        .map(|pba| RemapCleanup {
+            pba: from_metadb_pba(pba),
+            decrements: 1,
+            blocks: 1,
+            pba_freed: true,
+            mappings: Vec::new(),
+        })
+        .collect()
+}
+
+/// Keep the caller's error while metadb unwinds with one of its own.
+fn stop_with(stopped: &mut Option<OnyxError>, err: OnyxError) -> onyx_metadb::MetaDbError {
+    *stopped = Some(err);
+    onyx_metadb::MetaDbError::Stopped
+}
+
+fn still_cloned(catalog: &VolumeCatalog, what: &str, clones: &[VolumeOrdinal]) -> OnyxError {
+    let names: Vec<String> = clones
+        .iter()
+        .map(|&clone| {
+            let entry = catalog.by_id.values().find(|entry| entry.ordinal == clone);
+            entry.map_or_else(
+                || format!("volume ordinal {clone}, being deleted"),
+                |entry| format!("'{}'", entry.config.id.0),
+            )
+        })
+        .collect();
+    OnyxError::Config(format!(
+        "{what} cannot be deleted: it has clones ({}); delete them first",
+        names.join(", ")
+    ))
+}
 
 /// Onyx-side wrapper around a metadb [`DeferredOutcomeHandle`].
 /// Carries the `new_values` slice the caller had buffered so that
@@ -367,11 +423,12 @@ impl MetadbBackend {
     fn assemble(
         config: &MetaConfig,
         db: Arc<Db>,
-        catalog: VolumeCatalog,
+        mut catalog: VolumeCatalog,
         catalog_store: CatalogStore,
         chunklet_pool: Option<Arc<onyx_chunklet::Pool>>,
         meta_grower: Option<meta_ld::MetaLdGrower>,
     ) -> OnyxResult<Self> {
+        catalog.forget_deleted(&db);
         catalog.validate_against_db(&db)?;
         let volume_ordinals = catalog
             .by_id
@@ -570,73 +627,111 @@ impl MetadbBackend {
         Some(ord)
     }
 
-    pub(crate) fn delete_volume(&self, id: &VolumeId) -> OnyxResult<Vec<RemapCleanup>> {
-        let (ordinal, config) = {
-            let catalog = self.catalog.lock().unwrap();
-            let Some(entry) = catalog.by_id.get(&id.0) else {
-                return Ok(Vec::new());
-            };
-            (entry.ordinal, entry.config.clone())
+    /// Clones share the mappings of the volume they come from.
+    pub(crate) fn refuse_if_cloned(&self, id: &VolumeId) -> OnyxResult<()> {
+        let catalog = self.catalog.lock().unwrap();
+        let Some(entry) = catalog.by_id.get(&id.0) else {
+            return Ok(());
         };
+        self.refuse_if_volume_cloned(&catalog, id, entry.ordinal)
+    }
 
-        // metadb refuses `drop_volume` while live snapshots pin the volume, so
-        // drop every named snapshot of this volume first. Their refcount-zeroed
-        // PBAs are surfaced to the caller as `pba_freed` cleanups (blocks=1,
-        // empty mappings) so the engine retires them through the same
-        // PbaLifecycle path as overwrite cleanups. The catalog entries are
-        // removed in one shot by the `retain` + single `persist` below, so the
-        // metadb drops here run without per-snapshot catalog writes.
-        let snap_ids: Vec<u64> = {
-            let catalog = self.catalog.lock().unwrap();
-            catalog
-                .snapshots
-                .iter()
-                .filter(|s| s.volume == id.0)
-                .map(|s| s.snapshot_id)
-                .collect()
+    fn refuse_if_volume_cloned(
+        &self,
+        catalog: &VolumeCatalog,
+        id: &VolumeId,
+        ordinal: VolumeOrdinal,
+    ) -> OnyxResult<()> {
+        let clones = self.db.clones_of_volume(ordinal);
+        if clones.is_empty() {
+            return Ok(());
+        }
+        Err(still_cloned(catalog, &format!("volume '{}'", id.0), &clones))
+    }
+
+    /// Take a volume and its snapshots away from the user, for good: the name is
+    /// free from now on. [`finish_deletion`](Self::finish_deletion) gives up what
+    /// they hold. `None` for an unknown volume.
+    pub(crate) fn begin_delete_volume(&self, id: &VolumeId) -> OnyxResult<Option<Deletion>> {
+        let mut catalog = self.catalog.lock().unwrap();
+        let Some(ordinal) = catalog.by_id.get(&id.0).map(|entry| entry.ordinal) else {
+            return Ok(None);
         };
-        let mut snapshot_cleanups = Vec::new();
-        for snapshot_id in snap_ids {
-            if let Some(report) = self.db.drop_snapshot(snapshot_id)? {
-                for pba in report.freed_pbas {
-                    snapshot_cleanups.push(RemapCleanup {
-                        pba: from_metadb_pba(pba),
-                        decrements: 1,
-                        blocks: 1,
-                        pba_freed: true,
-                        mappings: Vec::new(),
-                    });
+        self.refuse_if_volume_cloned(&catalog, id, ordinal)?;
+        let deletion = Deletion::Volume(ordinal);
+        let mut without = catalog.clone();
+        without.by_id.remove(&id.0);
+        without.snapshots.retain(|s| s.volume != id.0);
+        without.deleting.push(deletion);
+        self.catalog_store.persist(&without)?;
+        *catalog = without;
+        self.volume_ordinals.remove(&id.0);
+        Ok(Some(deletion))
+    }
+
+    /// The same for one snapshot.
+    pub(crate) fn begin_delete_snapshot(
+        &self,
+        vol_id: &VolumeId,
+        snap_name: &str,
+    ) -> OnyxResult<Option<Deletion>> {
+        let mut catalog = self.catalog.lock().unwrap();
+        let Some(id) = catalog.find_snapshot(&vol_id.0, snap_name).map(|s| s.snapshot_id) else {
+            return Ok(None);
+        };
+        let clones = self.db.clones_of_snapshot(id);
+        if self.rc_authoritative_reclaim() && !clones.is_empty() {
+            let what = format!("snapshot '{snap_name}' of volume '{}'", vol_id.0);
+            return Err(still_cloned(&catalog, &what, &clones));
+        }
+        let deletion = Deletion::Snapshot(id);
+        let mut without = catalog.clone();
+        without.snapshots.retain(|s| s.snapshot_id != id);
+        without.deleting.push(deletion);
+        self.catalog_store.persist(&without)?;
+        *catalog = without;
+        Ok(Some(deletion))
+    }
+
+    /// Deletions that have begun and not ended.
+    pub(crate) fn unfinished_deletions(&self) -> Vec<Deletion> {
+        self.catalog.lock().unwrap().deleting.clone()
+    }
+
+    /// Give up everything the deleted volume or snapshot holds, handing
+    /// `on_freed` what each step freed, to be retired and not freed directly
+    /// (`PbaLifecycle`). An error from it stops the deletion
+    /// between two steps; calling again goes on from there, also after a crash.
+    pub(crate) fn finish_deletion(&self, deletion: Deletion, on_freed: OnFreed) -> OnyxResult<()> {
+        match deletion {
+            Deletion::Volume(ordinal) => {
+                for snapshot in self.db.snapshots_for(ordinal) {
+                    self.drop_snapshot(snapshot.id, on_freed)?;
+                }
+                self.delete_mappings(ordinal, Lba(0), Lba(u64::MAX), on_freed)?;
+                // Dropping a clone can reveal promotion over-pin PBAs whose
+                // global refcount reached 0 and that no surviving root maps.
+                if let Some(report) = self.db.drop_volume(ordinal)? {
+                    on_freed(freed_heads(report.freed_pbas))?;
                 }
             }
+            Deletion::Snapshot(id) => self.drop_snapshot(id, on_freed)?,
         }
-
-        let end = Lba(config.size_bytes / u64::from(config.block_size));
-        let mut cleanups = self.delete_blockmap_range(id, Lba(0), end)?;
-        // Dropping a clone can reveal promotion over-pin PBAs whose global
-        // refcount reached 0 and that no surviving root maps. Retire them
-        // through the same PbaLifecycle path as snapshot / overwrite
-        // cleanups; the by-PBA HashMap merge downstream absorbs duplicate
-        // FreePbas idempotently.
-        if let Some(report) = self.db.drop_volume(ordinal)? {
-            for pba in report.freed_pbas {
-                cleanups.push(RemapCleanup {
-                    pba: from_metadb_pba(pba),
-                    decrements: 1,
-                    blocks: 1,
-                    pba_freed: true,
-                    mappings: Vec::new(),
-                });
-            }
-        }
-
         let mut catalog = self.catalog.lock().unwrap();
-        catalog.by_id.remove(&id.0);
-        catalog.snapshots.retain(|s| s.volume != id.0);
-        self.volume_ordinals.remove(&id.0);
-        self.catalog_store.persist(&catalog)?;
+        catalog.deleting.retain(|&other| other != deletion);
+        self.catalog_store.persist(&catalog)
+    }
 
-        cleanups.extend(snapshot_cleanups);
-        Ok(cleanups)
+    fn drop_snapshot(&self, id: u64, on_freed: OnFreed) -> OnyxResult<()> {
+        let mut stopped = None;
+        let report = self.db.drop_snapshot_with(id, &mut |freed| {
+            on_freed(freed_mappings(freed)?).map_err(|err| stop_with(&mut stopped, err))
+        });
+        let report = report.map_err(|err| stopped.unwrap_or(err.into()))?;
+        match report {
+            Some(report) => on_freed(freed_heads(report.freed_pbas)),
+            None => Ok(()),
+        }
     }
 
     // ── Snapshot lifecycle ──────────────────────────────────────────────────
@@ -708,30 +803,8 @@ impl MetadbBackend {
         Ok(out)
     }
 
-    pub(crate) fn delete_snapshot(
-        &self,
-        vol_id: &VolumeId,
-        snap_name: &str,
-    ) -> OnyxResult<Vec<Pba>> {
-        let snapshot_id = {
-            let catalog = self.catalog.lock().unwrap();
-            match catalog.find_snapshot(&vol_id.0, snap_name) {
-                Some(s) => s.snapshot_id,
-                None => return Ok(Vec::new()),
-            }
-        };
-
-        let freed = match self.db.drop_snapshot(snapshot_id)? {
-            Some(report) => report.freed_pbas.into_iter().map(from_metadb_pba).collect(),
-            None => Vec::new(),
-        };
-
-        let mut catalog = self.catalog.lock().unwrap();
-        catalog.remove_snapshot(&vol_id.0, snap_name);
-        self.catalog_store.persist(&catalog)?;
-        Ok(freed)
-    }
-
+    /// Drop a named snapshot, handing `on_freed` what each step freed. One left
+    /// half dropped can only be deleted again; the next open does so by itself.
     pub(crate) fn clone_snapshot(
         &self,
         vol_id: &VolumeId,
@@ -744,32 +817,34 @@ impl MetadbBackend {
                 "clone target volume name must not be empty".into(),
             ));
         }
-        let (snapshot_id, mut new_config) = {
-            let catalog = self.catalog.lock().unwrap();
-            if catalog.by_id.contains_key(new_name) {
-                return Err(OnyxError::Config(format!(
-                    "volume '{}' already exists",
-                    new_name
-                )));
-            }
-            let snap = catalog.find_snapshot(&vol_id.0, snap_name).ok_or_else(|| {
+        // Held to the end: neither the snapshot nor the new name may change
+        // hands before the clone is on record.
+        let mut catalog = self.catalog.lock().unwrap();
+        if catalog.by_id.contains_key(new_name) {
+            return Err(OnyxError::Config(format!(
+                "volume '{}' already exists",
+                new_name
+            )));
+        }
+        let snapshot_id = catalog
+            .find_snapshot(&vol_id.0, snap_name)
+            .ok_or_else(|| {
                 OnyxError::Config(format!(
                     "snapshot '{}' not found for volume '{}'",
                     snap_name, vol_id.0
                 ))
-            })?;
-            let src = catalog
-                .by_id
-                .get(&vol_id.0)
-                .ok_or_else(|| OnyxError::VolumeNotFound(vol_id.0.clone()))?;
-            (snap.snapshot_id, src.config.clone())
-        };
+            })?
+            .snapshot_id;
+        let mut new_config = catalog
+            .by_id
+            .get(&vol_id.0)
+            .ok_or_else(|| OnyxError::VolumeNotFound(vol_id.0.clone()))?
+            .config
+            .clone();
         new_config.id = VolumeId(new_name.to_string());
         new_config.created_at = created_at;
 
         let new_ordinal = self.db.clone_volume(snapshot_id)?;
-
-        let mut catalog = self.catalog.lock().unwrap();
         catalog.by_id.insert(
             new_name.to_string(),
             VolumeCatalogEntry {
@@ -1011,6 +1086,48 @@ impl MetadbBackend {
         let Some(ord) = self.volume_ordinal_optional(vol_id) else {
             return Ok(Vec::new());
         };
+        let mut cleanups = Vec::new();
+        self.delete_mappings(ord, start, end, &mut |freed| {
+            cleanups.extend(freed);
+            Ok(())
+        })?;
+        cleanups.sort_unstable_by_key(|cleanup: &RemapCleanup| cleanup.pba);
+        Ok(cleanups)
+    }
+
+    fn delete_mappings(
+        &self,
+        ord: VolumeOrdinal,
+        start: Lba,
+        end: Lba,
+        on_freed: OnFreed,
+    ) -> OnyxResult<()> {
+        if self.rc_authoritative_reclaim() {
+            let mut stopped = None;
+            let deleted = self.db.range_delete_with(ord, start.0, end.0, &mut |freed| {
+                on_freed(freed_mappings(freed)?).map_err(|err| stop_with(&mut stopped, err))
+            });
+            deleted.map_err(|err| stopped.unwrap_or(err.into()))?;
+            return Ok(());
+        }
+        // The mappings of a window are held in memory.
+        const WINDOW_LBAS: u64 = 1 << 20;
+        let mut from = start.0;
+        while let Some(next) = self.db.next_mapped_lba(ord, from)?.filter(|&lba| lba < end.0) {
+            from = next.saturating_add(WINDOW_LBAS).min(end.0);
+            on_freed(self.delete_mapping_window(ord, Lba(next), Lba(from))?)?;
+        }
+        Ok(())
+    }
+
+    /// Without authoritative refcounts: what looks unreferenced once the window
+    /// is gone. The rest of the volume may still map it, which GC finds out.
+    fn delete_mapping_window(
+        &self,
+        ord: VolumeOrdinal,
+        start: Lba,
+        end: Lba,
+    ) -> OnyxResult<Vec<RemapCleanup>> {
         let mut pba_meta: HashMap<Pba, RemapCleanup> = HashMap::new();
         // ⚠ `range_current`, not `range`: the folded view still shows an
         // overwritten-but-unfolded LBA's OLD block — retired by the overwrite,
@@ -1044,7 +1161,6 @@ impl MetadbBackend {
                 }
             }
         }
-        cleanups.sort_unstable_by_key(|cleanup| cleanup.pba);
         Ok(cleanups)
     }
 
@@ -1358,6 +1474,41 @@ impl MetadbBackend {
             .compare_delete_dedup(*hash, to_dedup_value(&entry))?)
     }
 
+    pub(crate) fn delete_dedup_entries_if_match(
+        &self,
+        entries: &[(ContentHash, BlockmapValue)],
+    ) -> OnyxResult<Vec<bool>> {
+        let expected: Vec<_> = entries
+            .iter()
+            .map(|(hash, mapping)| {
+                let unflagged = BlockmapValue {
+                    flags: 0,
+                    ..*mapping
+                };
+                (*hash, to_dedup_value(&unflagged.to_dedup_entry()))
+            })
+            .collect();
+        Ok(self.db.compare_delete_dedup_many(&expected)?)
+    }
+
+    pub(crate) fn dedup_lap_steps(&self) -> usize {
+        self.db.dedup_lap_steps()
+    }
+
+    pub(crate) fn visit_dedup_lap_step(
+        &self,
+        step: usize,
+        mut visit: impl FnMut(ContentHash, DedupEntry),
+    ) -> OnyxResult<()> {
+        let mut undecodable = None;
+        self.db
+            .visit_dedup_lap_step(step, |hash, value| match decode_dedup_value(value) {
+                Ok(entry) => visit(hash, entry),
+                Err(e) => undecodable = Some(e),
+            })?;
+        undecodable.map_or(Ok(()), Err)
+    }
+
     pub(crate) fn compare_put_dedup_index(
         &self,
         hash: &ContentHash,
@@ -1497,10 +1648,10 @@ impl MetadbBackend {
     }
 
     /// Batched counterpart to the old single-extent blockmap-reference check:
-    /// given candidate extents as `(start_pba, blocks)`, perform ONE all-volume
-    /// L2P scan and return, per candidate (input order), whether any live
-    /// blockmap entry references a PBA inside it. Early-exits the scan once
-    /// every candidate has been marked referenced.
+    /// given candidate extents as `(start_pba, blocks)`, perform ONE scan of
+    /// every volume and snapshot and return, per candidate (input order),
+    /// whether any mapping references a PBA inside it. Early-exits the scan
+    /// once every candidate has been marked referenced.
     ///
     /// This collapses GC retired-extent reclaim from `O(retired × all_L2P)`
     /// (one full scan per extent) to a single scan per cycle. Retired extents
@@ -1508,109 +1659,56 @@ impl MetadbBackend {
     /// PBA is covered by at most one candidate; the covering lookup is a binary
     /// search over candidates sorted by start.
     pub(crate) fn referenced_extents(&self, extents: &[(Pba, u32)]) -> OnyxResult<Vec<bool>> {
-        if extents.is_empty() {
-            return Ok(Vec::new());
-        }
         // Indices sorted by start PBA (skipping zero-length candidates) for the
         // O(log n) covering lookup inside the scan callback.
         let mut order: Vec<usize> = (0..extents.len()).filter(|&i| extents[i].1 != 0).collect();
         order.sort_unstable_by_key(|&i| extents[i].0 .0);
-
-        let mut referenced = vec![false; extents.len()];
-        let mut remaining = order.len();
-        if remaining == 0 {
-            return Ok(referenced);
+        if order.is_empty() {
+            return Ok(vec![false; extents.len()]);
         }
+        let referenced: Vec<AtomicBool> = extents.iter().map(|_| AtomicBool::new(false)).collect();
+        let remaining = AtomicUsize::new(order.len());
 
-        // Set once every candidate is marked, to swallow the abort sentinel the
-        // scan callback returns (the `decode_error` idiom below distinguishes a
-        // real corruption error from this control-flow early stop).
-        let mut early = false;
-        let volumes = self.list_volumes()?;
-        'volumes: for volume in volumes {
-            let ord = self.volume_ordinal(&volume.id)?;
-
-            // ONE fold-consistent scan per volume: metadb holds `tree.read()`
-            // per shard across BOTH the folded read-view scan AND the l2p_buffer
-            // scan, so a concurrent BFG fold can't make a migrating reference
-            // (e.g. a packed-slot sibling mid-fold) transiently invisible
-            // between two unsynchronised passes. This is LOAD-BEARING: a plain
-            // two-pass reverify (even buffer-first + publish-before-clear, even
-            // paired with the reclaim-age grace) let the premature-free CRC back
-            // in (soak-proven 2026-06-08 AND 2026-06-09). ⚠ The `tree.read()`
-            // blocks the fold/checkpoint `tree.write()` for the whole walk →
-            // multi-second commit-apply spikes; a latency fix must keep this
-            // consistency, not drop it. See `Db::scan_l2p_live_consistent` /
-            // fixb_soak_exposed_referenced_extents_race.
-            let mut decode_error = None;
-            let scan_result = self.db.scan_l2p_live_consistent(ord, |_lba, value| {
-                match Self::cover_referenced(
-                    value,
-                    &order,
-                    extents,
-                    &mut referenced,
-                    &mut remaining,
-                ) {
-                    Ok(true) => Err(onyx_metadb::MetaDbError::Corruption(
+        // ONE fold-consistent scan: metadb holds `tree.read()` per shard across
+        // BOTH the folded read-view scan AND the l2p_buffer scan, so a
+        // concurrent BFG fold can't make a migrating reference (e.g. a
+        // packed-slot sibling mid-fold) transiently invisible between two
+        // unsynchronised passes. This is LOAD-BEARING: a plain two-pass reverify
+        // (even buffer-first + publish-before-clear, even paired with the
+        // reclaim-age grace) let the premature-free CRC back in (soak-proven
+        // 2026-06-08 AND 2026-06-09). ⚠ The `tree.read()` blocks the
+        // fold/checkpoint `tree.write()` for the whole walk → multi-second
+        // commit-apply spikes; a latency fix must keep this consistency, not
+        // drop it. See fixb_soak_exposed_referenced_extents_race.
+        let scan = self.db.scan_l2p_reachable_parallel(1, |value| {
+            let decoded = decode_l2p_value(value)
+                .map_err(|err| onyx_metadb::MetaDbError::Corruption(err.to_string()))?;
+            if decoded.is_zero() {
+                return Ok(());
+            }
+            for pba in decoded.physical_pbas(crate::types::BLOCK_SIZE) {
+                // Rightmost candidate whose start <= pba is the only one that
+                // can cover it (candidates are non-overlapping).
+                let pos = order.partition_point(|&i| extents[i].0 .0 <= pba.0);
+                let Some(&idx) = pos.checked_sub(1).and_then(|pos| order.get(pos)) else {
+                    continue;
+                };
+                let (start, blocks) = extents[idx];
+                if pba.0 < start.0 + u64::from(blocks)
+                    && !referenced[idx].swap(true, Ordering::Relaxed)
+                    && remaining.fetch_sub(1, Ordering::Relaxed) == 1
+                {
+                    return Err(onyx_metadb::MetaDbError::Corruption(
                         "referenced_extents: all candidates marked (early stop)".into(),
-                    )),
-                    Ok(false) => Ok(()),
-                    Err(err) => {
-                        decode_error = Some(err);
-                        Err(onyx_metadb::MetaDbError::Corruption(
-                            "onyx blockmap decode failed".into(),
-                        ))
-                    }
-                }
-            });
-            if let Some(err) = decode_error {
-                return Err(err);
-            }
-            if remaining == 0 {
-                early = true;
-            } else {
-                scan_result?;
-            }
-
-            if early {
-                break 'volumes;
-            }
-        }
-        Ok(referenced)
-    }
-
-    /// Mark every candidate extent covered by one decoded L2pValue. Returns
-    /// `Ok(true)` once every candidate is marked (early-stop signal), invoked
-    /// for each live entry by the fold-consistent scan in `referenced_extents`.
-    fn cover_referenced(
-        value: L2pValue,
-        order: &[usize],
-        extents: &[(Pba, u32)],
-        referenced: &mut [bool],
-        remaining: &mut usize,
-    ) -> OnyxResult<bool> {
-        let decoded = decode_l2p_value(value)?;
-        if decoded.is_zero() {
-            return Ok(false);
-        }
-        for pba in decoded.physical_pbas(crate::types::BLOCK_SIZE) {
-            // Rightmost candidate whose start <= pba is the only one that can
-            // cover it (candidates are non-overlapping).
-            let pos = order.partition_point(|&i| extents[i].0 .0 <= pba.0);
-            if pos == 0 {
-                continue;
-            }
-            let idx = order[pos - 1];
-            let (start, blocks) = extents[idx];
-            if pba.0 < start.0 + u64::from(blocks) && !referenced[idx] {
-                referenced[idx] = true;
-                *remaining -= 1;
-                if *remaining == 0 {
-                    return Ok(true);
+                    ));
                 }
             }
+            Ok(())
+        });
+        if remaining.load(Ordering::Relaxed) != 0 {
+            scan?;
         }
-        Ok(false)
+        Ok(referenced.into_iter().map(AtomicBool::into_inner).collect())
     }
 
     pub(crate) fn iter_refcounts(&self) -> OnyxResult<Vec<(Pba, u32)>> {
@@ -1657,11 +1755,17 @@ impl MetadbBackend {
         Ok((entries, batch.next, batch.wrapped))
     }
 
-    pub(crate) fn iter_allocated_blocks(&self) -> OnyxResult<Vec<(Pba, u32)>> {
+    /// Call `mark` for every block the metadata still references, from up to
+    /// `threads` threads, in no order and possibly more than once per block.
+    pub(crate) fn for_each_allocated_block(
+        &self,
+        threads: usize,
+        mark: impl Fn(Pba) + Sync,
+    ) -> OnyxResult<()> {
         // Diagnostic classifier (ONYX_PBA_TRACE=1): snapshot which source
         // reserved each PBA in this scan so CRC sites can report membership.
         crate::space::free_trace::classifier_reset();
-        let mut blocks: Vec<(Pba, u32)> = Vec::new();
+        let undecodable = |err: OnyxError| onyx_metadb::MetaDbError::Corruption(err.to_string());
         // COMPLETE L2P read-view = folded paged tree UNION the l2p_buffer
         // (committed-but-not-yet-folded staged mappings). `scan_all_blockmap_entries`
         // / `scan_range_unordered_chunked` only see the folded tree; on a heavily
@@ -1671,37 +1775,23 @@ impl MetadbBackend {
         // allocation reuses it → foreground CRC + `retire_extent ... overlaps free
         // extent` (soak-reproduced on a reused chunklet pool 2026-07-02;
         // fresh-init-each-run masked it because the l2p_buffer was ~empty). The GC
-        // reclaim gate (`referenced_extents`) already scans tree ∪ l2p_buffer via the
-        // same `scan_l2p_live_consistent`; the free-list builder MUST use the same
-        // read-view or it frees exactly what the reclaim gate would protect.
-        let volumes = self.list_volumes()?;
-        for volume in volumes {
-            let ord = self.volume_ordinal(&volume.id)?;
-            let mut decode_error = None;
-            let scan_result = self.db.scan_l2p_live_consistent(ord, |_lba, value| {
-                match decode_l2p_value(value) {
-                    Ok(decoded) => {
-                        if !decoded.is_zero() {
-                            for pba in decoded.physical_pbas(crate::types::BLOCK_SIZE) {
-                                crate::space::free_trace::mark_reserved_blockmap(pba);
-                                blocks.push((pba, 1));
-                            }
-                        }
-                        Ok(())
-                    }
-                    Err(err) => {
-                        decode_error = Some(err);
-                        Err(onyx_metadb::MetaDbError::Corruption(
-                            "onyx blockmap decode failed".into(),
-                        ))
-                    }
+        // reclaim gate (`referenced_extents`) scans tree ∪ l2p_buffer too; the
+        // free-list builder MUST use the same read-view or it frees exactly what
+        // the reclaim gate would protect.
+        //
+        // Snapshots are part of it: a block the volume has overwritten since
+        // the snapshot is reachable from nowhere else, and the restart that
+        // forgets it hands it to the next writer.
+        self.db.scan_l2p_reachable_parallel(threads, |value| {
+            let decoded = decode_l2p_value(value).map_err(undecodable)?;
+            if !decoded.is_zero() {
+                for pba in decoded.physical_pbas(crate::types::BLOCK_SIZE) {
+                    crate::space::free_trace::mark_reserved_blockmap(pba);
+                    mark(pba);
                 }
-            });
-            if let Some(err) = decode_error {
-                return Err(err);
             }
-            scan_result?;
-        }
+            Ok(())
+        })?;
         // Also reserve PBAs referenced by the dedup_index. A promoted dedup
         // entry (hash → pba) keeps its block alive at rc>0 even after every L2P
         // sharer LBA has been overwritten (until orphan-reclaim demotes it).
@@ -1711,18 +1801,18 @@ impl MetadbBackend {
         // a flood of dedup verify mismatches ("dedup entry overlaps free
         // extent"). rebuild rebuilds only the allocator free list (not refcount),
         // so the freed block still has rc>0 and the two views desynchronize.
-        for (_, entry) in self.iter_dedup_entries()? {
+        self.db.for_each_dedup_parallel(threads, |_hash, value| {
+            let entry = decode_dedup_value(value).map_err(undecodable)?;
             for pba in entry
                 .to_blockmap_value()
                 .physical_pbas(crate::types::BLOCK_SIZE)
             {
                 crate::space::free_trace::mark_reserved_dedup(pba);
-                blocks.push((pba, 1));
+                mark(pba);
             }
-        }
-        blocks.sort_unstable_by_key(|(pba, _)| *pba);
-        blocks.dedup_by_key(|(pba, _)| *pba);
-        Ok(blocks)
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub(crate) fn sync_durable(&self) -> OnyxResult<u64> {
@@ -1809,29 +1899,18 @@ impl MetadbBackend {
 
     pub(crate) fn scan_dedup_skipped(
         &self,
-        limit: usize,
-    ) -> OnyxResult<Vec<(String, Lba, BlockmapValue)>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let volumes = self.list_volumes()?;
-        let mut results = Vec::new();
-        for volume in volumes {
-            let ord = self.volume_ordinal(&volume.id)?;
-            let lba_count = volume.size_bytes / u64::from(volume.block_size);
-            for item in self.db.range(ord, 0..lba_count)? {
-                let (lba, value) = item?;
-                let value = decode_l2p_value(value)?;
-                if value.flags & FLAG_DEDUP_SKIPPED == 0 {
-                    continue;
-                }
-                results.push((volume.id.0.clone(), Lba(lba), value));
-                if results.len() >= limit {
-                    return Ok(results);
-                }
+        vol_id: &VolumeId,
+        start: Lba,
+        count: u64,
+    ) -> OnyxResult<Vec<(Lba, BlockmapValue)>> {
+        let mut skipped = Vec::new();
+        self.scan_blockmap_range(vol_id, start, count, &mut |lba, value| {
+            if value.flags & FLAG_DEDUP_SKIPPED != 0 {
+                skipped.push((lba, value));
             }
-        }
-        Ok(results)
+        })?;
+        skipped.sort_unstable_by_key(|(lba, _)| lba.0);
+        Ok(skipped)
     }
 
     pub(crate) fn update_blockmap_flags(
@@ -1952,6 +2031,17 @@ impl MetadbBackend {
         // `rc >= 1` from the prior DedupPut) keep the guard as a
         // belt-and-suspenders defense against a concurrent
         // FreePbas-driven decref-to-zero.
+        //
+        // A full index takes no more promotes. The hits still remap: with the
+        // entry missing, their target is held by its mappings alone, like any
+        // block. (Without authoritative refcounts it would be held by nothing,
+        // so there the put has to go in and take its chances.)
+        let promote_entries =
+            if self.rc_authoritative_reclaim() && !self.db.dedup_index_has_room() {
+                &[]
+            } else {
+                promote_entries
+            };
         let promote_hashes: std::collections::HashSet<ContentHash> =
             promote_entries.iter().map(|(h, _)| *h).collect();
         let mut tx = self.db.begin();

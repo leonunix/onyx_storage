@@ -1,11 +1,12 @@
-//! Dual-index free-extent set: the address-ordered `BTreeSet<Extent>` stays the
-//! authority (every overlap/covering/first-by-address query is unchanged), plus
-//! a `(count, start)` side index so "lowest-address extent with count >= K"
-//! (first-fit-by-address) is O(D·log N) instead of an O(N) walk of the whole
-//! fragment belt under the global free lock (D = distinct extent sizes >= K
-//! present).
+//! The free extents of one pool, answering "lowest-address extent with count
+//! >= K" without walking the fragment belt under the region lock.
 //!
-//! ⚠ SELECTION MUST STAY FIRST-FIT-BY-ADDRESS. The side index is used only to
+//! Extents are kept by length: short runs ([`short_runs`]) in bitmaps whose
+//! memory is bounded by the address range, long ones ([`long_runs`]) in tree
+//! sets. On an aged pool nearly every free run is a few blocks long; as tree
+//! entries the ~10^9 runs of a 49 TiB device would need on the order of 100 GB.
+//!
+//! ⚠ SELECTION MUST STAY FIRST-FIT-BY-ADDRESS. The indexes are used only to
 //! *find* the lowest-address candidate faster — never to prefer a
 //! smallest-sufficient (best-fit) extent. A size-indexed best-fit
 //! deterministically corrupts the metadb L2P leaf codec (it assumes dense,
@@ -13,138 +14,65 @@
 //! `compact_in_place`, 0/3 first-fit). The shadow property tests in this file
 //! pin query-for-query equivalence with the plain linear scan.
 
-use std::collections::BTreeSet;
-use std::ops::Bound;
+mod long_runs;
+mod short_runs;
 
 use crate::space::extent::Extent;
 use crate::types::Pba;
+use long_runs::LongRuns;
+use short_runs::ShortRuns;
+
+/// Runs of at least this many blocks are "long". Keeps a short run inside two
+/// bitmap chunks, and the number of long runs below `free blocks / 512`.
+const SHORT_RUN_LIMIT: u32 = 512;
 
 pub(crate) struct FreeSet {
-    /// Authority. `Extent`'s `Ord` is start-only, so iteration is by address.
-    by_addr: BTreeSet<Extent>,
-    /// Side index mirroring `by_addr` exactly: one `(count, start)` per extent.
-    /// Starts are unique (at most one extent per start in `by_addr`), so the
-    /// pairs are unique too.
-    by_size: BTreeSet<(u32, u64)>,
-    /// Engine RAID geometry `(stripe_blocks, phase)`, fixed at startup. When
-    /// set (stripe > 1), `by_eff` is maintained and `first_fit_aligned` for
-    /// THIS geometry is a size-class cursor jump instead of a scan.
+    short: ShortRuns,
+    long: LongRuns,
+    /// Engine RAID geometry `(stripe_blocks, phase)`, fixed at startup.
     geom: Option<(u32, u32)>,
-    /// Effective-aligned-capacity index for the configured geometry: one
-    /// `(count - head_pad(start), start)` per extent (saturating at 0). An
-    /// extent can host an aligned `need`-carve iff `eff >= need`, so
-    /// "lowest-address hosting extent" is the same cursor-jump argmin as
-    /// [`Self::first_fit`] — this kills the fragmented-belt pathology where
-    /// millions of misaligned tight fragments were linearly slack-checked
-    /// under the global free lock (65 ms/call at 3M fragments, box-measured
-    /// as multi-second front-end stalls).
-    by_eff: BTreeSet<(u32, u64)>,
-    /// Σ count over `by_addr` — free blocks IN THIS SET (excludes lane-cached
-    /// extents, which are drained out; the global `free_blocks` atomic counts
-    /// those too, so ratios must use this field for a consistent denominator).
-    blocks_total: u64,
-    /// Σ floor(eff_count / stripe) * stripe over `by_addr` — WHOLE-stripe
-    /// aligned capacity for the configured geometry; 0 when `geom` is None.
-    /// The stripe-floor matters: a confetti belt of 3-block fragments has
-    /// nonzero raw eff (eff = count − head_pad) but can host zero stripe
-    /// writes, so summing raw eff would overstate capability ~33% and mask
-    /// the defrag trigger. `stripe_capacity / blocks_total` = fraction of the
-    /// free pool usable by stripe-aligned carves.
-    stripe_capacity: u64,
 }
 
 impl FreeSet {
     pub(crate) fn new() -> Self {
         Self {
-            by_addr: BTreeSet::new(),
-            by_size: BTreeSet::new(),
+            short: ShortRuns::new(),
+            long: LongRuns::new(),
             geom: None,
-            by_eff: BTreeSet::new(),
-            blocks_total: 0,
-            stripe_capacity: 0,
-        }
-    }
-
-    /// eff floored to whole stripes — this extent's usable aligned capacity.
-    fn stripe_floor(eff: u32, stripe: u32) -> u64 {
-        (eff / stripe) as u64 * stripe as u64
-    }
-
-    /// Build from an already-built address set (rebuild_from_metadata path).
-    /// Keeps the previously-configured geometry (rebuild happens after
-    /// startup wiring).
-    pub(crate) fn from_addr_set(by_addr: BTreeSet<Extent>) -> Self {
-        let by_size = by_addr.iter().map(|e| (e.count, e.start.0)).collect();
-        let blocks_total = by_addr.iter().map(|e| e.count as u64).sum();
-        Self {
-            by_addr,
-            by_size,
-            geom: None,
-            by_eff: BTreeSet::new(),
-            blocks_total,
-            stripe_capacity: 0,
         }
     }
 
     /// Configure the engine's fixed RAID geometry and (re)build the
-    /// effective-capacity index. Idempotent; `stripe <= 1` clears it.
+    /// aligned-capacity indexes. Idempotent; `stripe <= 1` clears it.
     pub(crate) fn set_geometry(&mut self, stripe: u32, phase: u32) {
-        if stripe <= 1 {
-            self.geom = None;
-            self.by_eff.clear();
-            self.stripe_capacity = 0;
-            return;
-        }
-        if self.geom == Some((stripe, phase)) && self.by_eff.len() == self.by_addr.len() {
-            // by_eff (and therefore stripe_capacity) is maintained whenever
-            // geom is set, so both are already correct here.
-            debug_assert_eq!(
-                self.stripe_capacity,
-                self.by_eff
-                    .iter()
-                    .map(|&(eff, _)| Self::stripe_floor(eff, stripe))
-                    .sum::<u64>()
-            );
-            return;
-        }
-        self.geom = Some((stripe, phase));
-        let mut capacity = 0u64;
-        self.by_eff = self
-            .by_addr
-            .iter()
-            .map(|e| {
-                let eff = Self::eff_count(*e, stripe, phase);
-                capacity += Self::stripe_floor(eff, stripe);
-                (eff, e.start.0)
-            })
-            .collect();
-        self.stripe_capacity = capacity;
+        self.geom = (stripe > 1).then_some((stripe, phase));
+        self.short.set_geometry(stripe, phase);
+        self.long.set_geometry(stripe, phase);
     }
 
     pub(crate) fn geometry(&self) -> Option<(u32, u32)> {
         self.geom
     }
 
-    /// Blocks usable for an aligned carve starting at/after `align_up(start)`:
-    /// `count - head_pad(start)`, saturating at 0.
-    fn eff_count(e: Extent, stripe: u32, phase: u32) -> u32 {
-        let head = head_pad(e.start.0, stripe as u64, phase as u64);
-        e.count.saturating_sub(head as u32)
-    }
-
-    /// Read-only view for the overlap/covering/range logic that predates the
-    /// side index and must stay byte-for-byte identical.
-    pub(crate) fn by_addr(&self) -> &BTreeSet<Extent> {
-        &self.by_addr
-    }
-
     pub(crate) fn len(&self) -> usize {
-        self.by_addr.len()
+        self.short.len() + self.long.len()
     }
 
-    /// Σ count over the set — O(1) maintained aggregate (excludes lane caches).
+    /// Σ count over the set — free blocks IN THIS SET (excludes lane-cached
+    /// extents, which are drained out; the global `free_blocks` atomic counts
+    /// those too, so ratios must use this for a consistent denominator).
     pub(crate) fn blocks_total(&self) -> u64 {
-        self.blocks_total
+        self.short.blocks_total() + self.long.blocks_total()
+    }
+
+    /// Whole-stripe aligned capacity for the configured geometry; 0 when none
+    /// is set. The stripe-floor matters: a confetti belt of 3-block fragments
+    /// has nonzero raw aligned capacity but can host zero stripe writes, so
+    /// summing the raw value would overstate capability ~33% and mask the
+    /// defrag trigger. `stripe_capacity / blocks_total` = fraction of the free
+    /// pool usable by stripe-aligned carves.
+    pub(crate) fn stripe_capacity(&self) -> u64 {
+        self.short.stripe_capacity() + self.long.stripe_capacity()
     }
 
     /// True when this set holds exactly `range` and nothing else.
@@ -155,70 +83,109 @@ impl FreeSet {
     /// that publishes a whole range as free on. A block counter is a derived
     /// aggregate and can drift; the set contents are the authority.
     pub(crate) fn is_exactly(&self, range: Extent) -> bool {
-        self.by_addr.len() == 1
-            && self
-                .by_addr
-                .first()
-                .is_some_and(|e| e.start == range.start && e.count == range.count)
+        self.len() == 1 && self.first() == Some(range)
     }
 
-    /// Whole-stripe aligned capacity for the configured geometry — O(1)
-    /// maintained aggregate; 0 when no geometry is set.
-    pub(crate) fn stripe_capacity(&self) -> u64 {
-        self.stripe_capacity
+    /// The lowest-address run starting at or after `pba`.
+    fn next_from(&self, pba: Pba) -> Option<Extent> {
+        let long = self.long.by_addr().range(Extent::single(pba)..).next();
+        lower(self.short.next_from(pba.0), long.copied())
+    }
+
+    /// The runs starting at or after `from`, in address order.
+    pub(crate) fn runs_from(&self, mut from: Pba) -> impl Iterator<Item = Extent> + '_ {
+        std::iter::from_fn(move || {
+            let run = self.next_from(from)?;
+            from = Pba(run.start.0 + 1);
+            Some(run)
+        })
+    }
+
+    /// Every run, in address order.
+    pub(crate) fn runs(&self) -> impl Iterator<Item = Extent> + '_ {
+        self.runs_from(Pba(0))
+    }
+
+    /// The run with the greatest start `<= pba`, if it contains `pba` or ends
+    /// exactly there.
+    pub(crate) fn reaching(&self, pba: Pba) -> Option<Extent> {
+        let long = self
+            .long
+            .by_addr()
+            .range(..=Extent::single(pba))
+            .next_back()
+            .copied()
+            .filter(|run| run.end_pba() >= pba);
+        // Runs are disjoint, so both can reach `pba` only when one ends there
+        // and the other starts there.
+        match (self.short.reaching(pba.0), long) {
+            (Some(a), Some(b)) => Some(if a.start > b.start { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The run starting exactly at `pba`.
+    pub(crate) fn starting_at(&self, pba: Pba) -> Option<Extent> {
+        self.reaching(pba).filter(|run| run.start == pba)
+    }
+
+    /// The runs sharing a block with `extent`, in address order.
+    pub(crate) fn runs_overlapping(&self, extent: Extent) -> impl Iterator<Item = Extent> + '_ {
+        let first = self
+            .reaching(extent.start)
+            .filter(|run| run.start < extent.start && run.end_pba() > extent.start);
+        first.into_iter().chain(
+            self.runs_from(extent.start)
+                .take_while(move |run| run.start < extent.end_pba()),
+        )
+    }
+
+    /// The lowest-address run sharing a block with `extent`.
+    pub(crate) fn overlapping(&self, extent: Extent) -> Option<Extent> {
+        self.runs_overlapping(extent).next()
+    }
+
+    /// Blocks of `extent` that are free in this set.
+    pub(crate) fn overlap_blocks(&self, extent: Extent) -> u64 {
+        self.runs_overlapping(extent)
+            .map(|run| run.end_pba().min(extent.end_pba()).0 - run.start.max(extent.start).0)
+            .sum()
     }
 
     /// Plain insert (no coalescing) — for split remainders that are never
     /// adjacent to another free extent by construction.
-    /// Insert an extent whose start is not already present.
     ///
-    /// The precondition used to be a `debug_assert!` only, which made a
-    /// violation SILENT in release: `Extent`'s `Ord` is start-only, so
-    /// `by_addr.insert` kept the OLD extent while `by_size` / `by_eff` /
-    /// `blocks_total` all took the NEW one. That leaves two corruptions the
-    /// callers cannot see —
-    ///
-    /// * a ghost `(count, start)` in `by_size` for a span `by_addr` does not
-    ///   hold, so `first_fit` hands out an extent that is not free (the exact
-    ///   double-allocation the [`Self::remove`] doc warns about), and
-    /// * an inflated `blocks_total`, which is what a defrag quarantine's
-    ///   completion gate reads — an over-count lets a window with LIVE blocks
-    ///   in it look fully free and get published into the allocatable pool.
-    ///
-    /// Both end in foreground `CRC mismatch` on an LBA whose mapping is intact.
-    /// So the collision is handled explicitly now: keep the larger span (the
-    /// only choice that cannot shrink free space below what a caller already
-    /// believes is free), count it exactly once, and log — a collision is
-    /// always an upstream bug worth seeing, never a routine event.
+    /// The run must overlap nothing stored. A violation is always an upstream
+    /// bug worth seeing, so it is logged; and it is folded, because storing
+    /// both runs would hand the shared blocks to two writers and inflate
+    /// `blocks_total`, which lets a defrag quarantine holding LIVE blocks look
+    /// fully free. Both ended in foreground `CRC mismatch` on an LBA whose
+    /// mapping was intact (2026-08-12).
     pub(crate) fn insert(&mut self, extent: Extent) {
-        if let Some(existing) = self.by_addr.get(&extent).copied() {
+        if let Some(existing) = self.overlapping(extent) {
             tracing::error!(
                 start = extent.start.0,
+                blocks = extent.count,
+                existing_start = existing.start.0,
                 existing_blocks = existing.count,
-                new_blocks = extent.count,
-                "FreeSet::insert: duplicate start — folding instead of corrupting the indexes"
+                "FreeSet::insert: run overlaps an already-free run — folding instead of \
+                 corrupting the indexes"
             );
-            if extent.count <= existing.count {
-                return;
-            }
-            self.remove(&existing);
+            self.coalesce_insert(extent);
+            return;
         }
-        self.by_addr.insert(extent);
-        self.by_size.insert((extent.count, extent.start.0));
-        self.blocks_total += extent.count as u64;
-        if let Some((stripe, phase)) = self.geom {
-            let eff = Self::eff_count(extent, stripe, phase);
-            self.by_eff.insert((eff, extent.start.0));
-            self.stripe_capacity += Self::stripe_floor(eff, stripe);
-        }
-        debug_assert_eq!(self.by_addr.len(), self.by_size.len());
+        self.store(extent);
     }
 
-    /// Remove an extent. The probe is matched by START (that is `Extent`'s
-    /// `Ord`); the by_size entry is removed using the count of the extent
-    /// actually stored, so a count-mismatched probe can never leave a stale
-    /// `(count, start)` behind (a stale entry would let `first_fit` hand out a
-    /// ghost extent → double allocation).
+    fn store(&mut self, extent: Extent) {
+        if extent.count < SHORT_RUN_LIMIT {
+            self.short.insert(extent);
+        } else {
+            self.long.insert(extent);
+        }
+    }
+
+    /// Remove the extent starting where `extent` does.
     pub(crate) fn remove(&mut self, extent: &Extent) -> bool {
         self.take(extent).is_some()
     }
@@ -230,271 +197,106 @@ impl FreeSet {
     /// planned: the probe only matches by start, so an intervening coalesce can
     /// leave a different span at that address. Acting on the planned count would
     /// hand out or re-insert blocks that were never in the run — a double
-    /// allocation. The count mismatch used to be a `debug_assert` only.
+    /// allocation.
     pub(crate) fn take(&mut self, extent: &Extent) -> Option<Extent> {
-        match self.by_addr.take(extent) {
-            Some(taken) => {
-                if taken.count != extent.count {
-                    tracing::warn!(
-                        start = extent.start.0,
-                        probe_blocks = extent.count,
-                        stored_blocks = taken.count,
-                        "FreeSet::take: probe count differs from the stored run"
-                    );
-                }
-                let removed = self.by_size.remove(&(taken.count, taken.start.0));
-                debug_assert!(
-                    removed,
-                    "FreeSet: by_size missing ({}, {})",
-                    taken.count, taken.start.0
-                );
-                self.blocks_total -= taken.count as u64;
-                if let Some((stripe, phase)) = self.geom {
-                    let eff = Self::eff_count(taken, stripe, phase);
-                    let removed_eff = self.by_eff.remove(&(eff, taken.start.0));
-                    debug_assert!(
-                        removed_eff,
-                        "FreeSet: by_eff missing start {}",
-                        taken.start.0
-                    );
-                    self.stripe_capacity -= Self::stripe_floor(eff, stripe);
-                }
-                debug_assert_eq!(self.by_addr.len(), self.by_size.len());
-                Some(taken)
-            }
-            None => None,
+        let taken = self
+            .short
+            .take(extent.start)
+            .or_else(|| self.long.take(extent.start))?;
+        if taken.count != extent.count {
+            tracing::warn!(
+                start = extent.start.0,
+                probe_blocks = extent.count,
+                stored_blocks = taken.count,
+                "FreeSet::take: probe count differs from the stored run"
+            );
         }
+        Some(taken)
     }
 
     /// Lowest-address extent (any size).
     pub(crate) fn first(&self) -> Option<Extent> {
-        self.by_addr.iter().next().copied()
+        self.next_from(Pba(0))
     }
 
     /// FIRST-FIT-BY-ADDRESS: the lowest-address extent with `count >=
-    /// min_count`. Exactly equivalent to
-    /// `by_addr.iter().find(|e| e.count >= min_count)` — both compute the
-    /// minimum start over the same candidate set — but via a cursor jump over
-    /// the distinct size classes in `by_size` (each class's first entry is that
-    /// class's lowest address) instead of walking the fragment belt.
+    /// min_count`, exactly `runs().find(|e| e.count >= min_count)`.
     pub(crate) fn first_fit(&self, min_count: u32) -> Option<Extent> {
-        // When even the SMALLEST extent in the set is big enough, the candidate
-        // set is the whole set and the address-argmin is simply the lowest-address
-        // extent — two descents instead of one per distinct size class.
-        //
-        // This is not a corner case, it is the hot path: `stripe_reserve` holds
-        // only stripe-aligned extents whose count is a multiple of `stripe` (the
-        // `insert_classified` invariant), and the flush writer asks for exactly
-        // one stripe, so every reserve extent qualifies on every call. Box-scale
-        // bench (`aged_pool_bench`, 24.6 M extents): the walk cost 7.3 us/call at
-        // 64 distinct reserve size classes, all of it inside the global free lock.
-        if self
-            .by_size
-            .first()
-            .is_some_and(|&(smallest, _)| smallest >= min_count)
-        {
-            return self.first();
-        }
-        let mut best: Option<(u64, u32)> = None;
-        let mut lower = Bound::Included((min_count, 0u64));
-        while let Some(&(count, start)) = self.by_size.range((lower, Bound::Unbounded)).next() {
-            if best.is_none_or(|(bs, _)| start < bs) {
-                best = Some((start, count));
-            }
-            // Skip the rest of this size class. Exclusive bound on (count,
-            // u64::MAX) instead of (count + 1, 0): count == u32::MAX is legal
-            // (rebuild splits >16 TiB gaps into u32::MAX extents) and must not
-            // overflow.
-            lower = Bound::Excluded((count, u64::MAX));
-        }
-        best.map(|(start, count)| Extent::new(Pba(start), count))
-    }
-
-    /// Lowest-address extent that can satisfy `min_count` but contributes no
-    /// whole-stripe capacity under the configured geometry. Small allocations
-    /// use this before ordinary first-fit so confetti is consumed ahead of the
-    /// scarce runs that can serve full-stripe writers.
-    ///
-    /// `by_eff` makes this bounded by the number of effective-size classes
-    /// below one stripe (512 on the box profile), not by the extent count.
-    pub(crate) fn first_fit_non_stripe(&self, min_count: u32) -> Option<Extent> {
-        let (stripe, _) = self.geom?;
-        if min_count == 0 || min_count >= stripe {
-            return None;
-        }
-
-        let mut best: Option<u64> = None;
-        let mut lower = Bound::Included((min_count, 0u64));
-        let upper = Bound::Excluded((stripe, 0u64));
-        while let Some(&(eff, start)) = self.by_eff.range((lower, upper)).next() {
-            if best.is_none_or(|best_start| start < best_start) {
-                best = Some(start);
-            }
-            lower = Bound::Excluded((eff, u64::MAX));
-        }
-        best.map(|start| {
-            *self
-                .by_addr
-                .get(&Extent::single(Pba(start)))
-                .expect("by_eff start must exist in by_addr")
-        })
+        lower(
+            self.short.first_fit(min_count),
+            self.long.first_fit(min_count),
+        )
     }
 
     /// FIRST-FIT-BY-ADDRESS over the stripe-carve predicate: the
     /// lowest-address extent that can host an aligned `need`-block carve
-    /// (`need` a multiple of `stripe`, alignment `(pba + phase) % stripe == 0`).
+    /// (`need` a multiple of `stripe`, alignment `(pba + phase) % stripe == 0`),
+    /// i.e. whose [`eff_count`] is at least `need`.
     ///
-    /// Equivalent to `by_addr.iter().find(|e| carve_aligned_from_run(e, need,
-    /// stripe, phase).is_some())`. Carve succeeds iff
-    /// `count >= need + head(start)` with `head ∈ [0, stripe-1]`, so the
-    /// hosting set is exactly:
-    ///   - every extent with `count >= need + stripe - 1` (hosts regardless of
-    ///     start) — found via `first_fit`; this branch is correctness-required,
-    ///     not an optimization (the no-lane direct path and the lock-release
-    ///     window between a failed refill and this fallback can both see big
-    ///     runs), and
-    ///   - extents with `count ∈ [need, need+stripe-2]` whose start passes the
-    ///     slack check — per size class the slack bound is fixed and starts
-    ///     ascend, so the first passing entry is that class's argmin.
-    ///
-    /// The answer is the address-argmin over both.
-    ///
-    /// When `(stripe, phase)` matches the configured geometry this is a pure
-    /// cursor jump over `by_eff` (hosting ⟺ `eff >= need`) — O(D·log N) even
-    /// when the belt is millions of misaligned tight fragments. The
-    /// slack-check scan below remains as the geometry-mismatch fallback
-    /// (tests / hypothetical multi-geometry callers): identical selection,
-    /// but O(class size) on a hostless fragmented belt — never let a hot path
-    /// take it (the 2026-07-03 oscillation was exactly this scan at 65 ms/call
-    /// under the global free lock).
+    /// Indexed only for the configured geometry. Another one (tests,
+    /// hypothetical multi-geometry callers) gets the same answer from a scan of
+    /// the runs long enough — never let a hot path take it: in 2026-07 that scan
+    /// cost 65 ms/call under the global free lock.
     pub(crate) fn first_fit_aligned(&self, need: u32, stripe: u32, phase: u32) -> Option<Extent> {
         debug_assert!(stripe > 1 && need > 0 && need.is_multiple_of(stripe));
-        if self.geom == Some((stripe, phase)) {
-            // Same short-circuit as `first_fit`, over the hosting predicate:
-            // hosting ⟺ `eff >= need`, so if the smallest `eff` in the set
-            // already hosts, every extent hosts and the answer is the
-            // lowest-address one.
-            if self
-                .by_eff
-                .first()
-                .is_some_and(|&(smallest_eff, _)| smallest_eff >= need)
-            {
-                return self.first();
-            }
-            // Cursor jump over distinct eff classes >= need; each class's
-            // first entry is that class's lowest address; argmin over classes.
-            let mut best: Option<(u64, u32)> = None;
-            let mut lower = Bound::Included((need, 0u64));
-            while let Some(&(eff, start)) = self.by_eff.range((lower, Bound::Unbounded)).next() {
-                if best.is_none_or(|(bs, _)| start < bs) {
-                    best = Some((start, eff));
-                }
-                lower = Bound::Excluded((eff, u64::MAX));
-            }
-            return best.map(|(start, _)| {
-                // Return the stored extent (count from by_addr, not eff).
-                *self
-                    .by_addr
-                    .get(&Extent::single(Pba(start)))
-                    .expect("by_eff start must exist in by_addr")
-            });
-        }
-
-        let mut best: Option<Extent> = self.first_fit(need.saturating_add(stripe - 1));
-        // Tight classes: count in [need, need+stripe-2]. Guard the upper bound
-        // against u32 overflow (need close to u32::MAX).
-        let tight_end = need.saturating_add(stripe - 1); // exclusive
-        for count in need..tight_end {
-            // Within one class the max hostable head is fixed: head <= count - need.
-            let max_head = (count - need) as u64;
-            for &(_, start) in self.by_size.range((count, 0u64)..(count, u64::MAX)) {
-                if best.is_some_and(|b| b.start.0 <= start) {
-                    // Every later entry in this class has a larger start; no
-                    // improvement possible here.
-                    break;
-                }
-                let head = head_pad(start, stripe as u64, phase as u64);
-                if head <= max_head {
-                    best = Some(Extent::new(Pba(start), count));
-                    break; // first passing entry is this class's argmin
-                }
-            }
-        }
-        best
+        lower(
+            self.short.first_fit_aligned(need, stripe, phase),
+            self.long.first_fit_aligned(need, stripe, phase),
+        )
     }
 
-    /// Runs of at least `min_count` blocks, WIDEST FIRST.
+    /// Runs of at least `min_count` blocks, WIDEST FIRST (highest address first
+    /// among equals).
     ///
     /// The supply side of design D1: a first-fit-by-address refill on an aged pool
     /// picks up the low-address singletons that a live block has pinned, which
     /// box-measured as 13 blocks (2.1 stripes) per run — so the write bundles it
     /// can then build are 2 stripes wide no matter how big the cap is. Walking
-    /// `by_size` backwards hands the refill the region's intact material instead.
+    /// by size hands the refill the region's intact material instead.
+    ///
+    /// Gathers and sorts the qualifying short runs on every call: acceptable for
+    /// the off-by-default bias, not for a default path.
     ///
     /// ⚠ Only the stripe-reserve refill may use this, and only inside ONE region
     /// (`storage.stripe_refill_width_bias`). A GLOBAL widest-first pick is the
     /// best-fit policy that once corrupted the metadb L2P leaf codec by scattering
-    /// a leaf's PBAs across the whole address space; confined to a region the span
-    /// is bounded by the region (~200 MiB at 2048 regions), orders of magnitude
-    /// under leaf v5's 16 TiB limit.
+    /// a leaf's PBAs across the whole address space.
     pub(crate) fn widest_first(&self, min_count: u32) -> impl Iterator<Item = Extent> + '_ {
-        self.by_size
-            .range((min_count, 0)..)
-            .rev()
-            .map(|&(count, start)| Extent::new(Pba(start), count))
+        let mut short: Vec<Extent> = std::iter::successors(self.short.next_from(0), |run| {
+            self.short.next_from(run.start.0 + 1)
+        })
+        .filter(|run| run.count >= min_count)
+        .collect();
+        short.sort_unstable_by_key(|run| std::cmp::Reverse((run.count, run.start)));
+        self.long.widest_first(min_count).chain(short)
     }
 
-    /// Largest extent. Matches the old `iter().max_by_key(|e| e.count)`
-    /// last-wins tie semantics: `by_size.last()` is (max count, max start).
+    /// Largest extent; the highest-address one among equals.
     pub(crate) fn largest(&self) -> Option<Extent> {
-        self.by_size
-            .last()
-            .map(|&(count, start)| Extent::new(Pba(start), count))
+        self.long.largest().or_else(|| self.short.largest())
     }
 
-    /// Insert an extent and merge it with the adjacent-before/after free runs
-    /// (identical semantics to the old `coalesce_and_insert`).
     /// Insert `new`, folding it together with every stored run it touches.
     ///
     /// Folds OVERLAP as well as adjacency. Stored runs are disjoint by
     /// invariant, so an overlap means a caller released a block that was
     /// already free here; absorbing it keeps the set disjoint and
-    /// `blocks_total` equal to the number of distinct free blocks. The old
-    /// adjacency-only version left the overlapping pair in place, which both
-    /// over-counted `blocks_total` (a defrag quarantine could then look
-    /// complete while still holding a live block) and let `first_fit` hand the
-    /// shared blocks to two writers. An overlap is always an upstream bug, so
-    /// it is logged rather than absorbed quietly.
+    /// `blocks_total` equal to the number of distinct free blocks. An overlap is
+    /// always an upstream bug, so it is logged rather than absorbed quietly.
     pub(crate) fn coalesce_insert(&mut self, new: Extent) {
         let mut merged_start = new.start.0;
         let mut merged_end = new.end_pba().0;
         let mut overlapped = false;
 
-        // At most one stored run can reach into `merged_start` from below.
-        // `Extent`'s Ord is start-only, so `..=` also catches a run stored at
-        // exactly `merged_start` (the duplicate-start case).
-        if let Some(before) = self
-            .by_addr
-            .range(..=Extent::single(Pba(merged_start)))
-            .next_back()
-            .copied()
-        {
-            if before.end_pba().0 >= merged_start {
-                overlapped |= before.end_pba().0 > merged_start;
-                merged_start = before.start.0;
-                merged_end = merged_end.max(before.end_pba().0);
-                self.remove(&before);
-            }
+        // At most one stored run contains or ends at `merged_start`, one starting
+        // there included.
+        if let Some(before) = self.reaching(Pba(merged_start)) {
+            overlapped |= before.end_pba().0 > merged_start;
+            merged_start = before.start.0;
+            merged_end = merged_end.max(before.end_pba().0);
+            self.remove(&before);
         }
-
-        // Absorb every run that starts at or before the growing end. Each
-        // iteration removes one stored run, so this terminates.
-        while let Some(after) = self
-            .by_addr
-            .range(Extent::single(Pba(merged_start + 1))..)
-            .next()
-            .copied()
-        {
+        while let Some(after) = self.next_from(Pba(merged_start)) {
             if after.start.0 > merged_end {
                 break;
             }
@@ -514,7 +316,7 @@ impl FreeSet {
             );
         }
 
-        self.insert(Extent::new(
+        self.store(Extent::new(
             Pba(merged_start),
             (merged_end - merged_start) as u32,
         ));
@@ -530,59 +332,43 @@ impl FreeSet {
     /// Test-only full cross-index verification.
     #[cfg(test)]
     pub(crate) fn assert_consistent(&self) {
-        assert_eq!(self.by_addr.len(), self.by_size.len());
-        for e in &self.by_addr {
-            assert!(
-                self.by_size.contains(&(e.count, e.start.0)),
-                "by_size missing ({}, {})",
-                e.count,
-                e.start.0
-            );
-        }
-        assert_eq!(
-            self.blocks_total,
-            self.by_addr.iter().map(|e| e.count as u64).sum::<u64>(),
-            "blocks_total aggregate drifted"
-        );
+        self.short.assert_consistent();
+        self.long.assert_consistent();
         // Disjointness. Overlapping stored runs make `blocks_total` count a
         // block twice and let `first_fit` hand the same block to two callers,
         // which is a data-integrity bug, not an accounting one.
         let mut prev_end = 0u64;
-        for e in &self.by_addr {
+        let mut runs = 0;
+        for run in self.runs() {
             assert!(
-                e.start.0 >= prev_end,
-                "overlapping stored runs: {:?} starts before {}",
-                e,
-                prev_end
+                run.start.0 >= prev_end,
+                "overlapping stored runs: {run:?} starts before {prev_end}"
             );
-            prev_end = e.end_pba().0;
+            prev_end = run.end_pba().0;
+            runs += 1;
         }
-        if let Some((stripe, phase)) = self.geom {
-            assert_eq!(self.by_addr.len(), self.by_eff.len());
-            for e in &self.by_addr {
-                assert!(
-                    self.by_eff
-                        .contains(&(Self::eff_count(*e, stripe, phase), e.start.0)),
-                    "by_eff missing start {}",
-                    e.start.0
-                );
-            }
-            assert_eq!(
-                self.stripe_capacity,
-                self.by_addr
-                    .iter()
-                    .map(|e| Self::stripe_floor(Self::eff_count(*e, stripe, phase), stripe))
-                    .sum::<u64>(),
-                "stripe_capacity aggregate drifted"
-            );
-        } else {
-            assert!(self.by_eff.is_empty());
-            assert_eq!(
-                self.stripe_capacity, 0,
-                "stripe_capacity must be 0 without geometry"
-            );
-        }
+        assert_eq!(runs, self.len());
     }
+}
+
+/// The run with the lower start.
+fn lower(a: Option<Extent>, b: Option<Extent>) -> Option<Extent> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Blocks of `run` from its first aligned PBA on: the largest aligned carve it
+/// can host, before rounding to whole stripes.
+fn eff_count(run: Extent, stripe: u32, phase: u32) -> u32 {
+    let head = head_pad(run.start.0, stripe as u64, phase as u64);
+    run.count.saturating_sub(head as u32)
+}
+
+/// `eff` rounded down to whole stripes.
+fn stripe_floor(eff: u32, stripe: u32) -> u64 {
+    (eff / stripe) as u64 * stripe as u64
 }
 
 /// Blocks below the first aligned PBA at/after `start`
@@ -605,6 +391,7 @@ mod tests {
     use super::*;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
+    use std::collections::BTreeSet;
 
     /// The literal pre-FreeSet selection code, used as the oracle.
     fn shadow_first_fit(shadow: &BTreeSet<Extent>, k: u32) -> Option<Extent> {
@@ -801,29 +588,9 @@ mod tests {
         assert_eq!(fs.first_fit(1), Some(Extent::new(Pba(10), 4)));
     }
 
-    #[test]
-    fn non_stripe_fit_skips_capable_runs() {
-        const STRIPE: u32 = 6;
-        const PHASE: u32 = 2;
-        let mut fs = FreeSet::new();
-        fs.insert(Extent::new(Pba(10), 12)); // two aligned stripes
-        fs.insert(Extent::new(Pba(30), 5)); // effective count 1, no stripe
-        fs.insert(Extent::new(Pba(40), 4)); // effective count 2, no stripe
-        fs.set_geometry(STRIPE, PHASE);
-
-        assert_eq!(fs.first_fit(1), Some(Extent::new(Pba(10), 12)));
-        assert_eq!(
-            fs.first_fit_non_stripe(1),
-            Some(Extent::new(Pba(30), 5)),
-            "lowest non-stripe extent wins even when a capable run is lower"
-        );
-        assert_eq!(fs.first_fit_non_stripe(3), Some(Extent::new(Pba(40), 4)));
-        assert_eq!(fs.first_fit_non_stripe(STRIPE), None);
-    }
-
     /// Maintained aggregates (blocks_total / stripe_capacity) must track every
     /// mutation path: insert, remove, coalesce_insert, set_geometry (build,
-    /// idempotent early-return, re-geometry, clear), from_addr_set, and the
+    /// idempotent early-return, re-geometry, clear), and the
     /// u32::MAX extent edge. stripe_capacity floors eff to whole stripes —
     /// sub-stripe fragments contribute ZERO (they can host no stripe write).
     #[test]
@@ -873,14 +640,9 @@ mod tests {
         fs.assert_consistent();
 
         // u32::MAX extents must not overflow the u64 sums.
-        let mut fs = FreeSet::from_addr_set(
-            [
-                Extent::new(Pba(0), u32::MAX),
-                Extent::new(Pba(u32::MAX as u64), u32::MAX),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        let mut fs = FreeSet::new();
+        fs.insert(Extent::new(Pba(0), u32::MAX));
+        fs.insert(Extent::new(Pba(u32::MAX as u64), u32::MAX));
         assert_eq!(fs.blocks_total(), 2 * u32::MAX as u64);
         fs.set_geometry(STRIPE, PHASE);
         fs.assert_consistent();
@@ -943,10 +705,10 @@ mod tests {
         // Misaligned tight fragment can't host; the aligned one further up wins.
         let mut fs = FreeSet::new();
         fs.insert(Extent::new(Pba(11), 6)); // tight, misaligned -> can't host
-        fs.insert(Extent::new(Pba(16), 6)); // tight, aligned
+        fs.insert(Extent::new(Pba(22), 6)); // tight, aligned
         assert_eq!(
             fs.first_fit_aligned(6, STRIPE, PHASE),
-            Some(Extent::new(Pba(16), 6))
+            Some(Extent::new(Pba(22), 6))
         );
         assert_eq!(fs.first_fit_aligned(12, STRIPE, PHASE), None);
     }
@@ -955,7 +717,7 @@ mod tests {
     /// a plain `BTreeSet<Extent>` in lockstep; every query must select the
     /// SAME extent as the literal old linear-scan code, and the side indexes
     /// must stay perfect mirrors. Even rounds configure the engine geometry
-    /// (exercising the `by_eff` fast path); odd rounds leave it unset and
+    /// (exercising the indexed path); odd rounds leave it unset and
     /// query random geometries (exercising the slack-scan fallback).
     #[test]
     fn shadow_equivalence_random_traffic() {
@@ -1037,8 +799,107 @@ mod tests {
                     shadow.insert(Extent::new(Pba(s), (end - s) as u32));
                 }
             }
-            assert_eq!(fs.by_addr(), &shadow, "round {round} end-state");
+            assert!(
+                fs.runs().eq(shadow.iter().copied()),
+                "round {round} end-state"
+            );
             fs.assert_consistent();
+        }
+    }
+
+    /// Runs of every length around the short/long limit and the bitmap chunk
+    /// size, anywhere in a high address range, against a plain address-ordered
+    /// set: every query answers what a scan of that set answers.
+    #[test]
+    fn mixed_lengths_match_an_address_ordered_set() {
+        let mut rng = StdRng::seed_from_u64(0x0005_1021);
+        for round in 0..12u64 {
+            let mut fs = FreeSet::new();
+            let mut shadow: BTreeSet<Extent> = BTreeSet::new();
+            let stripe = [6u32, 8, 384][round as usize % 3];
+            let phase = rng.gen_range(0..stripe);
+            let late_geometry = round % 2 == 1;
+            if !late_geometry {
+                fs.set_geometry(stripe, phase);
+            }
+            let base = [0u64, 5_000_000_123][round as usize / 3 % 2];
+            let span = 40_000u64;
+            for op in 0..3_000 {
+                if late_geometry && op == 1_500 {
+                    fs.set_geometry(stripe, phase);
+                }
+                let longest = [3u32, 40, 700, 3000][rng.gen_range(0..4)];
+                let new = Extent::new(
+                    Pba(base + rng.gen_range(0..span)),
+                    rng.gen_range(1..=longest),
+                );
+                let touching: Vec<Extent> = shadow
+                    .iter()
+                    .copied()
+                    .filter(|e| e.start <= new.end_pba() && e.end_pba() >= new.start)
+                    .collect();
+                let shares = |e: &&Extent| e.start < new.end_pba() && e.end_pba() > new.start;
+                let overlapping: Vec<Extent> = touching.iter().filter(shares).copied().collect();
+                assert!(fs.runs_overlapping(new).eq(overlapping.iter().copied()));
+                assert_eq!(fs.overlapping(new), overlapping.first().copied());
+                assert_eq!(
+                    fs.overlap_blocks(new),
+                    overlapping
+                        .iter()
+                        .map(|e| e.end_pba().0.min(new.end_pba().0) - e.start.0.max(new.start.0))
+                        .sum::<u64>()
+                );
+                if rng.gen_bool(0.5) {
+                    if overlapping.is_empty() && rng.gen_bool(0.3) {
+                        // Touching runs stay separate runs.
+                        fs.insert(new);
+                        shadow.insert(new);
+                    } else if overlapping.is_empty() {
+                        fs.coalesce_insert(new);
+                        let (mut start, mut end) = (new.start.0, new.end_pba().0);
+                        if let Some(before) = touching.iter().find(|e| e.end_pba() == new.start) {
+                            shadow.remove(before);
+                            start = before.start.0;
+                        }
+                        // Upwards, the unfolded neighbours of a folded run go too.
+                        while let Some(after) = shadow.take(&Extent::single(Pba(end))) {
+                            end = after.end_pba().0;
+                        }
+                        shadow.insert(Extent::new(Pba(start), (end - start) as u32));
+                    }
+                } else if let Some(&gone) = touching.first() {
+                    assert_eq!(fs.take(&gone), Some(gone));
+                    shadow.remove(&gone);
+                } else {
+                    assert_eq!(fs.take(&new), None);
+                }
+
+                let from = Pba(base + rng.gen_range(0..span + 4_000));
+                let probe = Extent::single(from);
+                assert_eq!(fs.runs_from(from).next(), shadow.range(probe..).next().copied());
+                let below = shadow.range(..=probe).next_back().copied();
+                assert_eq!(fs.reaching(from), below.filter(|e| e.end_pba() >= from));
+                assert_eq!(fs.starting_at(from), shadow.get(&probe).copied());
+                assert_eq!(fs.largest(), shadow_largest(&shadow));
+                assert_eq!(fs.len(), shadow.len());
+                let min = [1, 5, 300, 511, 512, 513, 1500][rng.gen_range(0..7)];
+                assert_eq!(fs.first_fit(min), shadow_first_fit(&shadow, min));
+                for stripe in [stripe, 10] {
+                    let need = stripe * rng.gen_range(1..=60);
+                    assert_eq!(
+                        fs.first_fit_aligned(need, stripe, phase % stripe),
+                        shadow_first_fit_aligned(&shadow, need, stripe, phase % stripe),
+                    );
+                }
+                if op % 100 == 0 {
+                    fs.assert_consistent();
+                    assert!(fs.runs().eq(shadow.iter().copied()));
+                    let mut widest: Vec<Extent> =
+                        shadow.iter().copied().filter(|e| e.count >= min).collect();
+                    widest.sort_by_key(|e| std::cmp::Reverse((e.count, e.start)));
+                    assert!(fs.widest_first(min).eq(widest));
+                }
+            }
         }
     }
 }
@@ -1060,7 +921,7 @@ mod starve_bench {
         // 3M fragments, stride 16, sizes cycling 6..=10, starts arranged so
         // (start+PHASE)%STRIPE != 0 AND align_up(start)+6 > end (never hosts).
         let mut n = 0u64;
-        let mut start = 8u64;
+        let mut start = 16u64;
         while n < 3_000_000 {
             let count = 6 + (n % 5) as u32; // 6..=10
                                             // choose start with head_pad > count-6 => cannot host aligned 6

@@ -227,7 +227,7 @@ fn sub_stripe_release_before_next_alignment_never_expands() {
     assert_eq!(pools.free_blocks_in_pools(), 2);
     assert_eq!(pools.stripe_reserve.blocks_total(), 0);
     assert_eq!(
-        pools.general.by_addr().iter().copied().collect::<Vec<_>>(),
+        pools.general.runs().collect::<Vec<_>>(),
         vec![released]
     );
     assert!(pools
@@ -250,12 +250,11 @@ fn adjacent_u32_sized_releases_coalesce_without_count_truncation() {
     assert_eq!(pools.free_blocks_in_pools(), expected);
     assert!(pools
         .stripe_reserve
-        .by_addr()
-        .iter()
+        .runs()
         .all(|extent| extent.count.is_multiple_of(STRIPE)));
 
-    let mut runs: Vec<Extent> = pools.general.by_addr().iter().copied().collect();
-    runs.extend(pools.stripe_reserve.by_addr().iter().copied());
+    let mut runs: Vec<Extent> = pools.general.runs().collect();
+    runs.extend(pools.stripe_reserve.runs());
     runs.sort_unstable_by_key(|extent| extent.start.0);
     assert_eq!(runs.first().unwrap().start.0, start);
     assert_eq!(runs.last().unwrap().end_pba().0, start + expected);

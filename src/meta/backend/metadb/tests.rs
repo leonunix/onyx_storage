@@ -47,13 +47,105 @@ fn volume_catalog_round_trips() {
         },
     );
 
+    catalog.deleting = vec![Deletion::Volume(7), Deletion::Snapshot(7)];
     catalog.persist(&path).unwrap();
     let loaded = VolumeCatalog::load(&path).unwrap();
+    assert_eq!(loaded.deleting, catalog.deleting);
 
     let entry = loaded.by_id.get("vol-a").unwrap();
     assert_eq!(entry.ordinal, 3);
     assert_eq!(entry.config.size_bytes, 4096);
     assert_eq!(entry.config.compression, CompressionAlgo::Lz4);
+}
+
+/// A deletion that stops half way takes the volume or snapshot away all the same,
+/// and the next open can finish it.
+#[test]
+fn deletions_cut_short_are_finished_after_the_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = MetaConfig {
+        path: Some(dir.path().to_path_buf()),
+        block_cache_mb: 8,
+        dedup_cuckoo_buckets: 1024,
+        rc_authoritative_reclaim: true,
+        ..Default::default()
+    };
+    let volume = |name: &str| VolumeConfig {
+        id: VolumeId(name.to_string()),
+        size_bytes: 1 << 40,
+        block_size: 4096,
+        compression: CompressionAlgo::Lz4,
+        created_at: 10,
+        zone_count: 4,
+    };
+    // Two blocks per mapping, two chunks far apart.
+    let value = |pba: u64| BlockmapValue {
+        pba: Pba(pba),
+        compression: 0,
+        unit_compressed_size: 8192,
+        unit_original_size: 8192,
+        unit_lba_count: 2,
+        offset_in_unit: 0,
+        crc32: 1,
+        slot_offset: 0,
+        flags: 0,
+    };
+    let write = |backend: &MetadbBackend, vol: &VolumeConfig, base: u64| {
+        let batch = [(Lba(0), value(base)), (Lba(1 << 24), value(base + 2))];
+        backend.atomic_batch_write(&vol.id, &batch, 2).unwrap();
+    };
+    let (gone, kept) = (volume("gone"), volume("kept"));
+    let backend = MetadbBackend::open(&meta).unwrap();
+    let mut first = Vec::new();
+    let mut stop_after_one = |freed: Vec<RemapCleanup>| {
+        first.extend(freed);
+        Err(OnyxError::Config("enough".into()))
+    };
+    for (vol, base) in [(&gone, 10), (&kept, 20)] {
+        backend.put_volume(vol).unwrap();
+        write(&backend, vol, base);
+        backend.create_snapshot(&vol.id, "s", 1).unwrap();
+        write(&backend, vol, base + 100);
+    }
+    let begun = [
+        backend.begin_delete_volume(&gone.id).unwrap().unwrap(),
+        backend.begin_delete_snapshot(&kept.id, "s").unwrap().unwrap(),
+    ];
+    for deletion in begun {
+        let stopped = backend.finish_deletion(deletion, &mut stop_after_one);
+        assert!(stopped.unwrap_err().to_string().contains("enough"));
+    }
+    assert!(backend.get_volume(&gone.id).unwrap().is_none());
+    assert!(backend.list_snapshots(None).unwrap().is_empty());
+    // The name can be used again at once.
+    backend.put_volume(&gone).unwrap();
+    write(&backend, &gone, 300);
+    backend.sync_durable().unwrap();
+    drop(backend);
+
+    let backend = MetadbBackend::open(&meta).unwrap();
+    assert_eq!(backend.unfinished_deletions(), begun);
+    let mut freed: Vec<RemapCleanup> = first;
+    for deletion in begun {
+        backend
+            .finish_deletion(deletion, &mut |batch| {
+                freed.extend(batch);
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert!(backend.unfinished_deletions().is_empty());
+    let mut extents: Vec<(u64, u32)> = freed.iter().map(|c| (c.pba.0, c.blocks)).collect();
+    extents.sort_unstable();
+    assert_eq!(
+        extents,
+        [(10, 2), (12, 2), (20, 2), (22, 2), (110, 2), (112, 2)]
+    );
+    assert!(backend.list_snapshots(None).unwrap().is_empty());
+    let names: Vec<String> = backend.list_volumes().unwrap().into_iter().map(|v| v.id.0).collect();
+    assert_eq!(names, ["gone", "kept"]);
+    assert_eq!(backend.count_blockmap_refs_for_pba(Pba(300)).unwrap(), 1);
+    assert_eq!(backend.count_blockmap_refs_for_pba(Pba(120)).unwrap(), 1);
 }
 
 #[test]
@@ -534,10 +626,11 @@ fn dedup_entries_and_flag_scan_round_trip() {
 
     assert_eq!(backend.get_dedup(&hash).unwrap(), Some(dedup));
     assert!(backend.dedup_entry_is_live(&hash, &dedup).unwrap());
-    assert_eq!(backend.scan_dedup_skipped(8).unwrap().len(), 1);
+    let skipped = || backend.scan_dedup_skipped(&vol.id, Lba(0), 8).unwrap();
+    assert_eq!(skipped(), vec![(Lba(0), value)]);
 
     backend.update_blockmap_flags(&vol.id, Lba(0), 0).unwrap();
-    assert!(backend.scan_dedup_skipped(8).unwrap().is_empty());
+    assert!(skipped().is_empty());
 
     let replacement = BlockmapValue {
         pba: Pba(40),
@@ -620,11 +713,13 @@ fn delete_range_and_volume_report_freed_extents() {
     assert_eq!(backend.count_blockmap_refs_for_pba(Pba(100)).unwrap(), 1);
     assert_eq!(backend.get_refcount(Pba(200)).unwrap(), 2);
 
-    let freed = backend.delete_volume(&vol.id).unwrap();
-    assert!(
-        freed.is_empty(),
-        "delete volume must not free rc-positive PBA by per-LBA decref: {freed:?}"
-    );
+    let deletion = backend.begin_delete_volume(&vol.id).unwrap().unwrap();
+    backend
+        .finish_deletion(deletion, &mut |freed| {
+            assert!(freed.is_empty(), "rc-positive PBA freed by per-LBA decref: {freed:?}");
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(backend.get_refcount(Pba(100)).unwrap(), 1);
     assert!(backend.get_volume(&vol.id).unwrap().is_none());
 }
@@ -707,6 +802,16 @@ fn referenced_extents_batches_and_matches_per_pba_probe() {
         .unwrap();
     assert_eq!(all_referenced, vec![true, true, true]);
 
+    // A block only a snapshot still maps is referenced.
+    backend.create_snapshot(&vol.id, "s", 1).unwrap();
+    backend
+        .atomic_write_mapping(&vol.id, Lba(0), &mk(500))
+        .unwrap();
+    assert_eq!(
+        backend.referenced_extents(&[(Pba(100), 1), (Pba(500), 1), (Pba(501), 1)]).unwrap(),
+        vec![true, true, false]
+    );
+
     // Zero-length candidates are never referenced and don't perturb others.
     let with_zero = backend
         .referenced_extents(&[(Pba(100), 0), (Pba(100), 1)])
@@ -760,7 +865,11 @@ fn diagnostic_helpers_track_refs_and_allocated_blocks() {
     // their global rc bumped on write — only lineage events
     // (clone promotion + drop_volume) touch rc.
     assert_eq!(backend.iter_refcounts().unwrap(), Vec::<(Pba, u32)>::new());
-    assert_eq!(backend.iter_allocated_blocks().unwrap(), vec![(Pba(55), 1)]);
+    let marked = parking_lot::Mutex::new(Vec::new());
+    backend
+        .for_each_allocated_block(4, |pba| marked.lock().push(pba))
+        .unwrap();
+    assert_eq!(marked.into_inner(), vec![Pba(55)]);
     assert!(backend.has_any_blockmap_ref(Pba(55)).unwrap());
 
     backend.delete_mapping(&vol.id, Lba(0)).unwrap();

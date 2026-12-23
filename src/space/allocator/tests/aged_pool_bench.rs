@@ -137,7 +137,14 @@ pub(crate) fn build_aged_pool_parts(
         None => SpaceAllocator::new(device_blocks * BLOCK_SIZE as u64, lanes),
     };
     allocator.set_stripe_geometry(STRIPE, PHASE);
-    allocator.replace_general_regionwise(&runs.iter().copied().collect());
+    let in_use = BlockBitmap::new(device_blocks);
+    let mut end = 0;
+    for run in &runs {
+        (end..run.start.0).for_each(|pba| assert!(in_use.mark(Pba(pba))));
+        end = run.end_pba().0;
+    }
+    (end..device_blocks).for_each(|pba| assert!(in_use.mark(Pba(pba))));
+    allocator.replace_free_space(&in_use);
     let free_blocks: u64 = runs.iter().map(|r| r.count as u64).sum();
     let usable = device_blocks - RESERVED_BLOCKS;
     allocator.free_blocks.store(free_blocks, Ordering::Relaxed);
@@ -164,8 +171,7 @@ fn reserve_size_classes(allocator: &SpaceAllocator) -> usize {
             let pools = allocator.test_region_pools(idx);
             let counts: Vec<u32> = pools
                 .stripe_reserve
-                .by_addr()
-                .iter()
+                .runs()
                 .map(|e| e.count)
                 .collect();
             counts

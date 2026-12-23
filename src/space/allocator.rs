@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{OnyxError, OnyxResult};
 use crate::meta::store::MetaStore;
+use crate::space::block_bitmap::BlockBitmap;
 use crate::space::extent::Extent;
 use crate::space::free_set::FreeSet;
 use crate::space::hazard::{PbaHazardGuard, PbaHazards};
@@ -159,6 +160,10 @@ mod quarantine;
 mod reclaim;
 mod retired;
 mod stats;
+
+/// Threads for the startup rebuild: the metadata scan and the region fill. The
+/// engine serves nothing yet, so this can take as many cores as help.
+const REBUILD_THREADS: usize = 32;
 
 use layout::*;
 use pools::*;

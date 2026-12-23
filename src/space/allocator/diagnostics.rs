@@ -286,9 +286,11 @@ impl SpaceAllocator {
             break;
         }
 
-        set.insert(Extent::new(
-            Pba(merged_start),
-            (merged_end - merged_start) as u32,
-        ));
+        // Only an unsharded allocator can get past one extent's 16 TiB here.
+        while merged_start < merged_end {
+            let count = (merged_end - merged_start).min(u32::MAX as u64) as u32;
+            set.insert(Extent::new(Pba(merged_start), count));
+            merged_start += u64::from(count);
+        }
     }
 }

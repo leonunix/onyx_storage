@@ -181,7 +181,7 @@ impl SpaceAllocator {
                     start = start.0,
                     blocks = range.count,
                     free_blocks = target.free_parts.blocks_total(),
-                    free_extents = target.free_parts.by_addr().len(),
+                    free_extents = target.free_parts.len(),
                     "defrag quarantine reports itself complete but its free parts do not \
                      cover the window — refusing to publish, cancelling instead"
                 );
@@ -210,7 +210,7 @@ impl SpaceAllocator {
         let Some(target) = pools.quarantines.remove(&start.0) else {
             return false;
         };
-        let free_parts: Vec<Extent> = target.free_parts.by_addr().iter().copied().collect();
+        let free_parts: Vec<Extent> = target.free_parts.runs().collect();
         for extent in free_parts {
             pools.insert_classified(extent);
         }
