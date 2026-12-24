@@ -1124,9 +1124,7 @@ fn log_filter_from_rust_log(
 
 fn main() -> anyhow::Result<()> {
     let rust_log = std::env::var_os(tracing_subscriber::EnvFilter::DEFAULT_ENV);
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter_from_rust_log(rust_log.as_deref())?)
-        .init();
+    onyx_storage::logging::init(log_filter_from_rust_log(rust_log.as_deref())?);
 
     let cli = Cli::parse();
     let config = OnyxConfig::load(&cli.config)?;

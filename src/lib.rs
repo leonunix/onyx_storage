@@ -37,6 +37,7 @@ pub mod frontend;
 pub mod gc;
 pub mod io;
 pub mod lifecycle;
+pub mod logging;
 pub mod mem;
 pub mod meta;
 pub mod metrics;
