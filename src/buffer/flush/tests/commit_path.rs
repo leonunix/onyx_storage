@@ -2468,3 +2468,156 @@ fn raw_unit_is_split_on_a_fragmented_pool_even_if_one_run_fits() {
     drop(done_tx);
     assert_eq!(done_rx.try_iter().flatten().collect::<Vec<_>>(), vec![seq]);
 }
+
+/// An LZ4 unit of six LBAs, each of which starts with `noise` random bytes, and
+/// its data.
+fn make_lz4_unit_at(start_lba: u64, noise: usize, seq: u64) -> (CompressedUnit, Vec<u8>) {
+    let bs = BLOCK_SIZE as usize;
+    let mut x = 0x2545_F491_4F6C_DD1Du64 ^ start_lba;
+    let mut raw = vec![start_lba as u8; 6 * bs];
+    for block in raw.chunks_mut(bs) {
+        for byte in &mut block[..noise] {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *byte = (x >> 32) as u8;
+        }
+    }
+    let data = lz4_flex::block::compress(&raw);
+    let mut unit = make_unit(0, seq);
+    unit.start_lba = Lba(start_lba);
+    unit.lba_count = 6;
+    unit.original_size = raw.len() as u32;
+    unit.compression = CompressionAlgo::Lz4.to_u8();
+    unit.crc32 = crc32fast::hash(&data);
+    unit.payload = CompressedPayload::Contiguous(data);
+    unit.seq_lba_ranges = vec![(seq, Lba(start_lba), 6)];
+    (unit, raw)
+}
+
+/// Compressed units need consecutive blocks. On a pool that only has single
+/// ones they used to be retried for ever; now they are cut into blocks. Units
+/// that do fit are written as they are.
+#[test]
+fn compressed_units_no_free_run_can_hold_are_cut_into_blocks() {
+    let (meta, pool, lifecycle, allocator, io_engine, metrics, _meta_dir, _buf_tmp, _data_tmp) =
+        setup_flush_test_env();
+    fragment_to_single_blocks(&allocator, 32);
+    let free_before = allocator.free_block_count();
+
+    // Five blocks, three blocks, one block.
+    let units = [(100, 3000), (200, 1850), (300, 400)]
+        .map(|(lba, noise)| make_lz4_unit_at(lba, noise, lba));
+    for (unit, _) in &units {
+        for off in 0..6 {
+            let lba = Lba(unit.start_lba.0 + off);
+            pool.note_latest_lba_seq_for_test("flush-race", lba, unit.start_lba.0, 1);
+        }
+    }
+    let blocks = units
+        .each_ref()
+        .map(|(unit, _)| unit.payload_len().div_ceil(BLOCK_SIZE as usize));
+    assert_eq!(blocks, [5, 3, 1]);
+
+    let in_flight = Arc::new(super::FlusherInFlightTracker::default());
+    let (done_tx, done_rx) = unbounded::<Vec<u64>>();
+    let (cw_tx, cw_rx) = unbounded::<super::writer::CommitJob>();
+    BufferFlusher::write_units_batch(
+        0,
+        units.iter().map(|(unit, _)| unit.clone()).collect(),
+        vec![vec![100], vec![200], vec![300]],
+        vec![None, None, None],
+        &pool,
+        &allocator,
+        &io_engine,
+        None,
+        Some(&test_arena()),
+        &metrics,
+        &in_flight,
+        &done_tx,
+        std::slice::from_ref(&cw_tx),
+        1,
+    );
+    drop(cw_tx);
+    let candidate = crate::dedup::CandidateCache::new(8, 64);
+    drain_passthrough_commits(
+        cw_rx, &pool, &meta, &lifecycle, &allocator, &in_flight, &metrics, &done_tx, &candidate,
+    );
+
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    assert_eq!(load(&metrics.flush_errors), 0);
+    assert_eq!(load(&metrics.flush_writer_recut_units), 2);
+    assert_eq!(load(&metrics.flush_writer_recut_blocks_before), 8);
+    assert_eq!(load(&metrics.flush_writer_recut_blocks_after), 9);
+    assert_eq!(free_before - allocator.free_block_count(), 10);
+
+    let vol = VolumeId("flush-race".into());
+    let worker = ZoneWorker::new(ZoneId(0), meta.clone(), pool.clone(), io_engine.clone());
+    for (unit, raw) in &units {
+        let mut pbas = HashSet::new();
+        for (off, block) in raw.chunks(BLOCK_SIZE as usize).enumerate() {
+            let lba = Lba(unit.start_lba.0 + off as u64);
+            let mapping = meta.get_mapping(&vol, lba).unwrap().unwrap();
+            assert_eq!(mapping.physical_blocks(BLOCK_SIZE), 1);
+            pbas.insert(mapping.pba);
+            let got = worker.handle_read("flush-race", lba).unwrap().unwrap();
+            assert!(got == block, "LBA {} reads something else", lba.0);
+        }
+        let expected = match unit.start_lba.0 {
+            100 => 6,
+            200 => 3,
+            _ => 1,
+        };
+        assert_eq!(pbas.len(), expected);
+    }
+    drop(done_tx);
+    let mut done: Vec<u64> = done_rx.try_iter().flatten().collect();
+    done.sort_unstable();
+    assert_eq!(done, [100, 200, 300], "each unit completes once");
+}
+
+/// Without enough blocks for all pieces the unit is retried as a whole: nothing
+/// is reported done as written, and what was allocated for it is not lost.
+#[test]
+fn a_cut_unit_that_still_finds_no_space_is_retried() {
+    let (meta, pool, lifecycle, allocator, io_engine, metrics, _meta_dir, _buf_tmp, _data_tmp) =
+        setup_flush_test_env();
+    fragment_to_single_blocks(&allocator, 4);
+    let (unit, _) = make_lz4_unit_at(100, 3000, 9);
+    for off in 0..6 {
+        pool.note_latest_lba_seq_for_test("flush-race", Lba(100 + off), 9, 1);
+    }
+    let in_flight = Arc::new(super::FlusherInFlightTracker::default());
+    let (done_tx, done_rx) = unbounded::<Vec<u64>>();
+    let (cw_tx, cw_rx) = unbounded::<super::writer::CommitJob>();
+    BufferFlusher::write_units_batch(
+        0,
+        vec![unit],
+        vec![vec![9]],
+        vec![None],
+        &pool,
+        &allocator,
+        &io_engine,
+        None,
+        Some(&test_arena()),
+        &metrics,
+        &in_flight,
+        &done_tx,
+        std::slice::from_ref(&cw_tx),
+        1,
+    );
+    drop(cw_tx);
+    let candidate = crate::dedup::CandidateCache::new(8, 64);
+    drain_passthrough_commits(
+        cw_rx, &pool, &meta, &lifecycle, &allocator, &in_flight, &metrics, &done_tx, &candidate,
+    );
+    assert_eq!(metrics.flush_errors.load(Ordering::Relaxed), 2, "two of six pieces");
+    assert!(!in_flight.retry_ready(9), "the entry is not due before its backoff");
+    // The four that were written are mapped.
+    let vol = VolumeId("flush-race".into());
+    let mapped = (0..6).filter(|off| meta.get_mapping(&vol, Lba(100 + off)).unwrap().is_some());
+    assert_eq!(mapped.count(), 4);
+    assert_eq!(allocator.free_block_count(), 0);
+    drop(done_tx);
+    assert_eq!(done_rx.try_iter().flatten().collect::<Vec<_>>(), [9]);
+}

@@ -368,9 +368,9 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
-    /// Read or flip splitting of uncompressed units that no free run can hold
-    /// whole into one-block units. Default `on`; `off` = fail the allocation
-    /// and retry (the old behaviour).
+    /// Read or flip cutting units that no free run can hold whole into
+    /// one-block units. Default `on`; `off` = fail the allocation and retry
+    /// (the old behaviour).
     RawSplit {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,

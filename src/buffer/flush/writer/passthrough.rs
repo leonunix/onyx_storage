@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use super::*;
 use crate::error::OnyxError;
@@ -216,27 +216,53 @@ struct WriteRunAllocStats {
     alloc_calls: u64,
 }
 
-/// Select whole units that fit in `capacity`, preserving the input order.
-/// Units are never split across extents. Returns `(members, used_blocks)` and
-/// removes selected members from `remaining`.
-fn take_members_for_capacity(
-    remaining: &mut Vec<usize>,
-    blocks_per_unit: &[u32],
-    capacity: u32,
-) -> (Vec<usize>, u32) {
-    let mut selected = Vec::new();
-    let mut used = 0u32;
-    remaining.retain(|&member| {
-        let blocks = blocks_per_unit[member];
-        if blocks <= capacity.saturating_sub(used) {
-            selected.push(member);
-            used += blocks;
-            false
-        } else {
-            true
+/// Units that wait for a run of blocks: by size, each size in batch order. A
+/// batch can have thousands, and on a scattered pool every run takes one.
+struct Waiting {
+    by_blocks: BTreeMap<u32, VecDeque<usize>>,
+    blocks: u32,
+}
+
+impl Waiting {
+    fn new(units: Vec<usize>, blocks_per_unit: &[u32]) -> Self {
+        let mut waiting = Self {
+            by_blocks: BTreeMap::new(),
+            blocks: 0,
+        };
+        for unit in units {
+            let blocks = blocks_per_unit[unit];
+            waiting.by_blocks.entry(blocks).or_default().push_back(unit);
+            waiting.blocks = waiting.blocks.saturating_add(blocks);
         }
-    });
-    (selected, used)
+        waiting
+    }
+
+    /// The size of the smallest unit.
+    fn smallest(&self) -> Option<u32> {
+        self.by_blocks.first_key_value().map(|(&blocks, _)| blocks)
+    }
+
+    /// Take whole units that fit in `capacity` together, larger ones first, and
+    /// how many blocks they need. Units are never split across extents.
+    fn take(&mut self, capacity: u32) -> (Vec<usize>, u32) {
+        let mut taken = Vec::new();
+        let mut used = 0;
+        while let Some((&blocks, units)) = self.by_blocks.range_mut(..=capacity - used).next_back()
+        {
+            taken.extend(units.pop_front());
+            used += blocks;
+            if units.is_empty() {
+                self.by_blocks.remove(&blocks);
+            }
+        }
+        self.blocks -= used;
+        (taken, used)
+    }
+
+    /// What is left, larger units first.
+    fn into_units(self) -> Vec<usize> {
+        self.by_blocks.into_values().rev().flatten().collect()
+    }
 }
 
 /// What [`allocate_stripe_bundles`] decided for one batch's stripe groups.
@@ -376,22 +402,21 @@ fn bundle_width(group_used_blocks: &[u32], gi: usize, stripe: u32, max_stripes: 
 fn allocate_unaligned_write_runs(
     allocator: &SpaceAllocator,
     lane: usize,
-    mut remaining: Vec<usize>,
+    units: Vec<usize>,
     blocks_per_unit: &[u32],
     stripe: u32,
     phase: u32,
 ) -> OnyxResult<(Vec<WriteRun>, Vec<usize>, WriteRunAllocStats)> {
-    remaining.sort_by(|&a, &b| blocks_per_unit[b].cmp(&blocks_per_unit[a]).then(a.cmp(&b)));
+    let mut waiting = Waiting::new(units, blocks_per_unit);
     let mut runs = Vec::new();
     let mut unused_tails = Vec::new();
     let mut stats = WriteRunAllocStats::default();
+    // The longest free run, known once an allocation came back shorter than
+    // asked for. Every request beyond it walks all regions in vain.
+    let mut longest = u32::MAX;
 
-    while !remaining.is_empty() {
-        let remaining_blocks = remaining
-            .iter()
-            .map(|&member| blocks_per_unit[member])
-            .fold(0u32, u32::saturating_add);
-        let requested = remaining_blocks.min(stripe.max(1));
+    while waiting.smallest().is_some_and(|blocks| blocks <= longest) {
+        let requested = waiting.blocks.min(stripe.max(1)).min(longest);
         stats.alloc_calls += 1;
         let extent = match allocator.allocate_extent_for_lane(lane, requested) {
             Ok(extent) => extent,
@@ -406,10 +431,10 @@ fn allocate_unaligned_write_runs(
         };
         if extent.count < requested {
             stats.short_extent_allocs += 1;
+            longest = extent.count;
         }
 
-        let (members, used_blocks) =
-            take_members_for_capacity(&mut remaining, blocks_per_unit, extent.count);
+        let (members, used_blocks) = waiting.take(extent.count);
         if members.is_empty() {
             // The largest available run cannot contain even the smallest
             // remaining unit. A unit's on-disk mapping requires one contiguous
@@ -442,7 +467,7 @@ fn allocate_unaligned_write_runs(
     if !unused_tails.is_empty() {
         crate::space::pba_lifecycle::rollback_uncommitted_batch(allocator, &unused_tails);
     }
-    Ok((runs, remaining, stats))
+    Ok((runs, waiting.into_units(), stats))
 }
 
 impl BufferFlusher {
@@ -869,8 +894,8 @@ impl BufferFlusher {
     /// `space_exhausted_is_fragmentation`). The pieces still get packed into
     /// whatever short runs exist by the grouping below, so IOs stay run-sized.
     ///
-    /// Compressed units keep needing contiguous space (one blob) and are left
-    /// as they are.
+    /// Compressed units (one blob) lose what they save when they are cut, so
+    /// that waits until no run was found: `recut_into_blocks`.
     fn split_unplaceable_raw_units(
         allocator: &SpaceAllocator,
         metrics: &EngineMetrics,
@@ -915,27 +940,11 @@ impl BufferFlusher {
                 out_completions.push(completion);
                 continue;
             }
-            let pieces = unit.lba_count;
-            // The unit holds one count of its completion; the pieces hold
-            // `pieces`, and done fires once the last of them settles.
-            let shared = match completion {
-                Some(dc) => {
-                    dc.add_pending(pieces - 1);
-                    dc
-                }
-                None => crate::buffer::pipeline::DedupCompletion::new(pieces, seqs.clone()),
-            };
-            for position in 0..pieces as usize {
-                out_units.push(unit.single_block_unit(position, shared.clone()));
+            for piece in Self::split_raw_unit(&unit, &seqs, completion.as_ref(), metrics) {
                 out_seqs.push(seqs.clone());
-                out_completions.push(Some(shared.clone()));
+                out_completions.push(piece.dedup_completion.clone());
+                out_units.push(piece);
             }
-            metrics
-                .flush_writer_raw_split_units
-                .fetch_add(1, Ordering::Relaxed);
-            metrics
-                .flush_writer_raw_split_pieces
-                .fetch_add(pieces as u64, Ordering::Relaxed);
         }
         (out_units, out_seqs, out_completions)
     }
@@ -980,6 +989,9 @@ impl BufferFlusher {
         // record what was reserved so we can free on failure or hand
         // ownership to the worker on success.
         let mut failed: Vec<bool> = vec![false; n];
+        // Failed only because no free run holds the unit whole: it is cut into
+        // blocks and written after this batch.
+        let mut no_run: Vec<bool> = vec![false; n];
         let mut pbas: Vec<Option<Pba>> = vec![None; n];
         let mut alloc_blocks: Vec<u32> = vec![0; n];
         let mut io_ops_count = 0u64;
@@ -1156,44 +1168,42 @@ impl BufferFlusher {
         metrics
             .flush_writer_group_fallback_units
             .fetch_add(unplaced_members.len() as u64, Ordering::Relaxed);
-        for m in unplaced_members {
-            match Self::alloc_passthrough(allocator, metrics, shard_idx, blocks_per_unit[m], 1, 0) {
+        let (leftover_stripe, leftover_phase) = if stripe_starved {
+            (1, 0)
+        } else {
+            (stripe, phase)
+        };
+        let unplaced = unplaced_members.into_iter().map(|m| (m, 1, 0));
+        let leftover = leftover
+            .iter()
+            .map(|&m| (m, leftover_stripe, leftover_phase));
+        // A size for which there was no run a moment ago is not asked for again:
+        // every miss walks all regions.
+        let mut no_run_from = u32::MAX;
+        for (m, stripe, phase) in unplaced.chain(leftover) {
+            let blocks = blocks_per_unit[m];
+            let allocated = if blocks < no_run_from {
+                Self::alloc_passthrough(allocator, metrics, shard_idx, blocks, stripe, phase)
+            } else {
+                Err(OnyxError::SpaceExhausted)
+            };
+            match allocated {
                 Ok(pba) => pbas[m] = Some(pba),
                 Err(error) => {
                     failed[m] = true;
-                    tracing::error!(
-                        vol = %units[m].vol_id,
-                        start_lba = units[m].start_lba.0,
-                        error = %error,
-                        "writer: passthrough exact alloc failed (degraded group)"
-                    );
-                }
-            }
-        }
-
-        for &i in &leftover {
-            let (eff_stripe, eff_phase) = if stripe_starved {
-                (1, 0)
-            } else {
-                (stripe, phase)
-            };
-            match Self::alloc_passthrough(
-                allocator,
-                metrics,
-                shard_idx,
-                blocks_per_unit[i],
-                eff_stripe,
-                eff_phase,
-            ) {
-                Ok(pba) => pbas[i] = Some(pba),
-                Err(e) => {
-                    tracing::error!(
-                        vol = %units[i].vol_id,
-                        start_lba = units[i].start_lba.0,
-                        error = %e,
-                        "writer: passthrough alloc failed"
-                    );
-                    failed[i] = true;
+                    if matches!(error, OnyxError::SpaceExhausted) {
+                        no_run_from = no_run_from.min(blocks);
+                        no_run[m] = blocks > 1 && raw_split_enabled();
+                    }
+                    if !no_run[m] {
+                        tracing::error!(
+                            vol = %units[m].vol_id,
+                            start_lba = units[m].start_lba.0,
+                            blocks,
+                            error = %error,
+                            "writer: no space for a unit"
+                        );
+                    }
                 }
             }
         }
@@ -1576,6 +1586,9 @@ impl BufferFlusher {
         let mut seqs_iter = seqs_per_unit.into_iter();
         let mut completions_iter = completions_per_unit.into_iter();
 
+        let mut recut_units = Vec::new();
+        let mut recut_seqs = Vec::new();
+        let mut recut_completions = Vec::new();
         let mut per_volume: HashMap<String, Vec<UnitCommitData>> = HashMap::new();
         let mut failed_paylads: Vec<(
             Vec<u64>,
@@ -1587,6 +1600,24 @@ impl BufferFlusher {
             let completion = completions_iter
                 .next()
                 .expect("completions length matches n");
+            if no_run[i] {
+                match Self::recut_into_blocks(&unit, &seqs, completion.as_ref(), metrics) {
+                    Ok(pieces) => {
+                        for piece in pieces {
+                            recut_seqs.push(seqs.clone());
+                            recut_completions.push(piece.dedup_completion.clone());
+                            recut_units.push(piece);
+                        }
+                        continue;
+                    }
+                    Err(error) => tracing::error!(
+                        vol = %unit.vol_id,
+                        start_lba = unit.start_lba.0,
+                        error = %error,
+                        "writer: cannot cut a unit into blocks"
+                    ),
+                }
+            }
             if failed[i] {
                 failed_paylads.push((seqs, completion));
                 continue;
@@ -1689,6 +1720,26 @@ impl BufferFlusher {
                 "writer: slow passthrough batch (>=1s) — IO + dispatch only"
             );
         }
+
+        // One level deep: a unit of one block is never cut again.
+        if !recut_units.is_empty() {
+            Self::write_units_batch(
+                shard_idx,
+                recut_units,
+                recut_seqs,
+                recut_completions,
+                pool,
+                allocator,
+                io_engine,
+                write_session,
+                arena,
+                metrics,
+                in_flight_tracker,
+                done_tx,
+                commit_worker_txs,
+                commit_workers_per_volume,
+            );
+        }
     }
 }
 
@@ -1698,7 +1749,8 @@ impl BufferFlusher {
 /// after an engine start on the box), an aged one 3-12.
 const RAW_SPLIT_FRAGMENTED_RUN: u32 = 16;
 
-/// Split unplaceable uncompressed units (`split_unplaceable_raw_units`).
+/// Cut units that no free run can hold into blocks: uncompressed ones
+/// (`split_unplaceable_raw_units`) and compressed ones (`recut_into_blocks`).
 /// Runtime-flippable (IPC `raw-split on|off`) so the fix can be A/B'd inside
 /// one process; off = the old behaviour, where such a unit fails its exact
 /// allocation and is retried.
@@ -1716,7 +1768,7 @@ pub fn set_raw_split_enabled(enabled: bool) {
 mod stripe_group_tests {
     use super::{
         allocate_stripe_bundles, allocate_unaligned_write_runs, bundle_width, plan_stripe_groups,
-        take_members_for_capacity, StripeAffinityKey,
+        StripeAffinityKey, Waiting,
     };
     use crate::metrics::EngineMetrics;
     use crate::space::allocator::SpaceAllocator;
@@ -2271,12 +2323,13 @@ mod stripe_group_tests {
 
     #[test]
     fn member_selection_never_splits_a_unit() {
-        let blocks = [4, 2, 1];
-        let mut remaining = vec![0, 1, 2];
-        let (selected, used) = take_members_for_capacity(&mut remaining, &blocks, 5);
-        assert_eq!(selected, vec![0, 2]);
-        assert_eq!(used, 5);
-        assert_eq!(remaining, vec![1]);
+        let mut waiting = Waiting::new(vec![0, 1, 2, 3, 4], &[2, 4, 2, 1, 4]);
+        assert_eq!((waiting.blocks, waiting.smallest()), (13, Some(1)));
+        assert_eq!(waiting.take(5), (vec![1, 3], 5));
+        assert_eq!((waiting.blocks, waiting.smallest()), (8, Some(2)));
+        assert_eq!(waiting.take(1), (vec![], 0));
+        assert_eq!(waiting.take(3), (vec![0], 2));
+        assert_eq!(waiting.into_units(), vec![4, 2]);
     }
 
     #[test]

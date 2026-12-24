@@ -311,10 +311,7 @@ impl BufferFlusher {
         }
         // CRC32 over the final compressed (or bypass-raw) payload.
         let crc_start = Instant::now();
-        let crc32 = match &payload {
-            CompressedPayload::Contiguous(data) => crc32fast::hash(data),
-            CompressedPayload::RawBlocks(data) => data.crc32(),
-        };
+        let crc32 = payload.crc32();
         metrics
             .flush_compress_crc_ns
             .fetch_add(elapsed_ns(crc_start), Ordering::Relaxed);

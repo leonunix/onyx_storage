@@ -933,19 +933,19 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
-                // Split uncompressed units that no free run can hold whole
-                // into one-block units instead of failing their allocation.
+                // Cut units that no free run can hold whole into one-block
+                // units instead of failing their allocation.
                 "raw-split" => {
                     use crate::buffer::flush as pt;
                     if let Some(arg) = parts.get(1) {
                         match *arg {
                             "on" | "true" | "1" => {
                                 pt::set_raw_split_enabled(true);
-                                tracing::info!("unplaceable raw units: split");
+                                tracing::info!("units no free run can hold: cut into blocks");
                             }
                             "off" | "false" | "0" => {
                                 pt::set_raw_split_enabled(false);
-                                tracing::info!("unplaceable raw units: fail and retry");
+                                tracing::info!("units no free run can hold: fail and retry");
                             }
                             _ => {
                                 let _ = stream.write_all(b"error: usage: raw-split [on|off]\n");

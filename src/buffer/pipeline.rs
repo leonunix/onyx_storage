@@ -262,6 +262,13 @@ impl CompressedPayload {
         self.len() == 0
     }
 
+    pub(crate) fn crc32(&self) -> u32 {
+        match self {
+            Self::Contiguous(data) => crc32fast::hash(data),
+            Self::RawBlocks(data) => data.crc32(),
+        }
+    }
+
     pub fn as_contiguous(&self) -> Option<&[u8]> {
         match self {
             Self::Contiguous(data) => Some(data),
@@ -375,35 +382,46 @@ impl CompressedUnit {
         position: usize,
         completion: Arc<DedupCompletion>,
     ) -> CompressedUnit {
-        let lba = Lba(self.start_lba.0 + position as u64);
-        let payload = self.payload.single_block(position);
-        let crc32 = crc32fast::hash(self.payload_block(position));
-        // Every seq that wrote this LBA, as one-LBA ranges (several seqs can
-        // cover the same LBA when the coalescer kept overwritten ones).
-        let seq_lba_ranges = self
-            .seq_lba_ranges
-            .iter()
-            .filter(|(_, start, count)| lba.0 >= start.0 && lba.0 < start.0 + *count as u64)
-            .map(|(seq, _, _)| (*seq, lba, 1))
-            .collect();
-        let dedup_stale_repairs = self
-            .dedup_stale_repairs
-            .as_ref()
-            .and_then(|repairs| repairs[position].clone())
-            .map(|repair| vec![Some(repair)]);
+        self.piece(position, 1, self.payload.single_block(position), 0, completion)
+    }
+
+    /// `count` LBAs from `position` on as a unit of their own, stored as
+    /// `payload`, that shares `completion`.
+    pub(crate) fn piece(
+        &self,
+        position: usize,
+        count: u32,
+        payload: CompressedPayload,
+        compression: u8,
+        completion: Arc<DedupCompletion>,
+    ) -> CompressedUnit {
+        let start = self.start_lba.0 + position as u64;
+        let end = start + u64::from(count);
+        let range = position..position + count as usize;
+        // Every seq that wrote one of these LBAs (several seqs can cover the
+        // same one when the coalescer kept overwritten ones).
+        let seq_lba_ranges = self.seq_lba_ranges.iter().filter_map(|&(seq, from, len)| {
+            let from_lba = from.0.max(start);
+            let to_lba = (from.0 + u64::from(len)).min(end);
+            (from_lba < to_lba).then(|| (seq, Lba(from_lba), (to_lba - from_lba) as u32))
+        });
         CompressedUnit {
             shard_idx: self.shard_idx,
             vol_id: self.vol_id.clone(),
-            start_lba: lba,
-            lba_count: 1,
-            original_size: BLOCK_SIZE,
+            start_lba: Lba(start),
+            lba_count: count,
+            original_size: count * BLOCK_SIZE,
+            crc32: payload.crc32(),
             payload,
-            compression: 0,
-            crc32,
+            compression,
             vol_created_at: self.vol_created_at,
-            seq_lba_ranges,
-            block_hashes: self.block_hashes.as_ref().map(|h| vec![h[position]]),
-            dedup_stale_repairs,
+            seq_lba_ranges: seq_lba_ranges.collect(),
+            block_hashes: self.block_hashes.as_ref().map(|all| all[range.clone()].to_vec()),
+            dedup_stale_repairs: self
+                .dedup_stale_repairs
+                .as_ref()
+                .map(|all| all[range].to_vec())
+                .filter(|repairs| repairs.iter().any(Option::is_some)),
             dedup_skipped: self.dedup_skipped,
             compression_bypassed: self.compression_bypassed,
             dedup_completion: Some(completion),

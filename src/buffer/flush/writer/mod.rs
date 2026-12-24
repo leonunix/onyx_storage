@@ -4,6 +4,7 @@ mod commit_worker;
 mod packed;
 mod passthrough;
 mod post_commit;
+mod recut;
 
 pub(crate) use commit_worker::TARGET_OPS_PER_COMMIT;
 pub use passthrough::{raw_split_enabled, set_raw_split_enabled};

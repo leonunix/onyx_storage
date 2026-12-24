@@ -1087,6 +1087,11 @@ pub struct EngineMetrics {
     /// free run could hold them whole, and the pieces that produced.
     pub flush_writer_raw_split_units: AtomicU64,
     pub flush_writer_raw_split_pieces: AtomicU64,
+    /// Compressed units cut into units of one block because no free run could
+    /// hold them, and the blocks they took before and after.
+    pub flush_writer_recut_units: AtomicU64,
+    pub flush_writer_recut_blocks_before: AtomicU64,
+    pub flush_writer_recut_blocks_after: AtomicU64,
     pub gc_errors: AtomicU64,
     /// Number of batched all-volume L2P scans the retired-extent reclaim path
     /// has run. With batching this is ~1 per GC cycle (was up to

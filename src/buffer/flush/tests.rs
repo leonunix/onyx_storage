@@ -158,7 +158,7 @@ fn cleanup_for_pba(pba: Pba, blocks: u32) -> RemapCleanup {
     }
 }
 
-fn make_unit(fill: u8, seq: u64) -> CompressedUnit {
+pub(super) fn make_unit(fill: u8, seq: u64) -> CompressedUnit {
     let data = vec![fill; BLOCK_SIZE as usize];
     CompressedUnit {
         shard_idx: 0,

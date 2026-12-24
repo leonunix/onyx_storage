@@ -604,7 +604,8 @@ use stages::stripe_fill::{StripeFill, RUN_MAX_LBAS};
 mod tests;
 
 pub(crate) use writer::TARGET_OPS_PER_COMMIT;
-/// Split of unplaceable uncompressed units — see `split_unplaceable_raw_units`.
+/// Cutting of units no free run can hold — see `split_unplaceable_raw_units`
+/// and `recut_into_blocks`.
 /// Public because the IPC surface flips it live.
 pub use writer::{raw_split_enabled, set_raw_split_enabled};
 /// Dedup hit completer switches — see `stages::hit_completer`. Public because
