@@ -1518,8 +1518,7 @@ pub struct StorageConfig {
     pub stripe_refill_width_bias: bool,
     /// Lane-affine region walks: every region walk a flush lane makes starts at
     /// the lane's own slice of regions (`lane * regions / lanes`) and wraps,
-    /// instead of every lane walking up from region 0. `false` = the shipped
-    /// ascending walk.
+    /// instead of every lane walking up from region 0 (`false`).
     ///
     /// Box 2026-10-05 (aged pool, QD256 randrw 70/30): only aligned refills
     /// kept lanes apart, so every lane's unaligned blocks interleaved in the
@@ -1528,7 +1527,11 @@ pub struct StorageConfig {
     /// `same_group` in `chunklet_lock_contention`. Judge on that census first,
     /// then LV3 ms/call, then write latency and the drain. Runtime-settable
     /// over IPC (`lane-affine-regions on|off`).
-    #[serde(default)]
+    ///
+    /// On by default since 2026-12-24: on a pool with 3.6 TiB free in single
+    /// blocks, three interleaved rounds wrote 757 instead of 464 MB/s, reads
+    /// likewise, and an LV3 write took 13.5 instead of 29 ms.
+    #[serde(default = "default_lane_affine_regions")]
     pub lane_affine_regions: bool,
 }
 
@@ -1553,7 +1556,7 @@ impl Default for StorageConfig {
             allocator_regions: default_allocator_regions(),
             stripe_refill_run_stripes: default_stripe_refill_run_stripes(),
             stripe_refill_width_bias: false,
-            lane_affine_regions: false,
+            lane_affine_regions: default_lane_affine_regions(),
         }
     }
 }
@@ -1569,6 +1572,11 @@ fn default_stripe_refill_run_stripes() -> u32 {
 /// on by default; `1` is the single-lock rollback.
 fn default_allocator_regions() -> usize {
     0
+}
+
+/// See [`StorageConfig::lane_affine_regions`].
+fn default_lane_affine_regions() -> bool {
+    true
 }
 
 fn default_uring_sq_entries() -> u32 {
@@ -3536,7 +3544,7 @@ mod service_config_tests {
         let default_config: OnyxConfig = toml::from_str("").unwrap();
         assert_eq!(default_config.flush.stripe_run_max_stripes, 1);
         assert!(!default_config.storage.stripe_refill_width_bias);
-        assert!(!default_config.storage.lane_affine_regions);
+        assert!(default_config.storage.lane_affine_regions);
 
         let configured: OnyxConfig = toml::from_str(
             r#"

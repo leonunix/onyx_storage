@@ -329,7 +329,7 @@ enum Command {
     /// Read or flip the separate ublk write pool: every non-READ request
     /// goes to `ublk.write_io_workers` threads of its own instead of the
     /// shared io worker pool, so a read never queues behind a write.
-    /// Default `off`.
+    /// Default `on`.
     IoWritePool {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
@@ -421,7 +421,7 @@ enum Command {
     },
     /// Read or flip lane-affine region walks: each flush lane's region walks
     /// start at its own slice of regions instead of region 0
-    /// (`storage.lane_affine_regions`). Default `off`.
+    /// (`storage.lane_affine_regions`). Default `on`.
     LaneAffineRegions {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
@@ -530,7 +530,7 @@ enum Command {
     /// `on` lets a commit without dedup ops return once its L2P work is
     /// applied; its refcount stages finish on metadb's RC lanes in the same LSN
     /// order, and the PBAs they free are retired by the lineage drain instead of
-    /// the writer. `off` (shipped) waits for the slowest of the 16 RC lanes
+    /// the writer. Default. `off` waits for the slowest of the 16 RC lanes
     /// inside every commit. Self-proof is `commits=` on the reply; the judge is
     /// metadb commit total_us, then pure-write IOPS.
     MetadbRcAsync {

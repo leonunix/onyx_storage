@@ -134,7 +134,10 @@ pub fn io_worker_jsq_stats() -> (u64, u64) {
 /// 4.3-8.8 once the foreground ran SCHED_RR (`tools/fg_sched.py`) and the
 /// drain got less CPU; write throttle and stage-window waits were 0. The
 /// separate pool also bounds how many appenders can park on a full ring.
-static IO_WRITE_POOL: AtomicBool = AtomicBool::new(false);
+///
+/// On by default since 2026-12-23: with the ring full, the longest read of a
+/// read-only client went from 2.2 s to 0.05 s and its p99.9 from 830 to 25 ms.
+static IO_WRITE_POOL: AtomicBool = AtomicBool::new(true);
 /// Requests sent to the write pool.
 static WRITE_POOL_ROUTED: AtomicU64 = AtomicU64::new(0);
 

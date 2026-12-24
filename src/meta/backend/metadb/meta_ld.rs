@@ -389,7 +389,7 @@ impl JournalDevice for JournalWindow {
         self.block_count
     }
 
-    fn read_block(&self, idx: u64, buf: &mut [u8]) -> Result<(), MetaDbError> {
+    fn read_blocks(&self, idx: u64, buf: &mut [u8]) -> Result<(), MetaDbError> {
         self.slice
             .read_at(buf, idx * RING_BLOCK_SIZE as u64)
             .map_err(meta_err)
