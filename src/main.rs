@@ -1133,6 +1133,7 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Start { volume } => {
+            onyx_storage::panics::install_hook();
             tracing::info!("starting onyx storage engine");
 
             let controller = ServiceController::new(config.clone(), cli.config.clone())?;

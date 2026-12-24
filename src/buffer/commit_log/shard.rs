@@ -948,6 +948,12 @@ impl BufferShard {
                     return Err(OnyxError::RelocationCancelled);
                 }
             }
+            // Nothing will make room any more.
+            if let Some(reason) = self.persistence_fence.get() {
+                drop(ring);
+                self.record_reserve_wait(wait_start);
+                return Err(OnyxError::MetaFenced(reason.clone()));
+            }
             if effective_timeout == Duration::MAX {
                 // Everything older is applied, so nothing but this entry can
                 // make room. Waiting for a dead disk would hang the host for good.

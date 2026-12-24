@@ -396,6 +396,9 @@ pub struct EngineStatusSnapshot {
     /// path has latched off new writes (metadb checkpoints failing fatally or
     /// repeatedly); the engine must be restarted to clear it.
     pub meta_fenced: Option<String>,
+    /// Threads that panicked since the start ([`crate::panics`]).
+    #[serde(default)]
+    pub panicked_threads: Option<String>,
     /// chunklet pool topology + health snapshot: `Some` under the chunklet
     /// backend, `None` on the file backend or if the live `pool.metrics()` read
     /// fails. Serialized verbatim into `status-json`; the text form renders a
@@ -420,6 +423,9 @@ impl EngineStatusSnapshot {
         let _ = writeln!(out, "mode: {}", self.mode);
         if let Some(reason) = &self.meta_fenced {
             let _ = writeln!(out, "META_FENCED: {} (restart required)", reason);
+        }
+        if let Some(panics) = &self.panicked_threads {
+            let _ = writeln!(out, "THREADS_PANICKED: {panics} (restart required)");
         }
         let unreadable: usize = self
             .buffer_shards

@@ -21,6 +21,7 @@ use crate::meta::schema::{BlockmapValue, ContentHash, DedupEntry, FLAG_DEDUP_SKI
 use crate::meta::store::{DedupHitResult, MetaStore, RemapCleanup};
 use crate::metrics::EngineMetrics;
 use crate::packer::packer::{PackResult, Packer, SealedSlot};
+use crate::panics::OnPanic;
 use crate::space::allocator::SpaceAllocator;
 use crate::space::extent::Extent;
 use crate::space::hazard::PbaHazardGuard;

@@ -448,6 +448,8 @@ impl WriteBufferPool {
                             let pipeline_depth = runtime_limits.lv2_sync_pipeline_depth;
                             let commit_timeout_pct = runtime_limits.lv2_commit_timeout_pct;
                             move || {
+                                let stops = shard.clone();
+                                let _stop = OnPanic(|reason| stops.fence_stage(reason));
                                 crate::affinity::bind_current(
                                     crate::affinity::ThreadRole::BufferSync,
                                     shard_idx,
@@ -513,6 +515,10 @@ impl WriteBufferPool {
             let sync_thread = thread::Builder::new()
                 .name("persistent-slot-sync-global".into())
                 .spawn(move || {
+                    let stop: Vec<_> = global_members.iter().map(|(_, s, _)| s.clone()).collect();
+                    let _stop = OnPanic(|reason| {
+                        stop.iter().for_each(|shard| shard.fence_stage(reason.clone()));
+                    });
                     crate::affinity::bind_current(crate::affinity::ThreadRole::BufferSync, 0);
                     Self::global_sync_loop(
                         root_device,

@@ -43,6 +43,7 @@ pub mod meta;
 pub mod metrics;
 pub mod numa;
 pub mod packer;
+pub mod panics;
 pub mod space;
 pub mod wait;
 pub mod zone;

@@ -2655,6 +2655,7 @@ impl OnyxEngine {
                 .buffer_pool
                 .as_ref()
                 .and_then(|pool| pool.meta_fence_reason().map(str::to_string)),
+            panicked_threads: crate::panics::summary(),
             // chunklet topology/health: read-only `pool.metrics()` (holds only
             // `state.read()`, safe against live IO). None on the file backend or
             // if the metrics read errors — status must never fail on it.

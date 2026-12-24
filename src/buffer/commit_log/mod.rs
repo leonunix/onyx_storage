@@ -21,6 +21,7 @@ use crate::mem::payload::Payload;
 use crate::mem::SlabArena;
 use crate::meta::schema::MAX_VOLUME_ID_BYTES;
 use crate::metrics::{BufferShardSnapshot, EngineMetrics, ForegroundIoLease};
+use crate::panics::OnPanic;
 use crate::types::{FastHasher, Lba, BLOCK_SIZE};
 
 use self::staging::{StageEnvelope, StagePermit, StageReorder, StageWindow};

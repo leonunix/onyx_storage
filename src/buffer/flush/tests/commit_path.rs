@@ -2621,3 +2621,34 @@ fn a_cut_unit_that_still_finds_no_space_is_retried() {
     drop(done_tx);
     assert_eq!(done_rx.try_iter().flatten().collect::<Vec<_>>(), [9]);
 }
+
+/// When a flusher thread ends, nothing drains the ring any more: writes that
+/// wait for room in it, and later ones, must fail instead of waiting for ever.
+#[test]
+fn writes_fail_once_a_flusher_thread_panicked() {
+    let tmp = NamedTempFile::new().unwrap();
+    let size = 4096 + 4096 + 4 * 8192;
+    tmp.as_file().set_len(size).unwrap();
+    let dev = RawDevice::open_or_create(tmp.path(), size).unwrap();
+    let wait = Duration::from_millis(1);
+    let pool = WriteBufferPool::open_with_options(dev, wait, 1, 256, Duration::MAX).unwrap();
+    let pool = Arc::new(pool);
+    let block = vec![1u8; BLOCK_SIZE as usize];
+    let append = |pool: &WriteBufferPool, lba| pool.append("vol", Lba(lba), 1, &block, 0);
+
+    std::thread::scope(|s| {
+        let filler = s.spawn(|| (0..100).find_map(|lba| append(&pool, lba).err()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!filler.is_finished(), "the ring is full and the write waits");
+
+        let stage = BufferFlusher::spawn_stage("flusher-doomed".into(), &pool, || panic!("gone"));
+        assert!(stage.join().is_err());
+        let error = filler.join().unwrap().expect("the waiting write fails");
+        assert!(matches!(error, crate::error::OnyxError::MetaFenced(_)), "{error}");
+    });
+    assert_eq!(pool.meta_fence_reason(), Some("thread flusher-doomed panicked"));
+    assert!(append(&pool, 200).is_err());
+
+    let stage = BufferFlusher::spawn_stage("flusher-fine".into(), &pool, || ());
+    stage.join().unwrap();
+}

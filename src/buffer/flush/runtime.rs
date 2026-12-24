@@ -113,6 +113,23 @@ impl BufferFlusher {
         Self::WRITER_BATCH_SIZE.max(compress_workers * 4)
     }
 
+    /// Start a flusher thread. If it panics nothing drains the ring any more, so
+    /// writes fail from then on instead of waiting for ever.
+    pub(super) fn spawn_stage(
+        name: String,
+        pool: &Arc<WriteBufferPool>,
+        stage: impl FnOnce() + Send + 'static,
+    ) -> JoinHandle<()> {
+        let pool = pool.clone();
+        thread::Builder::new()
+            .name(name)
+            .spawn(move || {
+                let _fence = OnPanic(|reason| pool.fence_meta(reason));
+                stage()
+            })
+            .expect("failed to spawn a flusher thread")
+    }
+
     pub fn start(
         pool: Arc<WriteBufferPool>,
         meta: Arc<MetaStore>,
@@ -495,30 +512,27 @@ impl BufferFlusher {
                 None
             } else {
                 Some(
-                    thread::Builder::new()
-                        .name(format!("flusher-coalesce-{}", shard_idx))
-                        .spawn(move || {
-                            affinity::bind_current(ThreadRole::FlusherCoalesce, shard_idx);
-                            Self::coalesce_loop(
-                                shard_idx,
-                                &pool_c,
-                                &meta_c,
-                                &coalesce_out_tx,
-                                &done_rx,
-                                &running_c,
-                                &in_flight_c,
-                                &metrics_c,
-                                max_raw,
-                                max_lbas,
-                                &fill_c,
-                                skip_fully_superseded,
-                                buffer_write_window,
-                                buffer_write_window_pressure_pct,
-                                buffer_write_window_payload_pressure_pct,
-                                &flush_admission_qos_c,
-                            );
-                        })
-                        .expect("failed to spawn coalescer thread"),
+                    Self::spawn_stage(format!("flusher-coalesce-{}", shard_idx), &pool, move || {
+                        affinity::bind_current(ThreadRole::FlusherCoalesce, shard_idx);
+                        Self::coalesce_loop(
+                            shard_idx,
+                            &pool_c,
+                            &meta_c,
+                            &coalesce_out_tx,
+                            &done_rx,
+                            &running_c,
+                            &in_flight_c,
+                            &metrics_c,
+                            max_raw,
+                            max_lbas,
+                            &fill_c,
+                            skip_fully_superseded,
+                            buffer_write_window,
+                            buffer_write_window_pressure_pct,
+                            buffer_write_window_payload_pressure_pct,
+                            &flush_admission_qos_c,
+                        );
+                    }),
                 )
             };
 
@@ -542,36 +556,34 @@ impl BufferFlusher {
                     let candidate_d = candidate.clone();
                     let read_pool_d = read_pool.clone();
                     let commit_worker_txs_d = commit_worker_txs.clone();
-                    let h = thread::Builder::new()
-                        .name(format!("flusher-dedup-{}-{}", shard_idx, worker_idx))
-                        .spawn(move || {
-                            affinity::bind_current(
-                                ThreadRole::FlusherDedup,
-                                shard_idx * dedup_workers + worker_idx,
-                            );
-                            Self::dedup_loop(
-                                shard_idx,
-                                &rx,
-                                &miss_route,
-                                &meta_d,
-                                &pool_d,
-                                &lifecycle_d,
-                                &allocator_d,
-                                &done_route,
-                                &running_d,
-                                dedup_skip_threshold,
-                                dedup_pending_skip_threshold,
-                                &metrics_d,
-                                &cleanup_tx_d,
-                                &candidate_d,
-                                read_pool_d.as_deref(),
-                                &commit_worker_txs_d,
-                                commit_workers_per_volume,
-                                commit_worker_pipeline_depth.max(8),
-                                None,
-                            );
-                        })
-                        .expect("failed to spawn dedup worker");
+                    let name = format!("flusher-dedup-{}-{}", shard_idx, worker_idx);
+                    let h = Self::spawn_stage(name, &pool, move || {
+                        affinity::bind_current(
+                            ThreadRole::FlusherDedup,
+                            shard_idx * dedup_workers + worker_idx,
+                        );
+                        Self::dedup_loop(
+                            shard_idx,
+                            &rx,
+                            &miss_route,
+                            &meta_d,
+                            &pool_d,
+                            &lifecycle_d,
+                            &allocator_d,
+                            &done_route,
+                            &running_d,
+                            dedup_skip_threshold,
+                            dedup_pending_skip_threshold,
+                            &metrics_d,
+                            &cleanup_tx_d,
+                            &candidate_d,
+                            read_pool_d.as_deref(),
+                            &commit_worker_txs_d,
+                            commit_workers_per_volume,
+                            commit_worker_pipeline_depth.max(8),
+                            None,
+                        );
+                    });
                     dedup_handles.push(h);
                 }
             }
@@ -590,23 +602,21 @@ impl BufferFlusher {
                     let running_w = running.clone();
                     let metrics_w = metrics.clone();
                     let fill_w = stripe_fill.clone();
-                    let h = thread::Builder::new()
-                        .name(format!("flusher-compress-{}-{}", shard_idx, worker_idx))
-                        .spawn(move || {
-                            affinity::bind_current(
-                                ThreadRole::FlusherCompress,
-                                shard_idx * compress_workers + worker_idx,
-                            );
-                            Self::compress_loop(
-                                &rx,
-                                &route,
-                                &running_w,
-                                &metrics_w,
-                                min_compression_savings_pct,
-                                &fill_w,
-                            );
-                        })
-                        .expect("failed to spawn compress worker");
+                    let name = format!("flusher-compress-{}-{}", shard_idx, worker_idx);
+                    let h = Self::spawn_stage(name, &pool, move || {
+                        affinity::bind_current(
+                            ThreadRole::FlusherCompress,
+                            shard_idx * compress_workers + worker_idx,
+                        );
+                        Self::compress_loop(
+                            &rx,
+                            &route,
+                            &running_w,
+                            &metrics_w,
+                            min_compression_savings_pct,
+                            &fill_w,
+                        );
+                    });
                     compress_handles.push(h);
                 }
             }
@@ -626,59 +636,57 @@ impl BufferFlusher {
             let commit_worker_txs_w = commit_worker_txs.clone();
             let mem_registry_w = mem_registry.clone();
             let inboxes_w = lane_inboxes.clone();
-            let writer_handle = thread::Builder::new()
-                .name(format!("flusher-writer-{}", shard_idx))
-                .spawn(move || {
-                    affinity::bind_current(ThreadRole::FlusherWriter, shard_idx);
-                    // Create this writer's own LV3 io_uring ring AFTER the NUMA
-                    // affinity bind so the ring's pages fault in NUMA-local to the
-                    // writer (don't cross NUMA). Returns None for the syscall
-                    // backend or when per-shard rings are disabled — the writer
-                    // then falls back to the shared backend ring.
-                    let write_session = match io_engine_w.new_write_session() {
-                        Ok(session) => session,
-                        Err(e) => {
-                            tracing::warn!(
-                                shard = shard_idx,
-                                error = %e,
-                                "failed to create per-shard LV3 write ring; using shared ring"
-                            );
-                            None
-                        }
-                    };
-                    // Same reason as the ring above: the arena's first growth
-                    // mmaps with MAP_POPULATE, so faulting it in from this thread
-                    // (already bound) keeps the LV3 stripe buffers on the local
-                    // NUMA node instead of wherever `start_with_metrics` ran.
-                    // Held unconditionally; `mem.arena_enabled` / `mem-arena` is
-                    // checked per allocation so the A/B can flip without a restart.
-                    let arena = mem_registry_w.arena(crate::mem::MemRole::Lv3Writer, shard_idx);
-                    let mut packer = Packer::new_with_lane(allocator_w.clone(), shard_idx);
-                    Self::writer_loop(
-                        shard_idx,
-                        &write_rx,
-                        Some(&inboxes_w[shard_idx]),
-                        &pool_w,
-                        &meta_w,
-                        &lifecycle_w,
-                        &allocator_w,
-                        &io_engine_w,
-                        write_session.as_ref(),
-                        Some(&arena),
-                        &done_tx,
-                        &running_w,
-                        &in_flight_w,
-                        &mut packer,
-                        &metrics_w,
-                        &cleanup_tx,
-                        &candidate_w,
-                        packed_meta_batch_max_lbas,
-                        &commit_worker_txs_w,
-                        commit_workers_per_volume,
-                        writer_read_active_batch_size,
-                    );
-                })
-                .expect("failed to spawn writer thread");
+            let name = format!("flusher-writer-{}", shard_idx);
+            let writer_handle = Self::spawn_stage(name, &pool, move || {
+                affinity::bind_current(ThreadRole::FlusherWriter, shard_idx);
+                // Create this writer's own LV3 io_uring ring AFTER the NUMA
+                // affinity bind so the ring's pages fault in NUMA-local to the
+                // writer (don't cross NUMA). Returns None for the syscall
+                // backend or when per-shard rings are disabled — the writer
+                // then falls back to the shared backend ring.
+                let write_session = match io_engine_w.new_write_session() {
+                    Ok(session) => session,
+                    Err(e) => {
+                        tracing::warn!(
+                            shard = shard_idx,
+                            error = %e,
+                            "failed to create per-shard LV3 write ring; using shared ring"
+                        );
+                        None
+                    }
+                };
+                // Same reason as the ring above: the arena's first growth
+                // mmaps with MAP_POPULATE, so faulting it in from this thread
+                // (already bound) keeps the LV3 stripe buffers on the local
+                // NUMA node instead of wherever `start_with_metrics` ran.
+                // Held unconditionally; `mem.arena_enabled` / `mem-arena` is
+                // checked per allocation so the A/B can flip without a restart.
+                let arena = mem_registry_w.arena(crate::mem::MemRole::Lv3Writer, shard_idx);
+                let mut packer = Packer::new_with_lane(allocator_w.clone(), shard_idx);
+                Self::writer_loop(
+                    shard_idx,
+                    &write_rx,
+                    Some(&inboxes_w[shard_idx]),
+                    &pool_w,
+                    &meta_w,
+                    &lifecycle_w,
+                    &allocator_w,
+                    &io_engine_w,
+                    write_session.as_ref(),
+                    Some(&arena),
+                    &done_tx,
+                    &running_w,
+                    &in_flight_w,
+                    &mut packer,
+                    &metrics_w,
+                    &cleanup_tx,
+                    &candidate_w,
+                    packed_meta_batch_max_lbas,
+                    &commit_worker_txs_w,
+                    commit_workers_per_volume,
+                    writer_read_active_batch_size,
+                );
+            });
 
             // Private pool only — shared mode leaves this `None` and the
             // shared cleanup pool (spawned after this loop) does the work.
@@ -686,19 +694,16 @@ impl BufferFlusher {
                 let running_cl = running.clone();
                 let pba_lifecycle_cl = pba_lifecycle.clone();
                 let metrics_cl = metrics.clone();
-                thread::Builder::new()
-                    .name(format!("flusher-cleanup-{}", shard_idx))
-                    .spawn(move || {
-                        affinity::bind_current(ThreadRole::FlusherCleanup, shard_idx);
-                        Self::cleanup_loop(
-                            shard_idx,
-                            &cleanup_rx,
-                            &pba_lifecycle_cl,
-                            &running_cl,
-                            &metrics_cl,
-                        );
-                    })
-                    .expect("failed to spawn cleanup thread")
+                Self::spawn_stage(format!("flusher-cleanup-{}", shard_idx), &pool, move || {
+                    affinity::bind_current(ThreadRole::FlusherCleanup, shard_idx);
+                    Self::cleanup_loop(
+                        shard_idx,
+                        &cleanup_rx,
+                        &pba_lifecycle_cl,
+                        &running_cl,
+                        &metrics_cl,
+                    );
+                })
             });
 
             lanes.push(FlusherLane {
@@ -735,33 +740,31 @@ impl BufferFlusher {
                     let in_flight_c = in_flight.clone();
                     let qos_c = flush_admission_qos.clone();
                     let fill_c = stripe_fill.clone();
-                    thread::Builder::new()
-                        .name(format!("flusher-coalesce-shared-{worker_idx}"))
-                        .spawn(move || {
-                            affinity::bind_current(ThreadRole::FlusherCoalesce, worker_idx);
-                            let params = super::stages::coalesce::CoalesceParams {
-                                max_raw,
-                                max_lbas,
-                                fill: &fill_c,
-                                skip_fully_superseded,
-                                write_window: buffer_write_window,
-                                write_window_pressure_pct: buffer_write_window_pressure_pct,
-                                write_window_payload_pressure_pct:
-                                    buffer_write_window_payload_pressure_pct,
-                                flush_admission_qos: &qos_c,
-                            };
-                            Self::coalesce_shared_loop(
-                                &lanes_c,
-                                &next_c,
-                                &pool_c,
-                                &meta_c,
-                                &running_c,
-                                &in_flight_c,
-                                &metrics_c,
-                                &params,
-                            );
-                        })
-                        .expect("failed to spawn shared coalesce driver")
+                    let name = format!("flusher-coalesce-shared-{worker_idx}");
+                    Self::spawn_stage(name, &pool, move || {
+                        affinity::bind_current(ThreadRole::FlusherCoalesce, worker_idx);
+                        let params = super::stages::coalesce::CoalesceParams {
+                            max_raw,
+                            max_lbas,
+                            fill: &fill_c,
+                            skip_fully_superseded,
+                            write_window: buffer_write_window,
+                            write_window_pressure_pct: buffer_write_window_pressure_pct,
+                            write_window_payload_pressure_pct:
+                                buffer_write_window_payload_pressure_pct,
+                            flush_admission_qos: &qos_c,
+                        };
+                        Self::coalesce_shared_loop(
+                            &lanes_c,
+                            &next_c,
+                            &pool_c,
+                            &meta_c,
+                            &running_c,
+                            &in_flight_c,
+                            &metrics_c,
+                            &params,
+                        );
+                    })
                 })
                 .collect()
         } else {
@@ -784,20 +787,18 @@ impl BufferFlusher {
                     let running_w = running.clone();
                     let metrics_w = metrics.clone();
                     let fill_w = stripe_fill.clone();
-                    thread::Builder::new()
-                        .name(format!("flusher-compress-shared-{worker_idx}"))
-                        .spawn(move || {
-                            affinity::bind_current(ThreadRole::FlusherCompress, worker_idx);
-                            Self::compress_loop(
-                                &rx,
-                                &route,
-                                &running_w,
-                                &metrics_w,
-                                min_compression_savings_pct,
-                                &fill_w,
-                            );
-                        })
-                        .expect("failed to spawn shared compress worker")
+                    let name = format!("flusher-compress-shared-{worker_idx}");
+                    Self::spawn_stage(name, &pool, move || {
+                        affinity::bind_current(ThreadRole::FlusherCompress, worker_idx);
+                        Self::compress_loop(
+                            &rx,
+                            &route,
+                            &running_w,
+                            &metrics_w,
+                            min_compression_savings_pct,
+                            &fill_w,
+                        );
+                    })
                 })
                 .collect()
         } else {
@@ -813,19 +814,17 @@ impl BufferFlusher {
                     let running_cl = running.clone();
                     let pba_lifecycle_cl = pba_lifecycle.clone();
                     let metrics_cl = metrics.clone();
-                    thread::Builder::new()
-                        .name(format!("flusher-cleanup-shared-{worker_idx}"))
-                        .spawn(move || {
-                            affinity::bind_current(ThreadRole::FlusherCleanup, worker_idx);
-                            Self::cleanup_loop(
-                                worker_idx,
-                                &rx,
-                                &pba_lifecycle_cl,
-                                &running_cl,
-                                &metrics_cl,
-                            );
-                        })
-                        .expect("failed to spawn shared cleanup worker")
+                    let name = format!("flusher-cleanup-shared-{worker_idx}");
+                    Self::spawn_stage(name, &pool, move || {
+                        affinity::bind_current(ThreadRole::FlusherCleanup, worker_idx);
+                        Self::cleanup_loop(
+                            worker_idx,
+                            &rx,
+                            &pba_lifecycle_cl,
+                            &running_cl,
+                            &metrics_cl,
+                        );
+                    })
                 })
                 .collect()
         } else {
@@ -862,24 +861,21 @@ impl BufferFlusher {
                 let cleanup_tx_h = lane_cleanup_txs[0].clone();
                 let candidate_h = candidate.clone();
                 let commit_worker_txs_h = commit_worker_txs.clone();
-                thread::Builder::new()
-                    .name("flusher-dedup-hitcomp".to_string())
-                    .spawn(move || {
-                        affinity::bind_current(ThreadRole::FlusherDedup, dedup_pool_workers);
-                        Self::hit_completer_loop(
-                            &hit_rx,
-                            &miss_route,
-                            &done_route,
-                            &pool_h,
-                            &meta_h,
-                            &metrics_h,
-                            &cleanup_tx_h,
-                            &candidate_h,
-                            &commit_worker_txs_h,
-                            commit_workers_per_volume,
-                        );
-                    })
-                    .expect("failed to spawn dedup hit completer")
+                Self::spawn_stage("flusher-dedup-hitcomp".to_string(), &pool, move || {
+                    affinity::bind_current(ThreadRole::FlusherDedup, dedup_pool_workers);
+                    Self::hit_completer_loop(
+                        &hit_rx,
+                        &miss_route,
+                        &done_route,
+                        &pool_h,
+                        &meta_h,
+                        &metrics_h,
+                        &cleanup_tx_h,
+                        &candidate_h,
+                        &commit_worker_txs_h,
+                        commit_workers_per_volume,
+                    );
+                })
             };
             let mut handles: Vec<JoinHandle<()>> = (0..dedup_pool_workers)
                 .map(|worker_idx| {
@@ -903,33 +899,30 @@ impl BufferFlusher {
                     let read_pool_d = read_pool.clone();
                     let commit_worker_txs_d = commit_worker_txs.clone();
                     let hit_tx_d = hit_tx.clone();
-                    thread::Builder::new()
-                        .name(format!("flusher-dedup-shared-{worker_idx}"))
-                        .spawn(move || {
-                            affinity::bind_current(ThreadRole::FlusherDedup, worker_idx);
-                            Self::dedup_loop(
-                                worker_idx,
-                                &rx,
-                                &miss_route,
-                                &meta_d,
-                                &pool_d,
-                                &lifecycle_d,
-                                &allocator_d,
-                                &done_route,
-                                &running_d,
-                                dedup_skip_threshold,
-                                dedup_pending_skip_threshold,
-                                &metrics_d,
-                                &cleanup_tx_d,
-                                &candidate_d,
-                                read_pool_d.as_deref(),
-                                &commit_worker_txs_d,
-                                commit_workers_per_volume,
-                                commit_worker_pipeline_depth.max(8),
-                                Some(&hit_tx_d),
-                            );
-                        })
-                        .expect("failed to spawn shared dedup worker")
+                    Self::spawn_stage(format!("flusher-dedup-shared-{worker_idx}"), &pool, move || {
+                        affinity::bind_current(ThreadRole::FlusherDedup, worker_idx);
+                        Self::dedup_loop(
+                            worker_idx,
+                            &rx,
+                            &miss_route,
+                            &meta_d,
+                            &pool_d,
+                            &lifecycle_d,
+                            &allocator_d,
+                            &done_route,
+                            &running_d,
+                            dedup_skip_threshold,
+                            dedup_pending_skip_threshold,
+                            &metrics_d,
+                            &cleanup_tx_d,
+                            &candidate_d,
+                            read_pool_d.as_deref(),
+                            &commit_worker_txs_d,
+                            commit_workers_per_volume,
+                            commit_worker_pipeline_depth.max(8),
+                            Some(&hit_tx_d),
+                        );
+                    })
                 })
                 .collect();
             // The workers hold the only senders now: the completer's intake
@@ -948,24 +941,22 @@ impl BufferFlusher {
         let commit_aggregator_pool = pool.clone();
         let commit_aggregator_metrics = metrics.clone();
         let commit_aggregator_load = commit_executor_load.clone();
-        let commit_aggregator_handle = thread::Builder::new()
-            .name("flusher-commit-aggregator".to_string())
-            .spawn(move || {
-                affinity::bind_current(ThreadRole::CommitWorker, commit_executor_count);
-                Self::commit_aggregator_loop(
-                    commit_rx,
-                    commit_batch_tx,
-                    commit_aggregator_load,
-                    Some(commit_aggregator_pool),
-                    Some(commit_aggregator_metrics),
-                    commit_retain_tail,
-                    commit_target_lbas_per_tx,
-                    commit_coalesce_lba_budget,
-                    commit_coalesce_timeout,
-                    packed_commit_try_drain_lba_budget,
-                );
-            })
-            .expect("failed to spawn commit aggregator");
+        let name = "flusher-commit-aggregator".to_string();
+        let commit_aggregator_handle = Self::spawn_stage(name, &pool, move || {
+            affinity::bind_current(ThreadRole::CommitWorker, commit_executor_count);
+            Self::commit_aggregator_loop(
+                commit_rx,
+                commit_batch_tx,
+                commit_aggregator_load,
+                Some(commit_aggregator_pool),
+                Some(commit_aggregator_metrics),
+                commit_retain_tail,
+                commit_target_lbas_per_tx,
+                commit_coalesce_lba_budget,
+                commit_coalesce_timeout,
+                packed_commit_try_drain_lba_budget,
+            );
+        });
 
         // Spawn the commit executors now that lane channels
         // exist. Each worker indexes `lane_done_txs` / `lane_cleanup_txs`
@@ -985,29 +976,26 @@ impl BufferFlusher {
             let lane_cleanup_txs_c = lane_cleanup_txs.clone();
             let post_commit_tx_c = post_commit_txs[worker_idx].clone();
             let commit_executor_load_c = commit_executor_load.clone();
-            let h = thread::Builder::new()
-                .name(format!("flusher-commit-{}", worker_idx))
-                .spawn(move || {
-                    affinity::bind_current(ThreadRole::CommitWorker, worker_idx);
-                    Self::commit_worker_loop(
-                        worker_idx,
-                        &rx,
-                        &commit_executor_load_c,
-                        &pool_c,
-                        &meta_c,
-                        &lifecycle_c,
-                        &allocator_c,
-                        &in_flight_c,
-                        &metrics_c,
-                        &lane_cleanup_txs_c,
-                        &candidate_c,
-                        &lane_done_txs_c,
-                        &post_commit_tx_c,
-                        commit_target_lbas_per_tx,
-                        commit_worker_pipeline_depth,
-                    );
-                })
-                .expect("failed to spawn commit worker");
+            let h = Self::spawn_stage(format!("flusher-commit-{}", worker_idx), &pool, move || {
+                affinity::bind_current(ThreadRole::CommitWorker, worker_idx);
+                Self::commit_worker_loop(
+                    worker_idx,
+                    &rx,
+                    &commit_executor_load_c,
+                    &pool_c,
+                    &meta_c,
+                    &lifecycle_c,
+                    &allocator_c,
+                    &in_flight_c,
+                    &metrics_c,
+                    &lane_cleanup_txs_c,
+                    &candidate_c,
+                    &lane_done_txs_c,
+                    &post_commit_tx_c,
+                    commit_target_lbas_per_tx,
+                    commit_worker_pipeline_depth,
+                );
+            });
             commit_worker_handles.push(h);
         }
 
@@ -1025,21 +1013,19 @@ impl BufferFlusher {
             let candidate_c = candidate.clone();
             let metrics_c = metrics.clone();
             let lane_done_txs_c = lane_done_txs.clone();
-            let h = thread::Builder::new()
-                .name(format!("flusher-post-commit-{}", worker_idx))
-                .spawn(move || {
-                    affinity::bind_current(ThreadRole::FlusherPostCommit, worker_idx);
-                    Self::post_commit_loop(
-                        worker_idx,
-                        &rx,
-                        &pool_c,
-                        &meta_c,
-                        &candidate_c,
-                        &metrics_c,
-                        &lane_done_txs_c,
-                    );
-                })
-                .expect("failed to spawn post-commit worker");
+            let name = format!("flusher-post-commit-{}", worker_idx);
+            let h = Self::spawn_stage(name, &pool, move || {
+                affinity::bind_current(ThreadRole::FlusherPostCommit, worker_idx);
+                Self::post_commit_loop(
+                    worker_idx,
+                    &rx,
+                    &pool_c,
+                    &meta_c,
+                    &candidate_c,
+                    &metrics_c,
+                    &lane_done_txs_c,
+                );
+            });
             post_commit_handles.push(h);
         }
 
