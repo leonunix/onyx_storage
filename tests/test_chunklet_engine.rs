@@ -9,6 +9,7 @@ use onyx_storage::config::{
     BufferConfig, ChunkletConfig, ChunkletIoBackend, EngineConfig, FlushConfig, MetaBackendKind,
     MetaConfig, OnyxConfig, StorageConfig, UblkConfig,
 };
+use onyx_storage::dedup::config::DedupConfig;
 use onyx_storage::engine::OnyxEngine;
 use onyx_storage::types::{CompressionAlgo, BLOCK_SIZE};
 use tempfile::{tempdir, NamedTempFile};
@@ -328,6 +329,131 @@ fn engine_metadb_on_chunklet_meta_ld_round_trips_after_reopen() {
         payload,
         "data must round-trip after metadb reopens off the meta LD"
     );
+    drop(vol);
+    engine.shutdown().unwrap();
+}
+
+/// Start without one disk, overwrite everything, start again with the disk back.
+/// LV3, LV2 and metadb all have strips on it from before, and none of them may be
+/// read. The watchdog then wipes the disk and takes it back into the pool.
+#[test]
+fn a_disk_that_missed_a_run_of_the_engine_is_not_read_when_it_returns() {
+    const DISKS: usize = 10;
+    const LEN: usize = 2 << 20;
+    let dir = tempdir().unwrap();
+    let devices: Vec<_> = (0..DISKS)
+        .map(|i| dir.path().join(format!("pd{i}")))
+        .collect();
+    for p in &devices {
+        std::fs::File::create(p).unwrap().set_len(6 << 30).unwrap();
+    }
+    let mut chunklet = ChunkletConfig {
+        enabled: true,
+        devices: devices.clone(),
+        io_backend: ChunkletIoBackend::Sync,
+        device_glob: Some(dir.path().join("pd*").display().to_string()),
+        watchdog_interval_secs: 1,
+        auto_rebalance: false,
+        ..Default::default()
+    };
+    let (pool, lv3, lv2, meta) = onyx_storage::chunklet_pool::init_pool(&chunklet).unwrap();
+    // One disk under metadb, one under the write buffer.
+    let path_of = |ld, member: usize| {
+        let pd = pool.find_ld(ld).unwrap().members[member].pd;
+        pool.pd(pd).unwrap().path().to_path_buf()
+    };
+    let mut victims = vec![path_of(meta, 0), path_of(lv2, 0), path_of(lv2, 1)];
+    victims.dedup();
+    victims.truncate(2);
+    drop(pool);
+    chunklet.lv3_ld_id = Some(lv3.to_string());
+    chunklet.lv2_ld_id = Some(lv2.to_string());
+    chunklet.meta_ld_id = Some(meta.to_string());
+
+    let label = tempdir().unwrap();
+    let mut config = OnyxConfig {
+        meta: MetaConfig {
+            path: Some(label.path().to_path_buf()),
+            backend: MetaBackendKind::Chunklet,
+            block_cache_mb: 32,
+            dedup_shards: 8,
+            dedup_cuckoo_buckets: 1_000_000,
+            dedup_l1_cache_entries: 256_000,
+            ..MetaConfig::default()
+        },
+        storage: StorageConfig {
+            data_device: None,
+            block_size: BLOCK_SIZE,
+            read_pool_workers: 2,
+            ..StorageConfig::default()
+        },
+        buffer: BufferConfig {
+            capacity_mb: 16,
+            shards: 1,
+            ..BufferConfig::default()
+        },
+        chunklet,
+        // Stopping an engine waits for the scanner to wake up.
+        dedup: DedupConfig {
+            rescan_interval_ms: 20,
+            ..DedupConfig::default()
+        },
+        ..Default::default()
+    };
+    let data = |round: usize| -> Vec<u8> {
+        let mut s = 0x9e37_79b9_u32.wrapping_mul(round as u32 + 1);
+        (0..LEN)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                s as u8
+            })
+            .collect()
+    };
+    let start = |config: &OnyxConfig| {
+        let engine = OnyxEngine::open(config).unwrap();
+        let vol = engine.open_volume("v").unwrap();
+        (engine, vol)
+    };
+    let engine = OnyxEngine::open(&config).unwrap();
+    let size = 64 << 20;
+    engine.create_volume("v", size, CompressionAlgo::Lz4).unwrap();
+    engine.open_volume("v").unwrap().write(0, &data(0)).unwrap();
+    engine.shutdown().unwrap();
+    drop(engine);
+
+    let shelf = dir.path().join("shelf");
+    for (i, victim) in victims.iter().enumerate() {
+        std::fs::rename(victim, &shelf).unwrap();
+        config.chunklet.watchdog_enabled = false;
+        let (engine, vol) = start(&config);
+        assert_eq!(engine.chunklet_pool().unwrap().failed_pds().len(), 1);
+        assert!(vol.read(0, LEN).unwrap() == data(i), "round {i}: degraded");
+        vol.write(0, &data(i + 1)).unwrap();
+        drop(vol);
+        engine.shutdown().unwrap();
+        drop(engine);
+
+        std::fs::rename(&shelf, victim).unwrap();
+        config.chunklet.watchdog_enabled = true;
+        let (engine, vol) = start(&config);
+        for _ in 0..4 {
+            assert!(vol.read(0, LEN).unwrap() == data(i + 1), "round {i}: back");
+        }
+        let pool = engine.chunklet_pool().unwrap();
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while !pool.failed_pds().is_empty() {
+            assert!(std::time::Instant::now() < give_up, "not reintegrated");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert_eq!(pool.pd_count(), DISKS);
+        assert!(vol.read(0, LEN).unwrap() == data(i + 1), "round {i}: whole");
+        drop((vol, pool));
+        engine.shutdown().unwrap();
+    }
+    let (engine, vol) = start(&config);
+    assert!(vol.read(0, LEN).unwrap() == data(victims.len()), "at the end");
     drop(vol);
     engine.shutdown().unwrap();
 }

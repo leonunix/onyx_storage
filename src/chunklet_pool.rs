@@ -427,22 +427,28 @@ pub fn discover_pool_devices(cfg: &ChunkletConfig) -> OnyxResult<Vec<PathBuf>> {
 }
 
 /// Scan `device_glob` for physically-returned pool disks: devices whose on-disk
-/// superblock carries `pool_id` and a pd_id in `failed` (a Failed tombstone).
-/// The watchdog's auto-reintegrate uses this to spot a disk that came back under
-/// a new `/dev/nvmeXnY` name. Returns `(path, old_pd_id)` pairs; devices that
-/// can't be opened/probed are silently skipped.
+/// superblock carries the pool's id and the pd_id of a Failed tombstone. The
+/// watchdog's auto-reintegrate uses this to spot a disk that came back, possibly
+/// under a new `/dev/nvmeXnY` name, or was back before the pool opened. Returns
+/// `(path, old_pd_id)` pairs; devices that can't be opened/probed are silently
+/// skipped.
+///
+/// A disk that failed without ever being away is not one of them. It would be
+/// wiped, rejoin, and fail again.
 pub fn find_returned_pool_disks(
     device_glob: &str,
-    pool_id: onyx_chunklet::types::PoolId,
-    failed: &std::collections::HashSet<onyx_chunklet::types::PdId>,
+    pool: &Pool,
 ) -> Vec<(PathBuf, onyx_chunklet::types::PdId)> {
+    let failed = pool.failed_pds();
+    let returned = pool.returned_pds();
     let mut out = Vec::new();
     for p in glob_dev(device_glob) {
         let Ok(raw) = CkRawDevice::open(&p) else {
             continue;
         };
         if let Ok(Some((pid, pd_id))) = ops::probe_pool_and_pd_id(&raw) {
-            if pid == pool_id && failed.contains(&pd_id) {
+            let was_away = returned.contains(&pd_id) || pool.attached_pd(&raw).is_none();
+            if pid == pool.id() && failed.contains(&pd_id) && was_away {
                 out.push((p, pd_id));
             }
         }
@@ -463,7 +469,10 @@ fn open_raws_all(paths: &[PathBuf]) -> OnyxResult<Vec<CkRawDevice>> {
 /// fall back to a degraded `open_with_missing`. `open_available_pool_devices`
 /// opens only the reachable majority-pool devices, so a pulled disk simply
 /// isn't in the set.
-fn open_pool_tolerant(paths: &[PathBuf], overrides: LockGroupOverrides) -> OnyxResult<Arc<Pool>> {
+pub(crate) fn open_pool_tolerant(
+    paths: &[PathBuf],
+    overrides: LockGroupOverrides,
+) -> OnyxResult<Arc<Pool>> {
     let (raws, _probes, _pool_id) = ops::open_available_pool_devices(paths)?;
     match Pool::open_with_lock_group_overrides(raws, overrides.clone()) {
         Ok(pool) => Ok(pool),
@@ -684,6 +693,7 @@ pub fn geom_to_spec(geom: &ChunkletLdGeom) -> OnyxResult<LdSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::FileExt;
     use crate::io::block_backend::BlockBackend;
 
     fn geom(raid: &str, set: u8, row: u16, rows: u16, kib: u32) -> ChunkletLdGeom {
@@ -848,27 +858,40 @@ mod tests {
         open_pool(&cfg).unwrap();
     }
 
-    /// The auto-reintegrate detector finds exactly the Failed tombstone's device
-    /// (by pool_id + pd_id), and nothing else in the glob.
+    /// The auto-reintegrate detector finds the Failed tombstone's disk (by pool_id
+    /// + pd_id) once it was away, and nothing else in the glob.
     #[test]
-    fn find_returned_pool_disks_matches_failed_tombstone() {
+    fn find_returned_pool_disks_matches_a_failed_disk_that_was_away() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = init_cfg(dir.path(), 8);
         let (pool, ..) = init_pool(&cfg).unwrap();
         let victim = pool.list_pds()[3].pd_id;
-        pool.mark_pd_failed(victim).unwrap();
-        let failed: std::collections::HashSet<_> = pool.failed_pds().into_iter().collect();
-        assert!(failed.contains(&victim));
-
+        let device = pool.pd(victim).unwrap().path().to_path_buf();
         let glob = format!("{}/pd*", dir.path().display());
-        let found = find_returned_pool_disks(&glob, pool.id(), &failed);
-        assert_eq!(found.len(), 1, "only the failed tombstone's device matches");
-        assert_eq!(found[0].1, victim, "detector recovers the old pd_id");
+
+        pool.mark_pd_failed(victim).unwrap();
+        // It would be wiped, rejoin and fail again, over and over.
+        let found = find_returned_pool_disks(&glob, &pool);
+        assert_eq!(found, vec![], "a disk that failed in place");
+
+        // Pulled and plugged in again: another device with the same content.
+        let old = std::fs::File::open(&device).unwrap();
+        let size = old.metadata().unwrap().len();
+        std::fs::remove_file(&device).unwrap();
+        let new = std::fs::File::create(&device).unwrap();
+        new.set_len(size).unwrap();
+        let reserved = onyx_chunklet::types::PD_RESERVED_BYTES;
+        for offset in [0, size - reserved] {
+            let mut metadata = vec![0; reserved as usize];
+            old.read_exact_at(&mut metadata, offset).unwrap();
+            new.write_all_at(&metadata, offset).unwrap();
+        }
+        let found = find_returned_pool_disks(&glob, &pool);
+        assert_eq!(found, vec![(device, victim)]);
 
         // A healthy pool (no tombstones) matches nothing.
         pool.clear_pd_failed(victim).unwrap();
-        let none = find_returned_pool_disks(&glob, pool.id(), &std::collections::HashSet::new());
-        assert!(none.is_empty(), "no Failed tombstones → no returned disks");
+        assert_eq!(find_returned_pool_disks(&glob, &pool), vec![]);
     }
 
     /// Tolerant open starts the engine degraded when one PD is absent at boot.

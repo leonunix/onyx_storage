@@ -8,10 +8,9 @@
 //! registry; the operator kicks one off (getting a job id back immediately) and
 //! polls completion via `chunklet-job <id>`.
 //!
-//! `rebuild_ld` is now ONLINE inside chunklet (holds only `io_lock.read()`
-//! during the backfill, swapping the descriptor under a brief write lock), so
-//! foreground IO keeps flowing throughout — a running rebuild no longer stalls
-//! the volume. `scrub_ld` still holds `io_lock.write()` for its scan.
+//! Both are ONLINE inside chunklet (they hold only `io_lock.read()` and the
+//! stripe locks of a small batch, swapping the descriptor under a brief write
+//! lock), so foreground IO keeps flowing throughout.
 //!
 //! The registry is a process singleton (there is exactly one chunklet `Pool`
 //! per engine process), so it lives in a `OnceLock` rather than threading a

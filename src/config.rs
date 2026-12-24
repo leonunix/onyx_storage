@@ -1821,8 +1821,10 @@ pub struct ChunkletConfig {
     /// Debounces a single transient IO hiccup from flapping a PD.
     #[serde(default = "default_watchdog_fail_threshold")]
     pub watchdog_fail_threshold: u32,
-    /// After the watchdog auto-marks a PD Failed, automatically rebuild every
-    /// affected redundant LD onto spares (`Pool::auto_recover`). Default `true`
+    /// After the watchdog auto-marks a PD Failed, or while LDs still have members
+    /// on a Failed one (absent since the start, unfinished rebuild), automatically
+    /// rebuild every affected redundant LD onto spares (`Pool::auto_recover`).
+    /// Default `true`
     /// — inert unless `watchdog_enabled` is also on, in which case auto-heal is
     /// the sensible posture.
     ///
@@ -1859,8 +1861,8 @@ pub struct ChunkletConfig {
     /// each sweep for a disk whose superblock carries this pool_id and a Failed
     /// tombstone's pd_id (a returned disk), and starts a `reintegrate_wipe` job
     /// automatically (safety-gated in chunklet). Default `true`; inert unless
-    /// `watchdog_enabled` + a `device_glob` are set. Idempotent — a disk already
-    /// being reintegrated is not re-kicked.
+    /// `watchdog_enabled` + a `device_glob` are set. A disk that failed without
+    /// having been away is left to the operator.
     #[serde(default = "default_true")]
     pub auto_reintegrate: bool,
     /// Full-auto data rebalance: after a reintegrate/failover leaves per-PD
