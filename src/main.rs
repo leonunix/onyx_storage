@@ -722,6 +722,12 @@ enum ChunkletOp {
         /// Target LD id
         ld_id: String,
     },
+    /// Read or set how many chunklets a rebuild works on at the same time
+    /// (`chunklet.rebuild_workers`). A running rebuild follows within seconds
+    RebuildWorkers {
+        /// New number; omit to just read the current one
+        workers: Option<usize>,
+    },
     /// Poll a background job by id, or list all jobs if no id is given
     Job {
         /// Job id from a prior scrub/rebuild; omit to list all jobs
@@ -2589,6 +2595,10 @@ fn main() -> anyhow::Result<()> {
                 ChunkletOp::Status => "chunklet-status-json".to_string(),
                 ChunkletOp::Scrub { ld_id } => format!("chunklet-scrub {ld_id}"),
                 ChunkletOp::Rebuild { ld_id } => format!("chunklet-rebuild {ld_id}"),
+                ChunkletOp::RebuildWorkers { workers } => match workers {
+                    Some(n) => format!("chunklet-rebuild-workers {n}"),
+                    None => "chunklet-rebuild-workers".to_string(),
+                },
                 ChunkletOp::Job { id } => match id {
                     Some(i) => format!("chunklet-job {i}"),
                     None => "chunklet-job".to_string(),

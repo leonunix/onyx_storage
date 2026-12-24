@@ -170,6 +170,7 @@ pub fn open_pool(cfg: &ChunkletConfig) -> OnyxResult<Arc<Pool>> {
         }
     }
     configure_pool_io_backend(&pool, cfg)?;
+    pool.set_rebuild_workers(cfg.rebuild_workers);
     if cfg.lv3_exact_locks {
         let Some(id) = cfg.lv3_ld_id.as_deref() else {
             return Err(OnyxError::Config(

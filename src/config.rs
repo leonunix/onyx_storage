@@ -1595,6 +1595,10 @@ fn default_read_pool_workers() -> usize {
     4
 }
 
+fn default_rebuild_workers() -> usize {
+    onyx_chunklet::pool::DEFAULT_REBUILD_WORKERS
+}
+
 /// On since 2026-08-02 — see [`ChunkletConfig::uring_writev_coalesce`] for the
 /// box acceptance; `false` is the rollback.
 fn default_uring_writev_coalesce() -> bool {
@@ -1666,6 +1670,12 @@ pub struct ChunkletConfig {
     /// OFF segment before it left in the ring.
     #[serde(default)]
     pub lv3_exact_locks: bool,
+    /// Threads that rebuild a chunklet each, after a disk failed. More of them restore the
+    /// redundancy sooner and take more disk and CPU time from the foreground. Can be
+    /// changed while the engine runs, also during a rebuild
+    /// (`onyx-storage chunklet rebuild-workers <n>`).
+    #[serde(default = "default_rebuild_workers")]
+    pub rebuild_workers: usize,
     /// The metadata LD's batch writes exclude each other by exact range instead
     /// of by hashed bucket, and its reads take no range lock at all
     /// (`onyx_chunklet::Pool::{set_exact_key_locks, set_unlocked_reads}`). Safe
@@ -1896,6 +1906,7 @@ impl Default for ChunkletConfig {
             uring_coalesced_wait: false,
             unlocked_healthy_reads: true,
             lv3_exact_locks: false,
+            rebuild_workers: default_rebuild_workers(),
             meta_exact_locks: true,
             uring_write_chunk_ops: 0,
             uring_writev_coalesce: default_uring_writev_coalesce(),

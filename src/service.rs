@@ -3158,6 +3158,34 @@ impl ServiceController {
                     }
                     let _ = stream.flush();
                 }
+                "chunklet-rebuild-workers" => {
+                    require_engine!(engine, stream);
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let reply = match opt.as_ref().unwrap().chunklet_pool() {
+                        None => "error: chunklet backend not enabled\n".to_string(),
+                        Some(pool) => match parts.get(1).map(|n| n.parse::<usize>()) {
+                            Some(Err(_)) => format!(
+                                "error: usage: chunklet-rebuild-workers [<1..={}>]\n",
+                                onyx_chunklet::pool::MAX_REBUILD_WORKERS
+                            ),
+                            set => {
+                                if let Some(Ok(n)) = set {
+                                    pool.set_rebuild_workers(n);
+                                    let now = pool.rebuild_workers();
+                                    tracing::info!(
+                                        requested = n,
+                                        now,
+                                        "chunklet rebuild workers set"
+                                    );
+                                }
+                                format!("{}\nok\n", pool.rebuild_workers())
+                            }
+                        },
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                }
                 // extend holds only the LD read lock (additive rows) → fast,
                 // runs inline; returns the new LD capacity in bytes.
                 "chunklet-extend" => {
