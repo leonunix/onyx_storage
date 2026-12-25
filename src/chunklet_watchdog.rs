@@ -50,11 +50,10 @@ pub struct WatchdogConfig {
     /// Scan `device_glob` each sweep for a returned disk (Failed tombstone's
     /// superblock present again) and auto-start a `reintegrate_wipe` job.
     pub auto_reintegrate: bool,
-    /// After a reintegrate/failover leaves per-PD used-skew above target, kick a
-    /// bounded online `rebalance` job (event-driven, thrash-free).
+    /// Start an online `rebalance` job whenever that has something to move and nothing is
+    /// left to rebuild.
     pub auto_rebalance: bool,
     pub rebalance_target_skew_pct: f64,
-    pub rebalance_max_moves: usize,
     /// Content-addressed candidate device glob (e.g. `/dev/nvme*n*`). Required
     /// for `auto_reintegrate` to find a returned disk by pool_id.
     pub device_glob: Option<String>,
@@ -65,11 +64,8 @@ pub struct WatchdogConfig {
 struct SweepState {
     /// Per-PD consecutive failed-probe counter.
     misses: HashMap<PdId, u32>,
-    /// Set true when this loop starts an auto-failover or auto-reintegrate job
-    /// (both raise per-PD skew); consumed by the auto-rebalance trigger once the
-    /// pool is quiescent again. Event-driven so a stuck pool never re-thrashes.
-    pending_rebalance: bool,
     failover: Backoff,
+    rebalance: Backoff,
     reintegrate: HashMap<PdId, Backoff>,
 }
 
@@ -233,16 +229,11 @@ fn detect_failures(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepStat
                 if cfg.auto_failover {
                     let pool_arc = pool.clone();
                     match crate::chunklet_ops::start_auto_failover(&pool_arc, &pd_id.to_string()) {
-                        Ok(job) => {
-                            // Failover moves the failed member's data onto spares
-                            // on surviving PDs → skew rises; queue a rebalance.
-                            state.pending_rebalance = true;
-                            tracing::warn!(
-                                pd = %pd_id,
-                                job,
-                                "chunklet watchdog: auto-failover rebuild job started"
-                            )
-                        }
+                        Ok(job) => tracing::warn!(
+                            pd = %pd_id,
+                            job,
+                            "chunklet watchdog: auto-failover rebuild job started"
+                        ),
                         Err(e) => tracing::error!(
                             pd = %pd_id,
                             error = %e,
@@ -261,30 +252,31 @@ fn detect_failures(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepStat
     }
 }
 
-/// Rebuild LDs that still have lost members ([`Pool::is_lost`]) while nobody works on
-/// it.
-fn resume_failover(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepState) {
-    let left = pool.list_lds().into_iter().find_map(|ld| {
+/// The PD of a member that a rebuild would replace ([`Pool::is_lost`]).
+fn lost_member(pool: &Pool) -> Option<PdId> {
+    pool.list_lds().into_iter().find_map(|ld| {
         let redundant = !matches!(ld.raid_level, RaidLevel::Plain | RaidLevel::Raid0);
         let mut members = ld.members.iter().filter(|_| redundant);
         members.find(|m| pool.is_lost(m)).map(|m| m.pd)
-    });
-    let Some(pd_id) = left else {
+    })
+}
+
+/// Rebuild LDs that still have lost members while nobody works on it.
+fn resume_failover(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepState) {
+    let Some(pd_id) = lost_member(pool) else {
         state.failover = Backoff::default();
         return;
     };
-    if any_chunklet_job_running() || !state.failover.due(cfg.fail_threshold) {
+    // A rebuild ends a rebalance, but cannot run next to another one.
+    if any_job_running(&["scrub", "rebalance"]) || !state.failover.due(cfg.fail_threshold) {
         return;
     }
     match crate::chunklet_ops::start_auto_failover(pool, &pd_id.to_string()) {
-        Ok(job) => {
-            state.pending_rebalance = true;
-            tracing::warn!(
-                pd = %pd_id,
-                job,
-                "chunklet watchdog: LDs still have members that are failed or bad, rebuild job started"
-            );
-        }
+        Ok(job) => tracing::warn!(
+            pd = %pd_id,
+            job,
+            "chunklet watchdog: LDs still have members that are failed or bad, rebuild job started"
+        ),
         Err(e) => tracing::error!(
             pd = %pd_id,
             error = %e,
@@ -303,7 +295,7 @@ fn auto_reintegrate(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepSta
     };
     let failed: HashSet<PdId> = pool.failed_pds().into_iter().collect();
     state.reintegrate.retain(|pd_id, _| failed.contains(pd_id));
-    if failed.is_empty() || any_chunklet_job_running() {
+    if failed.is_empty() || any_job_running(&["scrub", "rebalance"]) {
         return;
     }
     for (path, old_pd) in crate::chunklet_pool::find_returned_pool_disks(glob, pool) {
@@ -313,9 +305,6 @@ fn auto_reintegrate(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepSta
         let path_str = path.display().to_string();
         match crate::chunklet_ops::start_reintegrate(pool, &path_str) {
             Ok(job) => {
-                // The reintegrated disk rejoins empty → skew rises; queue a
-                // rebalance for once the job (and the pool) is quiescent.
-                state.pending_rebalance = true;
                 tracing::warn!(pd = %old_pd, device = %path_str, job, "chunklet watchdog: auto-reintegrate started");
                 return;
             }
@@ -328,51 +317,41 @@ fn auto_reintegrate(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepSta
     }
 }
 
-/// Event-driven auto-rebalance: only after a skew-raising event
-/// (`pending_rebalance`) and once no chunklet job is in flight. Fires at most
-/// one bounded cycle per event, so a stuck/partially-converged pool never
-/// thrashes — the flag is cleared whether we start a cycle or find skew already
-/// within target.
+/// Start a rebalance once nothing is lost any more and there is something to move, whatever
+/// the reason: a disk that is back or new, a rebuild, or a rebalance that a rebuild ended.
+/// If there is still something left after it, it failed and waits longer each time.
 fn auto_rebalance(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepState) {
-    if !state.pending_rebalance || any_chunklet_job_running() {
+    if any_job_running(&["scrub"]) || lost_member(pool).is_some() {
         return;
     }
-    match pool.metrics() {
-        Ok(m) if m.used_skew_pct > cfg.rebalance_target_skew_pct => {
-            match crate::chunklet_ops::start_rebalance(
-                pool,
-                cfg.rebalance_target_skew_pct,
-                cfg.rebalance_max_moves,
-            ) {
-                Ok(job) => {
-                    state.pending_rebalance = false;
-                    tracing::warn!(
-                        job,
-                        skew_pct = m.used_skew_pct,
-                        "chunklet watchdog: auto-rebalance started"
-                    );
-                }
+    let target = cfg.rebalance_target_skew_pct;
+    match pool.needs_rebalance(target) {
+        Ok(true) if state.rebalance.due(1) => {
+            match crate::chunklet_ops::start_rebalance(pool, target, usize::MAX) {
+                Ok(job) => tracing::warn!(
+                    job,
+                    target_skew_pct = target,
+                    "chunklet watchdog: auto-rebalance started"
+                ),
                 Err(e) => tracing::error!(
                     error = %e,
                     "chunklet watchdog: failed to start auto-rebalance"
                 ),
             }
         }
-        Ok(_) => {
-            // Skew already within target (e.g. failover landed balanced) — done.
-            state.pending_rebalance = false;
-        }
+        Ok(true) => {}
+        Ok(false) => state.rebalance = Backoff::default(),
         Err(e) => tracing::warn!(
             error = %e,
-            "chunklet watchdog: metrics unavailable, will retry auto-rebalance next sweep"
+            "chunklet watchdog: cannot tell whether data has to be moved, will retry next sweep"
         ),
     }
 }
 
-fn any_chunklet_job_running() -> bool {
-    crate::chunklet_ops::all_jobs()
-        .iter()
-        .any(|j| j.state == "running")
+/// Of any kind but those in `but`.
+fn any_job_running(but: &[&str]) -> bool {
+    let jobs = crate::chunklet_ops::all_jobs();
+    jobs.iter().any(|job| job.state == "running" && !but.contains(&job.kind.as_str()))
 }
 
 #[cfg(test)]
@@ -444,25 +423,37 @@ mod tests {
 
         /// Start again with the devices that are there.
         fn restart(&mut self) {
+            self.restart_with(&[]);
+        }
+
+        fn restart_with(&mut self, others: &[&str]) {
             let old = self.pool.take().unwrap();
             assert_eq!(Arc::strong_count(&old), 1);
             drop(old);
-            let paths: Vec<_> = (0..PDS)
-                .map(|i| self.dir.path().join(format!("pd{i}")))
-                .collect();
+            let names = (0..PDS).map(|i| format!("pd{i}"));
+            let names = names.chain(others.iter().map(|name| name.to_string()));
+            let paths: Vec<_> = names.map(|name| self.dir.path().join(name)).collect();
             let pool = crate::chunklet_pool::open_pool_tolerant(&paths, Default::default());
             self.pool = Some(pool.unwrap());
         }
 
         fn sweep_until(&self, state: &mut SweepState, done: impl Fn(&Pool) -> bool) {
+            self.sweep_until_with(false, state, done);
+        }
+
+        fn sweep_until_with(
+            &self,
+            auto_rebalance: bool,
+            state: &mut SweepState,
+            done: impl Fn(&Pool) -> bool,
+        ) {
             let cfg = WatchdogConfig {
                 interval: Duration::ZERO,
                 fail_threshold: 3,
                 auto_failover: true,
                 auto_reintegrate: true,
-                auto_rebalance: false,
+                auto_rebalance,
                 rebalance_target_skew_pct: 20.0,
-                rebalance_max_moves: 1,
                 device_glob: Some(self.dir.path().join("pd*").display().to_string()),
             };
             let give_up = std::time::Instant::now() + Duration::from_secs(120);
@@ -494,7 +485,6 @@ mod tests {
         };
         let mut state = SweepState::default();
         t.sweep_until(&mut state, |pool| !on(pool, away));
-        assert!(state.pending_rebalance);
         t.write(3);
 
         std::fs::rename(&shelf, &device).unwrap();
@@ -512,6 +502,40 @@ mod tests {
             assert_eq!(got, [3; 4096]);
         }
     }
+
+    /// A disk fails that the others have no room for. The operator adds another one, and
+    /// the rest goes by itself: the rebuild onto it, then the rebalance.
+    #[test]
+    fn a_disk_that_is_added_is_put_to_use() {
+        let mut t = TestPool::new();
+        t.pool().set_keep_recovery_room(false);
+        let rows = t.pool().metrics().unwrap().free_chunklets as u16 / 2 - 2;
+        t.pool().extend_ld(t.ld, rows).unwrap();
+        t.write(1);
+        let gone = t.pool().find_ld(t.ld).unwrap().members[0].pd;
+        t.pool().mark_pd_failed(gone).unwrap();
+        let new = t.dir.path().join("new");
+        RawDevice::open_or_create(&new, 8 << 30).unwrap();
+        let job = crate::chunklet_ops::start_add_disk(t.pool(), new.to_str().unwrap(), false);
+        let job = job.unwrap();
+        let mut state = SweepState::default();
+        t.sweep_until_with(true, &mut state, |pool| {
+            lost_member(pool).is_none() && !pool.needs_rebalance(20.0).unwrap()
+        });
+        let view = crate::chunklet_ops::job_view(job).unwrap();
+        assert_eq!(view.state, "done", "{}", view.detail);
+        let (ld, pds) = (t.pool().find_ld(t.ld).unwrap(), t.pool().list_pds());
+        let on = |pd: PdId| ld.members.iter().filter(|m| m.pd == pd).count();
+        assert_eq!(on(gone), 0);
+        let counts: Vec<usize> =
+            pds.iter().map(|pd| on(pd.pd_id)).filter(|n| *n > 0).collect();
+        let (min, max) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
+        assert!(counts.len() == PDS && max - min <= 1, "{counts:?}");
+        t.write(2);
+        t.restart_with(&["new"]);
+        assert_eq!(t.pool().failed_pds(), vec![gone]);
+    }
+
     #[test]
     fn a_bad_chunklet_on_a_disk_in_use_is_replaced() {
         let t = TestPool::new();

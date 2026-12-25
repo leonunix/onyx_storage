@@ -6,6 +6,7 @@
 //! in one module means the engine startup (step-0) and the `chunklet-init` CLI
 //! share exactly one open/create/resolve path.
 
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -170,32 +171,29 @@ pub fn open_pool(cfg: &ChunkletConfig) -> OnyxResult<Arc<Pool>> {
         }
     }
     configure_pool_io_backend(&pool, cfg)?;
-    pool.set_rebuild_workers(cfg.rebuild_workers);
-    if cfg.lv3_exact_locks {
-        let Some(id) = cfg.lv3_ld_id.as_deref() else {
-            return Err(OnyxError::Config(
-                "chunklet.lv3_exact_locks is set but chunklet.lv3_ld_id is not".into(),
-            ));
-        };
-        let ld_id = ops::parse_ld_id(id)?;
-        if pool.set_exact_key_locks(ld_id, true).is_none() {
-            return Err(OnyxError::Config(format!(
-                "chunklet.lv3_exact_locks names LD {ld_id}, which this pool does not contain"
-            )));
+    pool.set_recovery_priority(cfg.recovery_priority);
+    pool.set_keep_recovery_room(cfg.keep_recovery_room);
+    // On by default, so an id that the pool does not have must not stop the engine here:
+    // whoever opens that LD reports it.
+    let exact = |what: &str, id: &str, set: &dyn Fn(LdId) -> OnyxResult<bool>| {
+        match ops::parse_ld_id(id).map_err(OnyxError::from).and_then(set) {
+            Ok(_) => tracing::info!(ld = id, "{what} LD: exact key locks"),
+            Err(e) => tracing::warn!(ld = id, error = %e, "{what} LD keeps its hashed locks"),
         }
-        tracing::info!(ld = %ld_id, "chunklet LV3 key locks: exact");
+    };
+    if let Some(id) = cfg.lv3_ld_id.as_deref().filter(|_| cfg.lv3_exact_locks) {
+        exact("LV3", id, &|ld_id| set_lv3_exact_locks(&pool, ld_id, true));
     }
     if let Some(id) = cfg.meta_ld_id.as_deref().filter(|_| cfg.meta_exact_locks) {
-        // On by default, so an id the metadata does not use must not stop the
-        // engine here: whoever opens that LD reports it.
-        match ops::parse_ld_id(id).map_err(OnyxError::from).and_then(|ld_id| {
-            set_meta_exact_locks(&pool, ld_id, true)
-        }) {
-            Ok(_) => tracing::info!(ld = id, "metadata LD: exact write locks, unlocked reads"),
-            Err(e) => tracing::warn!(ld = id, error = %e, "metadata LD keeps its hashed locks"),
-        }
+        exact("metadata", id, &|ld_id| set_meta_exact_locks(&pool, ld_id, true));
     }
     Ok(pool)
+}
+
+/// See `ChunkletConfig::lv3_exact_locks`. Returns the previous mode.
+pub fn set_lv3_exact_locks(pool: &Pool, ld_id: LdId, exact: bool) -> OnyxResult<bool> {
+    let was = pool.set_exact_key_locks(ld_id, exact);
+    was.ok_or_else(|| OnyxError::Config(format!("chunklet pool has no LV3 LD {ld_id}")))
 }
 
 /// See `ChunkletConfig::meta_exact_locks`. Returns the previous mode.
@@ -385,6 +383,11 @@ pub mod uring_submit {
 /// `[chunklet].devices` list is always a seed candidate and the fallback when
 /// discovery is off or nothing probes (e.g. a blank pre-`chunklet-init` disk
 /// set).
+///
+/// Without a glob every other physical disk is looked at too, once the listed ones have
+/// told which pool it is. A disk that was added while the engine ran is in no config, and
+/// would count as failed after the next start: rebuilt onto the others, if they have the
+/// room.
 pub fn discover_pool_devices(cfg: &ChunkletConfig) -> OnyxResult<Vec<PathBuf>> {
     let mut candidates: Vec<PathBuf> = cfg.devices.clone();
     if cfg.device_discovery {
@@ -419,12 +422,49 @@ pub fn discover_pool_devices(cfg: &ChunkletConfig) -> OnyxResult<Vec<PathBuf>> {
                 .push(p.clone());
         }
     }
-    match by_pool.into_values().max_by_key(|v| v.len()) {
-        Some(v) if !v.is_empty() => Ok(v),
+    let Some((pool_id, mut found)) = by_pool.into_iter().max_by_key(|(_, v)| v.len()) else {
         // Nothing carried a superblock (fresh disks): fall back to the static
         // list so a first open before init / a hand-listed pool still works.
-        _ => Ok(candidates),
+        return Ok(candidates);
+    };
+    if cfg.device_glob.is_none() && found.iter().any(|p| is_block_device(p)) {
+        let known: Vec<_> = candidates.iter().filter_map(|p| p.canonicalize().ok()).collect();
+        for disk in physical_disks().into_iter().filter(|disk| !known.contains(disk)) {
+            let raw = CkRawDevice::open(&disk);
+            let on_it = raw.ok().and_then(|raw| ops::probe_pool_id(&raw).ok().flatten());
+            if on_it.is_some_and(|id| id.to_string() == pool_id) {
+                tracing::warn!(
+                    disk = %disk.display(),
+                    "a disk of the pool that is not in chunklet.devices, using it"
+                );
+                found.push(disk);
+            }
+        }
     }
+    Ok(found)
+}
+
+fn is_block_device(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_block_device())
+}
+
+/// The whole disks of this machine that are hardware: no loop, device mapper or ublk
+/// devices. Nor those that another block device is made of: a multipath device and the
+/// paths to it have the same data on them, and only the former is to be opened.
+fn physical_disks() -> Vec<PathBuf> {
+    let disks = std::fs::read_dir("/sys/block").into_iter().flatten().flatten();
+    let in_use = |disk: &std::fs::DirEntry| {
+        let holders = std::fs::read_dir(disk.path().join("holders"));
+        holders.is_ok_and(|mut holders| holders.next().is_some())
+    };
+    let hardware = disks.filter(|disk| disk.path().join("device").exists() && !in_use(disk));
+    let names = hardware.filter_map(|disk| disk.file_name().into_string().ok());
+    let not_ours = names.filter(|name| !name.starts_with("ublk"));
+    let mut paths: Vec<PathBuf> = not_ours.map(|name| Path::new("/dev").join(name)).collect();
+    // Those of NVMe's own multipath have no node.
+    paths.retain(|path| is_block_device(path));
+    paths.sort();
+    paths
 }
 
 /// Scan `device_glob` for physically-returned pool disks: devices whose on-disk
@@ -559,6 +599,7 @@ pub fn init_pool(cfg: &ChunkletConfig) -> OnyxResult<(Arc<Pool>, LdId, LdId, LdI
         },
     )?;
     configure_pool_io_backend(&pool, cfg)?;
+    pool.set_keep_recovery_room(cfg.keep_recovery_room);
     let lv3 = pool.create_ld(geom_to_spec(&cfg.lv3)?)?;
     let lv2 = pool.create_ld(geom_to_spec(&cfg.lv2)?)?;
     let meta = pool.create_ld(geom_to_spec(&cfg.meta)?)?;
@@ -835,26 +876,31 @@ mod tests {
     /// Opening the pool switches the locks of the metadata LD alone, and an id
     /// it does not hold does not keep it from opening.
     #[test]
-    fn open_gives_only_the_metadata_ld_exact_locks() {
+    fn open_gives_exact_locks_to_all_but_lv2() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = init_cfg(dir.path(), 8);
         let (pool, lv3, lv2, meta) = init_pool(&cfg).unwrap();
         drop(pool);
         let exact = |pool: &Pool, id| pool.lock_contention_of(id).unwrap().0.exact_mode;
 
+        cfg.lv3_ld_id = Some(lv3.to_string());
         cfg.meta_ld_id = Some(meta.to_string());
         let pool = open_pool(&cfg).unwrap();
-        assert_eq!([lv3, lv2, meta].map(|id| exact(&pool, id)), [false, false, true]);
+        assert_eq!([lv3, lv2, meta].map(|id| exact(&pool, id)), [true, false, true]);
+        assert!(set_lv3_exact_locks(&pool, lv3, false).unwrap());
         assert!(set_meta_exact_locks(&pool, meta, false).unwrap());
-        assert!(!exact(&pool, meta));
+        assert!(!exact(&pool, lv3) && !exact(&pool, meta));
         drop(pool);
 
+        cfg.lv3_exact_locks = false;
         cfg.meta_exact_locks = false;
         let pool = open_pool(&cfg).unwrap();
-        assert!(!exact(&pool, meta));
+        assert!(!exact(&pool, lv3) && !exact(&pool, meta));
         drop(pool);
 
+        cfg.lv3_exact_locks = true;
         cfg.meta_exact_locks = true;
+        cfg.lv3_ld_id = Some(LdId::new_v4().to_string());
         cfg.meta_ld_id = Some("not-an-id".into());
         open_pool(&cfg).unwrap();
     }

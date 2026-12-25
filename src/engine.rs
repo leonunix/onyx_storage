@@ -19,7 +19,8 @@ use crate::io::uring::IoUringSession;
 use crate::lifecycle::VolumeLifecycleManager;
 use crate::meta::store::{MetaStore, RemapCleanup, SnapshotInfo};
 use crate::metrics::{
-    ChunkletLockContentionSnapshot, EngineMetrics, EngineMetricsSnapshot, EngineStatusSnapshot,
+    ChunkletLockContentionSnapshot, ChunkletRecoverySnapshot, EngineMetrics,
+    EngineMetricsSnapshot, EngineStatusSnapshot,
 };
 use crate::space::allocator::SpaceAllocator;
 use crate::types::{CompressionAlgo, Pba, VolumeConfig, VolumeId};
@@ -315,7 +316,16 @@ impl OnyxEngine {
     fn build_chunklet_watchdog(
         chunklet_pool: &Option<Arc<onyx_chunklet::Pool>>,
         config: &OnyxConfig,
+        metrics: &Arc<EngineMetrics>,
     ) -> Option<ChunkletWatchdog> {
+        if let Some(pool) = chunklet_pool {
+            // What a rebuild makes room for. The engine's own background IO is not in it.
+            let metrics = metrics.clone();
+            pool.set_user_io_count(move || {
+                let ops = [&metrics.volume_read_ops, &metrics.volume_write_ops];
+                ops.iter().map(|ops| ops.load(Ordering::Relaxed)).sum()
+            });
+        }
         if !config.chunklet.watchdog_enabled {
             return None;
         }
@@ -331,7 +341,6 @@ impl OnyxEngine {
                 auto_reintegrate: config.chunklet.auto_reintegrate,
                 auto_rebalance: config.chunklet.auto_rebalance,
                 rebalance_target_skew_pct: config.chunklet.rebalance_target_skew_pct,
-                rebalance_max_moves: config.chunklet.rebalance_max_moves_per_cycle,
                 device_glob: config.chunklet.device_glob.clone(),
             },
         ))
@@ -1298,7 +1307,7 @@ impl OnyxEngine {
             std::time::Duration::from_millis(100),
         );
 
-        let chunklet_watchdog = Self::build_chunklet_watchdog(&chunklet_pool, config);
+        let chunklet_watchdog = Self::build_chunklet_watchdog(&chunklet_pool, config, &metrics);
         let chunklet_isolation = Self::build_chunklet_isolation(&chunklet_pool, config);
 
         Ok(Self {
@@ -2291,7 +2300,7 @@ impl OnyxEngine {
             std::time::Duration::from_millis(100),
         );
 
-        let chunklet_watchdog = Self::build_chunklet_watchdog(&chunklet_pool, config);
+        let chunklet_watchdog = Self::build_chunklet_watchdog(&chunklet_pool, config, &metrics);
         let chunklet_isolation = Self::build_chunklet_isolation(&chunklet_pool, config);
 
         Ok(Self {
@@ -2416,8 +2425,7 @@ impl OnyxEngine {
             OnyxError::Config("[chunklet] lv3_ld_id is not configured".into())
         })?;
         let ld_id = onyx_chunklet::ops::parse_ld_id(id)?;
-        pool.set_exact_key_locks(ld_id, exact)
-            .ok_or_else(|| OnyxError::Config(format!("chunklet pool has no LD {ld_id}")))
+        crate::chunklet_pool::set_lv3_exact_locks(&pool, ld_id, exact)
     }
 
     /// Switch `chunklet.meta_exact_locks` on the running engine. Returns the
@@ -2619,6 +2627,9 @@ impl OnyxEngine {
             chunklet_io_execution,
             chunklet_write_path,
             chunklet_lock_contention,
+            chunklet_recovery: chunklet_pool
+                .as_ref()
+                .map(|pool| ChunkletRecoverySnapshot::of(pool)),
             metadb_memory: self.meta.memory_stats().ok(),
             buffer_shards: self
                 .buffer_pool

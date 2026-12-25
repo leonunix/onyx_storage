@@ -312,6 +312,65 @@ impl From<onyx_chunklet::io::IoExecutionSnapshot> for ChunkletIoExecutionSnapsho
     }
 }
 
+/// What moves members of the LDs, and whether a disk that fails could be replaced.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ChunkletRecoverySnapshot {
+    pub priority: String,
+    /// `rebuild`, `rebalance`, or `idle`.
+    pub work: String,
+    /// Whether it makes room for user IO now.
+    pub user_io_busy: bool,
+    pub bytes_per_sec: u64,
+    pub bytes_left: u64,
+    /// Chunklets of one disk that would find no place on the others if it failed.
+    pub short_chunklets: usize,
+    /// Some sets have a member on every disk, so a failed one waits for a new disk.
+    pub needs_new_disk: bool,
+}
+
+impl ChunkletRecoverySnapshot {
+    pub fn of(pool: &onyx_chunklet::Pool) -> Self {
+        let status = pool.recovery_status();
+        let room = pool.recovery_room().unwrap_or_default();
+        Self {
+            priority: status.priority.to_string(),
+            work: status.work.map_or("idle", |work| work.as_str()).to_string(),
+            user_io_busy: status.busy,
+            bytes_per_sec: status.bytes_per_sec,
+            bytes_left: status.bytes_left,
+            short_chunklets: room.short.map_or(0, |(_, n)| n),
+            needs_new_disk: room.needs_new_disk,
+        }
+    }
+
+    fn render(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "chunklet_recovery: priority={} work={} user_io={} rate_mib_s={} left_gib={} eta_min={} \
+             short_chunklets={} needs_new_disk={}",
+            self.priority,
+            self.work,
+            if self.user_io_busy { "busy" } else { "idle" },
+            self.bytes_per_sec >> 20,
+            self.bytes_left >> 30,
+            match self.bytes_per_sec {
+                0 => "-".to_string(),
+                rate => (self.bytes_left / rate).div_ceil(60).to_string(),
+            },
+            self.short_chunklets,
+            u8::from(self.needs_new_disk),
+        );
+        if self.short_chunklets > 0 {
+            let _ = writeln!(
+                out,
+                "RECOVERY_ROOM_LOW: if another disk fails, {} chunklets of it find no place on \
+                 the others; add a disk (`onyx-storage chunklet add-disk`)",
+                self.short_chunklets,
+            );
+        }
+    }
+}
+
 pub(crate) fn chunklet_io_class_label(class: onyx_chunklet::io::IoClass) -> &'static str {
     match class {
         onyx_chunklet::io::IoClass::Foreground => "foreground",
@@ -354,6 +413,7 @@ pub struct EngineStatusSnapshot {
     pub chunklet_write_path: Option<ChunkletWritePathSnapshot>,
     /// Why batched exclusive lock acquisitions waited, per LD role and table.
     pub chunklet_lock_contention: Vec<ChunkletLockContentionSnapshot>,
+    pub chunklet_recovery: Option<ChunkletRecoverySnapshot>,
     pub metadb_memory: Option<MetaMemorySnapshot>,
     pub buffer_shards: Vec<BufferShardSnapshot>,
     pub allocator_free_blocks: Option<u64>,
@@ -538,6 +598,9 @@ impl EngineStatusSnapshot {
                 queue_wait_ns,
                 execute_ns,
             );
+        }
+        if let Some(recovery) = &self.chunklet_recovery {
+            recovery.render(&mut out);
         }
         if let Some(wp) = &self.chunklet_write_path {
             // The wrapper ABOVE the per-level ledger. `total - inner` is what
@@ -2208,6 +2271,35 @@ impl EngineStatusSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_reaches_status_text() {
+        let with = |recovery| EngineStatusSnapshot {
+            chunklet_recovery: Some(recovery),
+            ..EngineStatusSnapshot::default()
+        };
+        let mut recovery = ChunkletRecoverySnapshot {
+            priority: "low".into(),
+            work: "rebuild".into(),
+            user_io_busy: true,
+            bytes_per_sec: 200 << 20,
+            bytes_left: 600 << 30,
+            ..Default::default()
+        };
+        let text = with(recovery.clone()).render_text();
+        assert!(
+            text.contains(
+                "chunklet_recovery: priority=low work=rebuild user_io=busy rate_mib_s=200 \
+                 left_gib=600 eta_min=52 short_chunklets=0 needs_new_disk=0"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("RECOVERY_ROOM_LOW"));
+        (recovery.bytes_per_sec, recovery.short_chunklets) = (0, 7);
+        let text = with(recovery).render_text();
+        assert!(text.contains("eta_min=- short_chunklets=7"), "{text}");
+        assert!(text.contains("RECOVERY_ROOM_LOW: if another disk fails, 7 chunklets"), "{text}");
+    }
 
     #[test]
     fn lock_contention_reaches_status_text() {

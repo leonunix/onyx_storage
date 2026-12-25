@@ -11,6 +11,8 @@ use std::thread::{self, JoinHandle};
 
 use arc_swap::ArcSwap;
 
+use onyx_chunklet::pool::RecoveryPriority;
+
 use crate::affinity::{self, ThreadRole};
 use crate::config::{ConfiguredMode, OnyxConfig};
 use crate::direct_io::DirectIoServer;
@@ -3158,30 +3160,21 @@ impl ServiceController {
                     }
                     let _ = stream.flush();
                 }
-                "chunklet-rebuild-workers" => {
+                "chunklet-recovery-priority" => {
                     require_engine!(engine, stream);
                     let guard = engine.load();
                     let opt: &Option<OnyxEngine> = &guard;
-                    let reply = match opt.as_ref().unwrap().chunklet_pool() {
-                        None => "error: chunklet backend not enabled\n".to_string(),
-                        Some(pool) => match parts.get(1).map(|n| n.parse::<usize>()) {
-                            Some(Err(_)) => format!(
-                                "error: usage: chunklet-rebuild-workers [<1..={}>]\n",
-                                onyx_chunklet::pool::MAX_REBUILD_WORKERS
-                            ),
-                            set => {
-                                if let Some(Ok(n)) = set {
-                                    pool.set_rebuild_workers(n);
-                                    let now = pool.rebuild_workers();
-                                    tracing::info!(
-                                        requested = n,
-                                        now,
-                                        "chunklet rebuild workers set"
-                                    );
-                                }
-                                format!("{}\nok\n", pool.rebuild_workers())
+                    let set = parts.get(1).map(|p| p.parse::<RecoveryPriority>()).transpose();
+                    let reply = match (opt.as_ref().unwrap().chunklet_pool(), set) {
+                        (None, _) => "error: chunklet backend not enabled\n".to_string(),
+                        (_, Err(e)) => format!("error: {e}\n"),
+                        (Some(pool), Ok(set)) => {
+                            if let Some(priority) = set {
+                                pool.set_recovery_priority(priority);
+                                tracing::info!(%priority, "chunklet recovery priority set");
                             }
-                        },
+                            format!("{}\nok\n", pool.recovery_priority())
+                        }
                     };
                     let _ = stream.write_all(reply.as_bytes());
                     let _ = stream.flush();
@@ -3255,6 +3248,7 @@ impl ServiceController {
                 "chunklet-fsck"
                 | "chunklet-rebalance"
                 | "chunklet-reintegrate"
+                | "chunklet-add-disk"
                 | "chunklet-drain" => {
                     require_engine!(engine, stream);
                     let guard = engine.load();
@@ -3269,11 +3263,11 @@ impl ServiceController {
                                     let target = parts
                                         .get(1)
                                         .and_then(|s| s.parse::<f64>().ok())
-                                        .unwrap_or(20.0);
+                                        .unwrap_or(5.0);
                                     let max_moves = parts
                                         .get(2)
                                         .and_then(|s| s.parse::<usize>().ok())
-                                        .unwrap_or(256);
+                                        .unwrap_or(usize::MAX);
                                     crate::chunklet_ops::start_rebalance(&pool, target, max_moves)
                                 }
                                 "chunklet-reintegrate" => {
@@ -3285,6 +3279,17 @@ impl ServiceController {
                                         continue;
                                     }
                                     crate::chunklet_ops::start_reintegrate(&pool, parts[1])
+                                }
+                                "chunklet-add-disk" => {
+                                    let Some(device) = parts.get(1) else {
+                                        let _ = stream.write_all(
+                                            b"error: usage: chunklet-add-disk <device_path> [force]\n",
+                                        );
+                                        let _ = stream.flush();
+                                        continue;
+                                    };
+                                    let force = parts.get(2) == Some(&"force");
+                                    crate::chunklet_ops::start_add_disk(&pool, device, force)
                                 }
                                 _ /* chunklet-drain */ => {
                                     if parts.len() < 2 {

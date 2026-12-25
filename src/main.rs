@@ -722,11 +722,11 @@ enum ChunkletOp {
         /// Target LD id
         ld_id: String,
     },
-    /// Read or set how many chunklets a rebuild works on at the same time
-    /// (`chunklet.rebuild_workers`). A running rebuild follows within seconds
-    RebuildWorkers {
-        /// New number; omit to just read the current one
-        workers: Option<usize>,
+    /// Read or set what a rebuild leaves to the user IO (`chunklet.recovery_priority`).
+    /// A running rebuild follows at once
+    RecoveryPriority {
+        /// low, medium or high; omit to just read the current one
+        priority: Option<String>,
     },
     /// Poll a background job by id, or list all jobs if no id is given
     Job {
@@ -747,14 +747,23 @@ enum ChunkletOp {
         /// Raw device path of the returned disk (e.g. /dev/nvme3n1)
         device: String,
     },
-    /// Rebalance data across PDs until per-PD used-skew converges; online +
-    /// bounded. Prints a job id to poll
+    /// Add a new disk to the pool while it runs. Lost members that had no room are
+    /// rebuilt then, and data moves to it at low priority. Prints a job id to poll
+    AddDisk {
+        /// Raw device path of the disk
+        device: String,
+        /// Also take a disk that is not blank. Everything on it is lost
+        #[arg(long)]
+        force: bool,
+    },
+    /// Move data between the PDs until they are evenly filled; online, at low priority. The
+    /// watchdog does the same by itself. Prints a job id to poll
     Rebalance {
-        /// Stop once worst-case per-PD used-skew is within this percent (default 20)
-        #[arg(long, default_value_t = 20.0)]
+        /// Stop once the used chunklets of the PDs differ by at most this percentage
+        #[arg(long, default_value_t = 5.0)]
         target_skew_pct: f64,
-        /// Hard cap on committed moves this run (default 256)
-        #[arg(long, default_value_t = 256)]
+        /// Hard cap on committed moves this run (default: none)
+        #[arg(long, default_value_t = usize::MAX)]
         max_moves: usize,
     },
     /// Reclaim `Used`-but-unreferenced chunklets pool-wide (returned-disk /
@@ -2595,9 +2604,9 @@ fn main() -> anyhow::Result<()> {
                 ChunkletOp::Status => "chunklet-status-json".to_string(),
                 ChunkletOp::Scrub { ld_id } => format!("chunklet-scrub {ld_id}"),
                 ChunkletOp::Rebuild { ld_id } => format!("chunklet-rebuild {ld_id}"),
-                ChunkletOp::RebuildWorkers { workers } => match workers {
-                    Some(n) => format!("chunklet-rebuild-workers {n}"),
-                    None => "chunklet-rebuild-workers".to_string(),
+                ChunkletOp::RecoveryPriority { priority } => match priority {
+                    Some(priority) => format!("chunklet-recovery-priority {priority}"),
+                    None => "chunklet-recovery-priority".to_string(),
                 },
                 ChunkletOp::Job { id } => match id {
                     Some(i) => format!("chunklet-job {i}"),
@@ -2605,6 +2614,9 @@ fn main() -> anyhow::Result<()> {
                 },
                 ChunkletOp::Extend { role, rows } => format!("chunklet-extend {role} {rows}"),
                 ChunkletOp::Reintegrate { device } => format!("chunklet-reintegrate {device}"),
+                ChunkletOp::AddDisk { device, force } => {
+                    format!("chunklet-add-disk {device}{}", if *force { " force" } else { "" })
+                }
                 ChunkletOp::Rebalance {
                     target_skew_pct,
                     max_moves,
@@ -2619,6 +2631,7 @@ fn main() -> anyhow::Result<()> {
                 ChunkletOp::Scrub { .. }
                 | ChunkletOp::Rebuild { .. }
                 | ChunkletOp::Reintegrate { .. }
+                | ChunkletOp::AddDisk { .. }
                 | ChunkletOp::Rebalance { .. }
                 | ChunkletOp::Fsck
                 | ChunkletOp::Drain { .. } => {

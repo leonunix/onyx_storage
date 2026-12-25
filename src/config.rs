@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use onyx_chunklet::pool::RecoveryPriority;
+use serde::{Deserialize, Deserializer};
 
 use crate::buffer::flush::{DEFAULT_PACKED_META_BATCH_LBA_LIMIT, TARGET_OPS_PER_COMMIT};
 use crate::dedup::config::DedupConfig;
@@ -1595,10 +1596,6 @@ fn default_read_pool_workers() -> usize {
     4
 }
 
-fn default_rebuild_workers() -> usize {
-    onyx_chunklet::pool::DEFAULT_REBUILD_WORKERS
-}
-
 /// On since 2026-08-02 — see [`ChunkletConfig::uring_writev_coalesce`] for the
 /// box acceptance; `false` is the rollback.
 fn default_uring_writev_coalesce() -> bool {
@@ -1659,23 +1656,31 @@ pub struct ChunkletConfig {
     /// Applied at pool open from `lv3_ld_id`; runtime switch `lv3-exact-locks`
     /// (quiesces LV3 for the instant of the switch).
     ///
-    /// ⛔ Default OFF — the convoy was THROTTLING the drain, and the box is CPU
-    /// bound. Box 2026-10-06, steady-state A/B (one process, 120 s settle + 300 s
-    /// per segment, 3 pairs ON/OFF): LV3 lock wait 2.01-2.37 vs 3.65-3.80 thr
-    /// (what is left is true stripe sharing), LV3 ms/call -23 %, but MiB/s only
-    /// +4.3 % (inside the spread), read latency +5.6 %, write latency +9.5 %,
-    /// engine CPU +16.5 %, and reclaim fell behind (retired depth +6.6-9.9 k
-    /// blocks/s vs shrinking under OFF). Short 120 s segments looked far better
-    /// (+5..+13 % MiB/s) only because each ON segment drained the backlog the
-    /// OFF segment before it left in the ring.
-    #[serde(default)]
+    /// Default on, for the time that a disk is missing. Healthy reads take no range lock,
+    /// but one that needs a lost strip does, and with groups it waits for whole write
+    /// batches of its neighbours. Box 2026-12-24, rebuild of a pulled disk next to 450
+    /// MiB/s of user IO, 2 pairs: 200 ms windows with a read over 40 ms 135/146 -> 7/4 at
+    /// priority high and 16/31 -> 4/8 at medium, read max 330/409 -> 59/64 ms at high; the
+    /// writes and the rebuild were as fast.
+    /// On a healthy pool there is no difference: QD256 randrw 70/30, 240 s each after 60 s,
+    /// off/on/on/off: 2283, 2431, 2529, 2552 MiB/s, read p99 3.3, 3.2, 3.1, 3.1 ms, write
+    /// p99 26, 22, 19, 17 ms, the same CPU per MiB. (It was off before: a run of 2026-10-06
+    /// showed +16 % CPU and a reclaim that fell behind, on a box whose power cap held the
+    /// CPUs at 1.07 GHz.)
+    #[serde(default = "default_true")]
     pub lv3_exact_locks: bool,
-    /// Threads that rebuild a chunklet each, after a disk failed. More of them restore the
-    /// redundancy sooner and take more disk and CPU time from the foreground. Can be
+    /// What a rebuild leaves to the user IO, after a disk failed: `low`, `medium` (default) or
+    /// `high`. It runs at full speed while there is no user IO, and for data that one more
+    /// failed disk would destroy. See [`RecoveryPriority`] for what each one costs. Can be
     /// changed while the engine runs, also during a rebuild
-    /// (`onyx-storage chunklet rebuild-workers <n>`).
-    #[serde(default = "default_rebuild_workers")]
-    pub rebuild_workers: usize,
+    /// (`onyx-storage chunklet recovery-priority <level>`). A rebalance always has the lowest
+    /// priority.
+    #[serde(default, deserialize_with = "recovery_priority")]
+    pub recovery_priority: RecoveryPriority,
+    /// Refuse to create or grow an LD if after that the pool could not rebuild whatever is on
+    /// any one of its disks (`onyx_chunklet::Pool::set_keep_recovery_room`).
+    #[serde(default = "default_true")]
+    pub keep_recovery_room: bool,
     /// The metadata LD's batch writes exclude each other by exact range instead
     /// of by hashed bucket, and its reads take no range lock at all
     /// (`onyx_chunklet::Pool::{set_exact_key_locks, set_unlocked_reads}`). Safe
@@ -1855,7 +1860,8 @@ pub struct ChunkletConfig {
     /// Glob of candidate raw devices to probe for this pool (e.g.
     /// `/dev/nvme*n*`). Only used when `device_discovery` is on: a single
     /// directory + a `*`-wildcard filename pattern. Matched paths are probed
-    /// and the majority-pool_id set is kept.
+    /// and the majority-pool_id set is kept. Without a glob, all physical disks of the
+    /// machine are looked at if `devices` has block devices.
     #[serde(default)]
     pub device_glob: Option<String>,
     /// Tolerant open: if a strict open fails because a PD is missing, retry with
@@ -1875,22 +1881,16 @@ pub struct ChunkletConfig {
     /// having been away is left to the operator.
     #[serde(default = "default_true")]
     pub auto_reintegrate: bool,
-    /// Full-auto data rebalance: after a reintegrate/failover leaves per-PD
-    /// used-skew above `rebalance_target_skew_pct`, the watchdog kicks a bounded
-    /// online `rebalance` job (write-forward keeps foreground IO flowing).
-    /// Default `true`; inert unless `watchdog_enabled`. Event-driven (fires once
-    /// per skew-raising event, never thrashes on a stuck pool).
+    /// Full-auto data rebalance: whenever all members of the LDs are healthy, no other
+    /// chunklet job runs, and moving some of them would bring the disks nearer to
+    /// `rebalance_target_skew_pct`, the watchdog starts an online `rebalance` job, e.g. after
+    /// a disk was added. Default `true`; inert unless `watchdog_enabled`.
     #[serde(default = "default_true")]
     pub auto_rebalance: bool,
     /// Target worst-case per-PD used-skew percent for auto/manual rebalance
-    /// (default 20).
+    /// (default 5).
     #[serde(default = "default_rebalance_target_skew_pct")]
     pub rebalance_target_skew_pct: f64,
-    /// Hard cap on committed moves per auto-rebalance cycle (bounded work;
-    /// default 256). A cycle that hits the cap simply leaves the rest for the
-    /// next skew-raising event.
-    #[serde(default = "default_rebalance_max_moves")]
-    pub rebalance_max_moves_per_cycle: usize,
 }
 
 fn default_true() -> bool {
@@ -1905,8 +1905,9 @@ impl Default for ChunkletConfig {
             io_backend: ChunkletIoBackend::default(),
             uring_coalesced_wait: false,
             unlocked_healthy_reads: true,
-            lv3_exact_locks: false,
-            rebuild_workers: default_rebuild_workers(),
+            lv3_exact_locks: true,
+            recovery_priority: RecoveryPriority::default(),
+            keep_recovery_room: true,
             meta_exact_locks: true,
             uring_write_chunk_ops: 0,
             uring_writev_coalesce: default_uring_writev_coalesce(),
@@ -1939,7 +1940,6 @@ impl Default for ChunkletConfig {
             auto_reintegrate: true,
             auto_rebalance: true,
             rebalance_target_skew_pct: default_rebalance_target_skew_pct(),
-            rebalance_max_moves_per_cycle: default_rebalance_max_moves(),
         }
     }
 }
@@ -2041,11 +2041,11 @@ impl ChunkletConfig {
 }
 
 fn default_rebalance_target_skew_pct() -> f64 {
-    20.0
+    5.0
 }
 
-fn default_rebalance_max_moves() -> usize {
-    256
+fn recovery_priority<'de, D: Deserializer<'de>>(from: D) -> Result<RecoveryPriority, D::Error> {
+    String::deserialize(from)?.parse().map_err(serde::de::Error::custom)
 }
 
 fn default_chunklet_spare_pct() -> u8 {
@@ -3277,6 +3277,18 @@ mod service_config_tests {
         .unwrap();
         assert!(unsized_pool.flush.shared_coalesce_pool);
         assert_eq!(unsized_pool.flush.coalesce_pool_workers, 0);
+    }
+
+    #[test]
+    fn recovery_priority_is_medium_unless_set() {
+        let parse = |text: &str| toml::from_str::<OnyxConfig>(text).map(|config| config.chunklet);
+        let config = parse("").unwrap();
+        assert_eq!(config.recovery_priority, RecoveryPriority::Medium);
+        assert!(config.keep_recovery_room);
+        let config = parse("[chunklet]\nrecovery_priority = \"low\"").unwrap();
+        assert_eq!(config.recovery_priority, RecoveryPriority::Low);
+        let err = parse("[chunklet]\nrecovery_priority = \"fast\"").unwrap_err();
+        assert!(err.to_string().contains("not low, medium or high"), "{err}");
     }
 
     /// Omitting `[cores]` must keep every role in the shared set, so the

@@ -1654,7 +1654,7 @@ pub(crate) use status::chunklet_io_class_label;
 pub use status::{
     ChunkletIoExecutionClassSnapshot, ChunkletIoExecutionSnapshot, ChunkletLockContentionSnapshot,
     ChunkletPdIoClassSnapshot, ChunkletPdIoPdSnapshot, ChunkletPdIoSchedulerSnapshot,
-    EngineStatusSnapshot,
+    ChunkletRecoverySnapshot, EngineStatusSnapshot,
 };
 
 #[cfg(test)]

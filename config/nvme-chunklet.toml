@@ -72,6 +72,9 @@ watchdog_enabled = true
 watchdog_interval_secs = 10
 watchdog_fail_threshold = 3
 auto_failover = true
+# What a rebuild leaves to the user IO: low, medium or high. Without user IO it always runs
+# at full speed. Can be changed while the engine runs: `chunklet recovery-priority <level>`.
+recovery_priority = "medium"
 # Layout of 2026-12-23: the whole pool. One drive holds ~7150 chunklets of 1 GiB,
 # the pool ~71500; the three LDs take ~63400 of them (89 %). The rest is more than
 # one drive's share, so a lost drive can be rebuilt without replacing it: keep LV3

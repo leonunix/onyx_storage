@@ -76,9 +76,19 @@ fn insert_running(kind: &str, ld_id: &str) -> u64 {
 }
 
 fn finish(id: u64, state: &str, detail: String) {
-    if let Some(job) = registry().jobs.lock().unwrap().get_mut(&id) {
-        job.state = state.to_string();
-        job.detail = detail;
+    let mut jobs = registry().jobs.lock().unwrap();
+    let Some(job) = jobs.get_mut(&id) else {
+        return;
+    };
+    job.state = state.to_string();
+    job.detail = detail;
+    let job = job.clone();
+    drop(jobs);
+    let ChunkletJobView { kind, ld_id, detail, .. } = &job;
+    if state == "error" {
+        tracing::error!(job = id, on = %ld_id, "chunklet {kind} job failed: {detail}");
+    } else {
+        tracing::info!(job = id, on = %ld_id, "chunklet {kind} job done: {detail}");
     }
 }
 
@@ -101,7 +111,6 @@ pub fn start_rebuild(pool: &Arc<Pool>, ld: &str) -> OnyxResult<u64> {
     let ld_id = onyx_chunklet::ops::parse_ld_id(ld)?;
     let id = insert_running("rebuild", ld);
     let pool = pool.clone();
-    let ld_label = ld.to_string();
     std::thread::Builder::new()
         .name(format!("ck-rebuild-{id}"))
         .spawn(move || {
@@ -116,7 +125,6 @@ pub fn start_rebuild(pool: &Arc<Pool>, ld: &str) -> OnyxResult<u64> {
                 ),
                 Err(e) => finish(id, "error", e.to_string()),
             }
-            tracing::info!(job = id, ld = %ld_label, "chunklet rebuild job finished");
         })
         .map_err(OnyxError::Io)?;
     Ok(id)
@@ -134,7 +142,6 @@ pub fn start_rebuild(pool: &Arc<Pool>, ld: &str) -> OnyxResult<u64> {
 pub fn start_auto_failover(pool: &Arc<Pool>, pd_label: &str) -> OnyxResult<u64> {
     let id = insert_running("auto-failover", pd_label);
     let pool = pool.clone();
-    let pd_label = pd_label.to_string();
     std::thread::Builder::new()
         .name(format!("ck-failover-{id}"))
         .spawn(move || {
@@ -146,14 +153,6 @@ pub fn start_auto_failover(pool: &Arc<Pool>, pd_label: &str) -> OnyxResult<u64> 
                     "attempted={} recovered={} failed={}",
                     report.attempted, report.recovered, report.failed
                 ),
-            );
-            tracing::info!(
-                job = id,
-                pd = %pd_label,
-                attempted = report.attempted,
-                recovered = report.recovered,
-                failed = report.failed,
-                "chunklet auto-failover job finished"
             );
         })
         .map_err(OnyxError::Io)?;
@@ -189,19 +188,26 @@ pub fn start_rebalance(
                 ),
                 Err(e) => finish(id, "error", e.to_string()),
             }
-            tracing::info!(job = id, "chunklet rebalance job finished");
         })
         .map_err(OnyxError::Io)?;
     Ok(id)
 }
 
+/// A disk that was pulled and put back can have another name than before.
+fn existing_device(path: &str) -> OnyxResult<PathBuf> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(path.into()),
+        Err(e) => Err(OnyxError::Config(format!("{path}: {e}"))),
+    }
+}
+
 /// Spawn a background returned-disk reintegration (Wipe strategy): wipe the disk
 /// at `device_path` and re-admit it under a fresh PdId that reuses the failed
 /// tombstone's pool slot. The safety gate (never wipe a still-referenced disk)
-/// lives in `Pool::reintegrate_wipe`. Returns the job id to poll. The device is
-/// opened on the worker so a bad path fails inside the job, not on the handler.
+/// lives in `Pool::reintegrate_wipe`. Waits for a rebuild that runs. Returns the job id
+/// to poll. The device is opened on the worker: one that hangs must not hold up the handler.
 pub fn start_reintegrate(pool: &Arc<Pool>, device_path: &str) -> OnyxResult<u64> {
-    let path = PathBuf::from(device_path);
+    let path = existing_device(device_path)?;
     let id = insert_running("reintegrate", device_path);
     let pool = pool.clone();
     std::thread::Builder::new()
@@ -225,7 +231,35 @@ pub fn start_reintegrate(pool: &Arc<Pool>, device_path: &str) -> OnyxResult<u64>
                 ),
                 Err(e) => finish(id, "error", e.to_string()),
             }
-            tracing::info!(job = id, "chunklet reintegrate job finished");
+        })
+        .map_err(OnyxError::Io)?;
+    Ok(id)
+}
+
+/// Add a disk to the pool: a new one, or one that nothing on it is needed of (`force`).
+/// If members of LDs are lost they are rebuilt then, there may have been no room before.
+pub fn start_add_disk(pool: &Arc<Pool>, device_path: &str, force: bool) -> OnyxResult<u64> {
+    let path = existing_device(device_path)?;
+    let id = insert_running("add-disk", device_path);
+    let pool = pool.clone();
+    std::thread::Builder::new()
+        .name(format!("ck-add-disk-{id}"))
+        .spawn(move || {
+            let added = onyx_chunklet::ops::open_new_disk(&path, force)
+                .and_then(|raw| pool.add_disk(raw));
+            match added {
+                Ok(pd_id) => {
+                    tracing::warn!(pd = %pd_id, disk = %path.display(), "disk added to the pool");
+                    let report = pool.auto_recover(/* scrub_first */ false);
+                    let rebuilt: usize = report.lds.iter().map(|ld| ld.rebuilt_members).sum();
+                    finish(
+                        id,
+                        if report.failed == 0 { "done" } else { "error" },
+                        format!("new_pd={pd_id} rebuilt={rebuilt} failed_lds={}", report.failed),
+                    );
+                }
+                Err(e) => finish(id, "error", e.to_string()),
+            }
         })
         .map_err(OnyxError::Io)?;
     Ok(id)
@@ -251,7 +285,6 @@ pub fn start_fsck(pool: &Arc<Pool>) -> OnyxResult<u64> {
                 ),
                 Err(e) => finish(id, "error", e.to_string()),
             }
-            tracing::info!(job = id, "chunklet fsck job finished");
         })
         .map_err(OnyxError::Io)?;
     Ok(id)
@@ -278,7 +311,6 @@ pub fn start_drain(pool: &Arc<Pool>, pd: &str) -> OnyxResult<u64> {
                 ),
                 Err(e) => finish(id, "error", e.to_string()),
             }
-            tracing::info!(job = id, "chunklet drain job finished");
         })
         .map_err(OnyxError::Io)?;
     Ok(id)
@@ -290,7 +322,6 @@ pub fn start_scrub(pool: &Arc<Pool>, ld: &str) -> OnyxResult<u64> {
     let ld_id = onyx_chunklet::ops::parse_ld_id(ld)?;
     let id = insert_running("scrub", ld);
     let pool = pool.clone();
-    let ld_label = ld.to_string();
     std::thread::Builder::new()
         .name(format!("ck-scrub-{id}"))
         .spawn(move || {
@@ -308,7 +339,6 @@ pub fn start_scrub(pool: &Arc<Pool>, ld: &str) -> OnyxResult<u64> {
                 ),
                 Err(e) => finish(id, "error", e.to_string()),
             }
-            tracing::info!(job = id, ld = %ld_label, "chunklet scrub job finished");
         })
         .map_err(OnyxError::Io)?;
     Ok(id)
