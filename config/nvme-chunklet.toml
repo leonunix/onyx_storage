@@ -75,6 +75,10 @@ auto_failover = true
 # What a rebuild leaves to the user IO: low, medium or high. Without user IO it always runs
 # at full speed. Can be changed while the engine runs: `chunklet recovery-priority <level>`.
 recovery_priority = "medium"
+# Tell the disks which chunklets no LD uses. Without it they slow down for good once they
+# have been full: 2.1 bytes to flash per byte written instead of 1.1 (2026-12-25).
+discard_unused = true
+discard_free_space = true
 # Layout of 2026-12-23: the whole pool. One drive holds ~7150 chunklets of 1 GiB,
 # the pool ~71500; the three LDs take ~63400 of them (89 %). The rest is more than
 # one drive's share, so a lost drive can be rebuilt without replacing it: keep LV3
@@ -127,16 +131,11 @@ group_commit_timeout_us = 1
 dedup_shards = 8
 dedup_cuckoo_buckets = 64000000
 dedup_l1_cache_entries = 256000
-# `metaio-*` page-write pool: 16, down from the compiled 32. Census 2026-09-18
-# (/root/p1/p12) measured it at 2.41 mean runnable / maxR 20 / 7.5% duty over 32
-# threads -- the second-largest wait-class group in the engine.
-# ⚠ This is the checkpoint's DEVICE parallelism (one io_uring per worker, <=1 MiB
-# per ticket), and a metadb checkpoint is the only thing that releases LV2 ring
-# space, so it lands on foreground append latency before it lands on CPU. 16 sits
-# at the measured peak of 20; going lower trades checkpoint parallelism for
-# threads and needs its own arm judged on `metadb_commit.total_us` + the release
-# cadence (tools/checkpoint_delta.py), NOT on thread count.
-page_write_workers = 16
+# MiB of a checkpoint that are on their way to the disks at once. More, and the
+# user's LV2 writes wait behind them in the disks' queues; fewer, and the
+# checkpoint, which alone releases LV2 ring space, takes too long. See the knob in
+# src/config.rs for the measurement (2026-12-25).
+page_write_workers = 8
 l2p_buffer_enabled = true
 # Global L2P-mutation budget per Open BFG. The historical 64k default rolled a
 # BFG (and forced a checkpoint) every 64k mutations, causing a checkpoint storm.

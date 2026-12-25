@@ -12,6 +12,7 @@ use onyx_storage::config::{
 use onyx_storage::dedup::config::DedupConfig;
 use onyx_storage::engine::OnyxEngine;
 use onyx_storage::types::{CompressionAlgo, BLOCK_SIZE};
+use std::time::{Duration, Instant};
 use tempfile::{tempdir, NamedTempFile};
 
 #[test]
@@ -329,6 +330,19 @@ fn engine_metadb_on_chunklet_meta_ld_round_trips_after_reopen() {
         payload,
         "data must round-trip after metadb reopens off the meta LD"
     );
+
+    // The disks get to know what the LDs leave unused.
+    let all_told = || {
+        let pds = engine.status_snapshot().unwrap().chunklet.unwrap().pds;
+        pds.iter().all(|pd| pd.discarded_chunklets == pd.free_chunklets + pd.spare_chunklets)
+    };
+    let give_up = Instant::now() + Duration::from_secs(30);
+    while !all_told() {
+        assert!(Instant::now() < give_up, "{}", engine.status_report().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let report = engine.status_report().unwrap();
+    assert!(report.contains("chunklet_discard: unused_chunklets="), "{report}");
     drop(vol);
     engine.shutdown().unwrap();
 }
@@ -455,5 +469,109 @@ fn a_disk_that_missed_a_run_of_the_engine_is_not_read_when_it_returns() {
     let (engine, vol) = start(&config);
     assert!(vol.read(0, LEN).unwrap() == data(victims.len()), "at the end");
     drop(vol);
+    engine.shutdown().unwrap();
+}
+
+/// Free stripes of LV3 are taken from the allocator while the disks are told of them, next to
+/// writes that use the space and free it again.
+#[test]
+fn free_space_in_lv3_is_discarded_and_the_data_stays() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, RngCore, SeedableRng};
+    use std::os::unix::fs::MetadataExt;
+
+    const BLOCK: usize = BLOCK_SIZE as usize;
+    const BLOCKS: usize = 16 * 1024;
+    let dir = tempdir().unwrap();
+    let devices: Vec<_> = (0..8).map(|i| dir.path().join(format!("pd{i}"))).collect();
+    for p in &devices {
+        std::fs::File::create(p).unwrap().set_len(5 << 30).unwrap();
+    }
+    let stored = || {
+        let blocks = |p: &std::path::PathBuf| std::fs::metadata(p).unwrap().blocks();
+        devices.iter().map(blocks).sum::<u64>() * 512 >> 20
+    };
+    let mut chunklet = ChunkletConfig {
+        enabled: true,
+        devices: devices.clone(),
+        io_backend: ChunkletIoBackend::Sync,
+        spare_pct: 0,
+        ..Default::default()
+    };
+    let (pool, lv3, lv2, _meta) = onyx_storage::chunklet_pool::init_pool(&chunklet).unwrap();
+    drop(pool);
+    chunklet.lv3_ld_id = Some(lv3.to_string());
+    chunklet.lv2_ld_id = Some(lv2.to_string());
+    let meta_dir = tempdir().unwrap();
+    let mut config = OnyxConfig {
+        meta: MetaConfig {
+            path: Some(meta_dir.path().to_path_buf()),
+            block_cache_mb: 32,
+            checkpoint_interval_ms: 500,
+            dedup_cuckoo_buckets: 100_000,
+            ..MetaConfig::default()
+        },
+        dedup: DedupConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        chunklet,
+        ..Default::default()
+    };
+    config.storage.raid_full_stripe_writes = true;
+    config.gc.reclaim_grace_secs = 0;
+    config.gc.scan_interval_ms = 100;
+
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut data = vec![0; BLOCKS * BLOCK];
+    rng.fill_bytes(&mut data);
+    let read_back = |engine: &OnyxEngine, data: &[u8]| {
+        let vol = engine.open_volume("stays").unwrap();
+        for (i, chunk) in data.chunks(64 * BLOCK).enumerate() {
+            let got = vol.read((i * 64 * BLOCK) as u64, chunk.len()).unwrap();
+            assert!(got == chunk, "at block {}", i * 64);
+        }
+    };
+    {
+        let engine = OnyxEngine::open(&config).unwrap();
+        for name in ["stays", "goes"] {
+            engine.create_volume(name, data.len() as u64, CompressionAlgo::Lz4).unwrap();
+            let vol = engine.open_volume(name).unwrap();
+            for (i, chunk) in data.chunks(6 * BLOCK).enumerate() {
+                vol.write((i * 6 * BLOCK) as u64, chunk).unwrap();
+            }
+        }
+        let vol = engine.open_volume("stays").unwrap();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            let blocks = rng.gen_range(1..9);
+            let at = rng.gen_range(0..BLOCKS - blocks) * BLOCK;
+            let part = at..at + blocks * BLOCK;
+            if rng.gen_bool(0.5) {
+                rng.fill_bytes(&mut data[part.clone()]);
+                vol.write(at as u64, &data[part]).unwrap();
+            } else {
+                assert!(vol.read(at as u64, part.len()).unwrap() == data[part], "at {at}");
+            }
+        }
+        drop(vol);
+        read_back(&engine, &data);
+
+        let told = || engine.status_snapshot().unwrap().metrics.free_space_discarded_blocks;
+        let (before, stored_before) = (told(), stored());
+        assert!(before > BLOCKS as u64, "{}", engine.status_report().unwrap());
+        engine.delete_volume("goes").unwrap();
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while told() < before + BLOCKS as u64 / 2 {
+            assert!(Instant::now() < give_up, "{}", engine.status_report().unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mib = stored_before.saturating_sub(stored());
+        assert!(mib > 32, "only {mib} MiB less of {stored_before} are in the files");
+        read_back(&engine, &data);
+        engine.shutdown().unwrap();
+    }
+    let engine = OnyxEngine::open(&config).unwrap();
+    read_back(&engine, &data);
     engine.shutdown().unwrap();
 }

@@ -154,6 +154,7 @@ pub fn region_serialize() -> bool {
 mod allocation;
 mod core;
 mod diagnostics;
+mod discard;
 mod layout;
 mod pools;
 mod quarantine;
@@ -166,6 +167,8 @@ mod stats;
 /// waits for the disks about half the time: 57 s with 32 threads, 49 s with 64.
 const REBUILD_THREADS: usize = 64;
 
+use discard::Told;
+pub use discard::UntoldWalk;
 use layout::*;
 use pools::*;
 use retired::*;
@@ -318,6 +321,10 @@ pub(crate) const STRIPE_RUN_WIDTH_BUCKETS: usize = 7;
 #[cfg(test)]
 #[path = "allocator/tests/free_pool_policy.rs"]
 mod free_pool_policy_tests;
+
+#[cfg(test)]
+#[path = "allocator/tests/discard.rs"]
+mod discard_tests;
 
 #[cfg(test)]
 #[path = "allocator/tests/age.rs"]

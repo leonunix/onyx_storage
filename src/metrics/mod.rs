@@ -1146,6 +1146,9 @@ pub struct EngineMetrics {
     pub gc_reclaim_grace_deferred: AtomicU64,
     pub gc_reclaim_rc_rejected: AtomicU64,
     pub gc_retired_blocks_depth: AtomicU64,
+    /// Runs of free stripes in LV3 that the disks were told of, and their blocks.
+    pub free_space_discards: AtomicU64,
+    pub free_space_discarded_blocks: AtomicU64,
     /// Parallel reclaim workers (`gc.reclaim_workers`, IPC `reclaim-parallel`).
     /// `gc_reclaim_parallel_workers` is a gauge of the workers spawned (0 = the
     /// legacy GC-cycle reclaim is the only path). The counters move ONLY while

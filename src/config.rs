@@ -709,21 +709,15 @@ pub struct MetaConfig {
     pub dedup_l1_cache_entries: usize,
     /// Threads in the `metaio-*` page-write pool that serves every concurrent
     /// L2P/RC caller on a chunklet meta LD (`backend = "chunklet"`).
-    /// `0` keeps the compiled default (32).
+    /// `0` keeps the compiled default (8).
     ///
-    /// ⚠ This is a CONCURRENCY pool, not a compute pool: each worker owns one
-    /// chunklet io_uring and takes one ≤1 MiB page-write ticket, so its size is
-    /// the checkpoint's **device parallelism** — and a metadb checkpoint is the
-    /// only thing that releases LV2 ring space
-    /// ([[checkpoint_cost_is_the_lv2_ring_governor]]). Shrinking it therefore
-    /// lands on foreground append latency long before it lands on CPU.
-    ///
-    /// Box census 2026-09-18 (`/root/p1/p12`): 32 threads, **2.41 mean
-    /// runnable, maxR 20, 7.5% duty** — the second-largest wait-class group in
-    /// the engine. 20 is its measured peak, so 16 is the demand-sized cut and
-    /// anything below that is trading checkpoint parallelism for threads.
-    /// ⛔ Judge a change on `metadb_commit.total_us` and the checkpoint release
-    /// cadence (`tools/checkpoint_delta.py`), NOT on thread count.
+    /// ⚠ This is how many MiB of a checkpoint are on their way to the disks at
+    /// once: each worker writes one ticket of up to 1 MiB. Too many, and the
+    /// user's LV2 writes wait behind them in the disks' queues; too few, and
+    /// the checkpoint, which alone releases LV2 ring space, takes too long.
+    /// Box 2026-12-25, with pages in runs of 256 KiB spread over all disks
+    /// (fixed 150 MiB/s of writes, p99 / longest checkpoint of a wide pure
+    /// write): 4 → 0.9 ms / 10.9 s, 8 → 1.0 ms / 5.8 s, 16 → 1.3 ms / 3.5 s.
     #[serde(default)]
     pub page_write_workers: usize,
     /// Enable metadb's background refcount drainer. Default **on**
@@ -1681,6 +1675,17 @@ pub struct ChunkletConfig {
     /// any one of its disks (`onyx_chunklet::Pool::set_keep_recovery_room`).
     #[serde(default = "default_true")]
     pub keep_recovery_room: bool,
+    /// Discard the chunklets that no LD uses. A flash disk that is not told what is unused
+    /// moves it around for good: the ten disks of nvme-box, which had been full once, wrote
+    /// 2.1 times as much to flash as the engine wrote to them, and a mixed load got 37 %
+    /// faster after a discard of the tenth of them that was free. Runs in the background, at
+    /// 0.6 GiB per second and disk.
+    #[serde(default = "default_true")]
+    pub discard_unused: bool,
+    /// With `discard_unused`, also discard the free space inside of LV3. It is most of what
+    /// a pool has that is not in use ([`crate::chunklet_discard`]).
+    #[serde(default = "default_true")]
+    pub discard_free_space: bool,
     /// The metadata LD's batch writes exclude each other by exact range instead
     /// of by hashed bucket, and its reads take no range lock at all
     /// (`onyx_chunklet::Pool::{set_exact_key_locks, set_unlocked_reads}`). Safe
@@ -1908,6 +1913,8 @@ impl Default for ChunkletConfig {
             lv3_exact_locks: true,
             recovery_priority: RecoveryPriority::default(),
             keep_recovery_room: true,
+            discard_unused: true,
+            discard_free_space: true,
             meta_exact_locks: true,
             uring_write_chunk_ops: 0,
             uring_writev_coalesce: default_uring_writev_coalesce(),

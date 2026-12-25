@@ -134,7 +134,7 @@ impl SpaceAllocator {
                 .values()
                 .map(|target| target.range.count as u64)
                 .sum::<u64>();
-            out.free_blocks_in_set += pools.free_blocks_in_pools();
+            out.free_blocks_in_set += pools.free_blocks_in_pools() + pools.telling.blocks_total();
             out.free_extents += (pools.general.len()
                 + pools.stripe_reserve.len()
                 + pools

@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::buffer::flush::BufferFlusher;
 use crate::buffer::pool::{BufferRuntimeLimits, ThrottleSettings, WriteBufferPool};
+use crate::chunklet_discard::{ChunkletDiscard, FreeSpace};
 use crate::chunklet_watchdog::{ChunkletWatchdog, WatchdogConfig};
 use crate::config::{IoBackend as IoBackendConfig, OnyxConfig, StorageConfig};
 use crate::dedup::scanner::DedupScanner;
@@ -100,6 +101,8 @@ pub struct OnyxEngine {
     /// is live (independent of `watchdog_enabled`), because inline-degrade
     /// correctness depends on absorbed-write suspects being isolated promptly.
     chunklet_isolation: Mutex<Option<crate::chunklet_isolation::ChunkletIsolationReactor>>,
+    /// `Some` with a chunklet backend and `[chunklet].discard_unused`.
+    chunklet_discard: Mutex<Option<ChunkletDiscard>>,
     heartbeat_writer: Mutex<Option<HeartbeatWriter>>,
     /// Background thread that periodically syncs metadata, then advances
     /// the buffer pool's `durable_seq` watermark so ring reclaim can safely
@@ -307,6 +310,17 @@ impl OnyxEngine {
         } else {
             Ok(None)
         }
+    }
+
+    /// Tell the disks what is not in use, see [`crate::chunklet_discard`].
+    fn start_discard(
+        chunklet_pool: &Option<Arc<onyx_chunklet::Pool>>,
+        config: &OnyxConfig,
+        free_space: FreeSpace,
+    ) -> Option<ChunkletDiscard> {
+        let pool = chunklet_pool.clone().filter(|_| config.chunklet.discard_unused)?;
+        let free_space = config.chunklet.discard_free_space.then_some(free_space);
+        Some(ChunkletDiscard::start(pool, free_space))
     }
 
     /// Start the Phase-4d PD-health watchdog when a chunklet pool is live and
@@ -1309,6 +1323,12 @@ impl OnyxEngine {
 
         let chunklet_watchdog = Self::build_chunklet_watchdog(&chunklet_pool, config, &metrics);
         let chunklet_isolation = Self::build_chunklet_isolation(&chunklet_pool, config);
+        let free_space = FreeSpace {
+            allocator: allocator.clone(),
+            io: io_engine.clone(),
+            metrics: metrics.clone(),
+        };
+        let chunklet_discard = Self::start_discard(&chunklet_pool, config, free_space);
 
         Ok(Self {
             meta,
@@ -1321,6 +1341,7 @@ impl OnyxEngine {
             dedup_scanner: Mutex::new(dedup_scanner),
             chunklet_watchdog: Mutex::new(chunklet_watchdog),
             chunklet_isolation: Mutex::new(chunklet_isolation),
+            chunklet_discard: Mutex::new(chunklet_discard),
             heartbeat_writer: Mutex::new(heartbeat_writer),
             durability_watermark: Mutex::new(Some(watermark)),
             lineage_drain: Mutex::new(Some(lineage_drain)),
@@ -1379,6 +1400,7 @@ impl OnyxEngine {
             dedup_scanner: Mutex::new(None),
             chunklet_watchdog: Mutex::new(None),
             chunklet_isolation: Mutex::new(None),
+            chunklet_discard: Mutex::new(None),
             heartbeat_writer: Mutex::new(None),
             durability_watermark: Mutex::new(None),
             lineage_drain: Mutex::new(None),
@@ -1810,6 +1832,9 @@ impl OnyxEngine {
         // early avoids a fresh isolation/failover racing shutdown.
         if let Some(mut r) = self.chunklet_isolation.lock().unwrap().take() {
             r.stop();
+        }
+        if let Some(mut discard) = self.chunklet_discard.lock().unwrap().take() {
+            discard.stop();
         }
 
         // Stop heartbeat writer first
@@ -2302,6 +2327,12 @@ impl OnyxEngine {
 
         let chunklet_watchdog = Self::build_chunklet_watchdog(&chunklet_pool, config, &metrics);
         let chunklet_isolation = Self::build_chunklet_isolation(&chunklet_pool, config);
+        let free_space = FreeSpace {
+            allocator: allocator.clone(),
+            io: io_engine.clone(),
+            metrics: metrics.clone(),
+        };
+        let chunklet_discard = Self::start_discard(&chunklet_pool, config, free_space);
 
         Ok(Self {
             meta,
@@ -2314,6 +2345,7 @@ impl OnyxEngine {
             dedup_scanner: Mutex::new(dedup_scanner),
             chunklet_watchdog: Mutex::new(chunklet_watchdog),
             chunklet_isolation: Mutex::new(chunklet_isolation),
+            chunklet_discard: Mutex::new(chunklet_discard),
             heartbeat_writer: Mutex::new(heartbeat_writer),
             durability_watermark: Mutex::new(Some(watermark)),
             lineage_drain: Mutex::new(Some(lineage_drain)),

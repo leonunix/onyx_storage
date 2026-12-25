@@ -614,6 +614,8 @@ impl EngineMetrics {
             gc_reclaim_grace_deferred: load(&self.gc_reclaim_grace_deferred),
             gc_reclaim_rc_rejected: load(&self.gc_reclaim_rc_rejected),
             gc_retired_blocks_depth: load(&self.gc_retired_blocks_depth),
+            free_space_discards: load(&self.free_space_discards),
+            free_space_discarded_blocks: load(&self.free_space_discarded_blocks),
             gc_reclaim_parallel_workers: load(&self.gc_reclaim_parallel_workers),
             gc_reclaim_parallel_passes: load(&self.gc_reclaim_parallel_passes),
             gc_reclaim_parallel_idle_passes: load(&self.gc_reclaim_parallel_idle_passes),
@@ -1351,6 +1353,8 @@ pub struct EngineMetricsSnapshot {
     pub gc_reclaim_grace_deferred: u64,
     pub gc_reclaim_rc_rejected: u64,
     pub gc_retired_blocks_depth: u64,
+    pub free_space_discards: u64,
+    pub free_space_discarded_blocks: u64,
     #[serde(default)]
     pub gc_reclaim_parallel_workers: u64,
     #[serde(default)]
@@ -1931,6 +1935,8 @@ impl EngineMetricsSnapshot {
             gc_reclaim_grace_deferred,
             gc_reclaim_rc_rejected,
             gc_retired_blocks_depth,
+            free_space_discards,
+            free_space_discarded_blocks,
             gc_reclaim_parallel_passes,
             gc_reclaim_parallel_idle_passes,
             gc_reclaim_parallel_blocks,

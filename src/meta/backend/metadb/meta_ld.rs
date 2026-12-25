@@ -58,9 +58,9 @@ const MAX_DEVICE_WRITE_BYTES: usize = 1024 * 1024;
 /// rings used by split page writes; small single-ticket writes retain their
 /// latency-oriented caller fast path.
 ///
-/// Overridable with `meta.page_write_workers` — see that knob for why the size
-/// is a checkpoint-latency decision rather than a CPU one.
-const MAX_PARALLEL_DEVICE_WRITES: usize = 32;
+/// Overridable with `meta.page_write_workers`: see that knob for what more and
+/// fewer of them do.
+const MAX_PARALLEL_DEVICE_WRITES: usize = 8;
 /// Upper bound on `meta.page_write_workers`. Each worker is an io_uring, so a
 /// fat-fingered value costs kernel memory and file descriptors, not just
 /// threads.
@@ -280,7 +280,8 @@ impl PageBlockIo for MetaWindow {
         let errors = Mutex::new(Vec::<(usize, MetaDbError)>::new());
 
         self.write_pool.scope(|scope| {
-            for (batch_idx, range) in batches.iter().cloned().enumerate() {
+            for batch_idx in far_apart(batches.len(), self.write_pool.current_num_threads()) {
+                let range = batches[batch_idx].clone();
                 let errors = &errors;
                 let queued_at = Instant::now();
                 let queue_wait_sum_ns = &queue_wait_sum_ns;
@@ -365,6 +366,14 @@ fn write_batch_ranges(ops: &[(u64, &[u8])]) -> Vec<std::ops::Range<usize>> {
         i = j;
     }
     batches
+}
+
+/// The numbers below `count` in an order in which `at_once` in a row are far
+/// from each other. The batches are sorted by address, and neighbouring
+/// addresses are on the same disks.
+fn far_apart(count: usize, at_once: usize) -> impl Iterator<Item = usize> {
+    let step = count.div_ceil(at_once.max(1)).max(1);
+    (0..step).flat_map(move |first| (first..count).step_by(step))
 }
 
 fn elapsed_ns(started: Instant) -> u64 {
@@ -793,7 +802,7 @@ mod tests {
     fn configured_page_write_workers_bound_device_parallelism() {
         const PAGE_BYTES: usize = 4096;
         const WORKERS: usize = 4;
-        // Enough batches that a 32-wide pool would obviously exceed 4.
+        // Enough batches that a pool of the default size would exceed 4.
         const BATCH_COUNT: usize = MAX_PARALLEL_DEVICE_WRITES + 2;
 
         let page_count = BATCH_COUNT * (MAX_DEVICE_WRITE_BYTES / PAGE_BYTES);
@@ -823,6 +832,17 @@ mod tests {
             max_in_flight <= WORKERS,
             "configured pool of {WORKERS} let {max_in_flight} writes overlap"
         );
+    }
+
+    #[test]
+    fn batches_written_at_once_are_far_apart() {
+        for (count, at_once) in [(0, 4), (1, 4), (5, 1), (7, 3), (100, 4), (3, 16)] {
+            let order: Vec<_> = far_apart(count, at_once).collect();
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..count).collect::<Vec<_>>(), "each one once");
+        }
+        assert_eq!(far_apart(100, 4).take(5).collect::<Vec<_>>(), [0, 25, 50, 75, 1]);
     }
 
     /// `0` means "compiled default", and an absurd value is clamped rather than

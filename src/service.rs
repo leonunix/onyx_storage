@@ -1992,9 +1992,9 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
-                // metadb seals the L2P shards' dirty pages on its checkpoint pool
-                // instead of one shard after another on the sync thread. Default
-                // off. Self-proof is `runs` on the reply (moves only under `on`,
+                // metadb seals the L2P shards' dirty pages and builds the RC
+                // shards' page maps on its checkpoint pool instead of one shard
+                // after another on the sync thread. Default on. Self-proof is `runs` on the reply (moves only under `on`,
                 // once per checkpoint). Safe at any moment: read per checkpoint.
                 "metadb-parallel-seal" => {
                     if let Some(arg) = parts.get(1) {
@@ -3317,7 +3317,7 @@ impl ServiceController {
                     let _ = stream.flush();
                 }
                 // Fast PD bookkeeping ops (single manifest commit each) → inline.
-                "chunklet-retire-failed" | "chunklet-clear-failed" => {
+                "chunklet-retire-failed" | "chunklet-clear-failed" | "chunklet-undrain" => {
                     require_engine!(engine, stream);
                     if parts.len() < 2 {
                         let _ = stream
@@ -3331,10 +3331,10 @@ impl ServiceController {
                     match eng.chunklet_pool() {
                         Some(pool) => {
                             let res = onyx_chunklet::ops::parse_pd_id(parts[1]).and_then(|pd_id| {
-                                if parts[0] == "chunklet-retire-failed" {
-                                    pool.retire_failed_pd(pd_id)
-                                } else {
-                                    pool.clear_pd_failed(pd_id)
+                                match parts[0] {
+                                    "chunklet-retire-failed" => pool.retire_failed_pd(pd_id),
+                                    "chunklet-undrain" => pool.undrain_pd(pd_id),
+                                    _ => pool.clear_pd_failed(pd_id),
                                 }
                             });
                             match res {

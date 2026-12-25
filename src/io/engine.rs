@@ -13,6 +13,7 @@ use crate::io::block_backend::BlockBackend;
 use crate::io::device::RawDevice;
 use crate::io::uring::{IoUringSession, UringOp, UringOpResult};
 use crate::metrics::EngineMetrics;
+use crate::space::extent::Extent;
 use crate::types::{Pba, BLOCK_SIZE, RESERVED_BLOCKS};
 
 static VERIFY_LV3_WRITES: AtomicBool = AtomicBool::new(false);
@@ -1886,6 +1887,13 @@ impl IoEngine {
     /// the `FLAG_CLEAN_SHUTDOWN` bit in the LV3 superblock.
     pub fn device(&self) -> &Arc<dyn BlockBackend> {
         &self.device
+    }
+
+    /// Tell the disks that `extents` are free, see [`BlockBackend::discard_many`].
+    pub fn discard(&self, extents: &[Extent]) -> OnyxResult<bool> {
+        let bytes = |blocks: u32| u64::from(blocks) * self.block_size as u64;
+        let range = |e: &Extent| (self.pba_to_offset(e.start), bytes(e.count));
+        self.device.discard_many(&extents.iter().map(range).collect::<Vec<_>>())
     }
 
     pub fn device_size(&self) -> u64 {

@@ -516,9 +516,10 @@ enum Command {
     },
     /// Read or flip metadb's parallel checkpoint seal.
     ///
-    /// `on` seals the L2P shards' dirty pages on metadb's checkpoint pool; `off`
-    /// (shipped) seals one shard after another on the sync thread, which measured
-    /// 1.27 s of a 6.2 s back-to-back pure-write checkpoint. The self-proof is
+    /// `on` (shipped) seals the L2P shards' dirty pages and builds the refcount
+    /// shards' page maps on metadb's checkpoint pool; `off` does one shard after
+    /// another on the sync thread, which took half of a checkpoint's IO phase
+    /// (box 2026-12-25). The self-proof is
     /// `runs` on the reply; the judge is checkpoint request->release time, then
     /// pure-write MiB/s.
     MetadbParallelSeal {
@@ -677,8 +678,9 @@ enum Command {
     },
     /// Offline: rebuild the metadb page free list by scanning the whole meta
     /// LD, returning Free-stamped / zero pages the persisted bitmap lost
-    /// (reclaimed after its last publish, then an unclean stop), and persist it.
-    /// Reads the entire meta region once. Requires `[meta] backend = "chunklet"`
+    /// (reclaimed after its last publish, then an unclean stop) and pages that
+    /// nothing refers to, and persist it. Reads the entire meta region, and needs
+    /// memory like `metadb-verify`. Requires `[meta] backend = "chunklet"`
     /// and a stopped engine.
     MetadbRebuildFreeList,
     /// Offline reverse lookup: which L2P / dedup_index entries physically claim
@@ -772,6 +774,11 @@ enum ChunkletOp {
     /// Drain a PD: migrate every member off it onto spares so it can be pulled.
     /// Prints a job id to poll
     Drain {
+        /// Target PD id
+        pd_id: String,
+    },
+    /// Take a drained PD back into use; the watchdog's rebalance fills it again
+    Undrain {
         /// Target PD id
         pd_id: String,
     },
@@ -2623,6 +2630,7 @@ fn main() -> anyhow::Result<()> {
                 } => format!("chunklet-rebalance {target_skew_pct} {max_moves}"),
                 ChunkletOp::Fsck => "chunklet-fsck".to_string(),
                 ChunkletOp::Drain { pd_id } => format!("chunklet-drain {pd_id}"),
+                ChunkletOp::Undrain { pd_id } => format!("chunklet-undrain {pd_id}"),
                 ChunkletOp::RetireFailed { pd_id } => format!("chunklet-retire-failed {pd_id}"),
                 ChunkletOp::ClearFailed { pd_id } => format!("chunklet-clear-failed {pd_id}"),
             };

@@ -1460,6 +1460,21 @@ impl EngineStatusSnapshot {
                 ck.migrating_bytes,
                 ck.raw_bytes,
             );
+            // A disk that is not told what is unused gets slower the longer it is in use.
+            let unused: u32 = ck.pds.iter().map(|pd| pd.free_chunklets + pd.spare_chunklets).sum();
+            let discarded: u32 = ck.pds.iter().map(|pd| pd.discarded_chunklets).sum();
+            let _ = writeln!(
+                out,
+                "chunklet_discard: unused_chunklets={unused} discarded_chunklets={discarded} \
+                 lv3_free_runs={} lv3_free_gib={}",
+                self.metrics.free_space_discards,
+                self.metrics.free_space_discarded_blocks >> 18,
+            );
+            for pd in &ck.pds {
+                if let Some(error) = &pd.discard_error {
+                    let _ = writeln!(out, "  chunklet_pd[{}] discard: {error}", pd.pd_id);
+                }
+            }
             // One line per LD that is not fully healthy (any member down/degraded
             // or a rebuild target). Healthy LDs stay quiet to keep status terse.
             for ld in &ck.lds {

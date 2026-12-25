@@ -490,6 +490,8 @@ impl Default for EngineMetrics {
             gc_reclaim_grace_deferred: AtomicU64::new(0),
             gc_reclaim_rc_rejected: AtomicU64::new(0),
             gc_retired_blocks_depth: AtomicU64::new(0),
+            free_space_discards: AtomicU64::new(0),
+            free_space_discarded_blocks: AtomicU64::new(0),
             gc_reclaim_parallel_workers: AtomicU64::new(0),
             gc_reclaim_parallel_passes: AtomicU64::new(0),
             gc_reclaim_parallel_idle_passes: AtomicU64::new(0),

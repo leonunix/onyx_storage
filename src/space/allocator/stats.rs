@@ -186,6 +186,8 @@ pub enum FreeLockSite {
     /// GC query whose trip count scales with the compactor's scan budget, so it
     /// is the site to watch if defrag starts showing up in the writer's wait.
     DefragClassify,
+    /// `take_untold` / `give_back_told`: free space that the disks are told of.
+    Discard,
     /// Read-only status / GC queries (`contiguity_stats`, `is_free`, …).
     Audit,
     /// Startup / rebuild / geometry / grow.
@@ -193,7 +195,7 @@ pub enum FreeLockSite {
 }
 
 /// Number of variants in [`FreeLockSite`].
-pub(super) const FREE_LOCK_SITES: usize = 14;
+pub(super) const FREE_LOCK_SITES: usize = 15;
 
 impl FreeLockSite {
     pub const ALL: [FreeLockSite; FREE_LOCK_SITES] = [
@@ -209,6 +211,7 @@ impl FreeLockSite {
         Self::Drain,
         Self::Quarantine,
         Self::DefragClassify,
+        Self::Discard,
         Self::Audit,
         Self::Setup,
     ];
@@ -227,6 +230,7 @@ impl FreeLockSite {
             Self::Drain => "drain",
             Self::Quarantine => "quarantine",
             Self::DefragClassify => "defrag_classify",
+            Self::Discard => "discard",
             Self::Audit => "audit",
             Self::Setup => "setup",
         }

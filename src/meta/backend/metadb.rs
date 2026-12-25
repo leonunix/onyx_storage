@@ -2961,9 +2961,9 @@ pub struct MetaDbFreeListRebuild {
 /// Offline free-list rebuild: open with metadb's `device_free_list_scan_on_open`
 /// — the persisted bitmap plus every Free-stamped / all-zero page below the
 /// frontier that it lost (reclaimed after the last bitmap publish, then an
-/// unclean stop) — and persist the result with a forced checkpoint + the
-/// terminal drain. Pages that are neither free nor reachable (orphans) are not
-/// touched. Also the way back from `CapacityExhausted` at open: a bitmap-only
+/// unclean stop) — and `reclaim_orphans_on_open`, which frees what no manifest
+/// reaches, and persist the result with a forced checkpoint + the terminal
+/// drain. Also the way back from `CapacityExhausted` at open: a bitmap-only
 /// open of such a pool cannot even finish its own recovery checkpoint.
 pub fn rebuild_free_list_offline(
     config: &MetaConfig,
@@ -2975,6 +2975,7 @@ pub fn rebuild_free_list_offline(
         .unwrap_or_else(|| PathBuf::from("<meta-ld>"));
     let mut db_config = metadb_config_for_offline_audit(&label, config);
     db_config.device_free_list_scan_on_open = true;
+    db_config.reclaim_orphans_on_open = true;
     let db = meta_ld::open_for_offline_audit(meta_backend, db_config, config.page_write_workers)?;
     // A forced flush selects every shard, so it always publishes a manifest
     // and with it a bitmap carrying the rebuilt list.

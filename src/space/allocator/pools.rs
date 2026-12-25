@@ -109,11 +109,16 @@ pub(super) struct StripeRefill {
 
 /// Free-space policy classes protected by one lock. Every free PBA belongs to
 /// exactly one of `general`, `stripe_reserve`, an active quarantine's
-/// `free_parts`, or a detached lane cache.
+/// `free_parts`, `telling`, or a detached lane cache.
 pub(super) struct FreePools {
     pub(super) general: FreeSet,
     pub(super) stripe_reserve: FreeSet,
     pub(super) quarantines: BTreeMap<u64, QuarantineTarget>,
+    /// What the disks know to be free.
+    pub(super) told: Told,
+    /// What the disks are being told of ([`SpaceAllocator::take_untold`]). It is
+    /// free, but nobody gets it.
+    pub(super) telling: FreeSet,
 }
 
 pub(super) struct QuarantineTarget {
@@ -127,6 +132,8 @@ impl FreePools {
             general: FreeSet::new(),
             stripe_reserve: FreeSet::new(),
             quarantines: BTreeMap::new(),
+            told: Told::default(),
+            telling: FreeSet::new(),
         }
     }
 
@@ -157,6 +164,7 @@ impl FreePools {
         self.general = FreeSet::new();
         self.stripe_reserve = FreeSet::new();
         self.quarantines.clear();
+        self.told = Told::default();
         runs
     }
 
@@ -179,6 +187,7 @@ impl FreePools {
             self.stripe_reserve.set_geometry(stripe, phase);
         }
         self.quarantines.clear();
+        self.told = Told::default();
     }
 
     /// Insert a free run into the canonical policy partition. Adjacent runs in
@@ -296,6 +305,7 @@ impl FreePools {
         self.general
             .overlapping(extent)
             .or_else(|| self.stripe_reserve.overlapping(extent))
+            .or_else(|| self.telling.overlapping(extent))
             .or_else(|| {
                 self.quarantine_starts_overlapping(extent)
                     .into_iter()
@@ -411,8 +421,14 @@ impl FreePools {
         extracted
     }
 
-    /// Route newly-free blocks around active quarantine boundaries.
+    /// Put blocks that were in use back into the pool.
     pub(super) fn release_extent(&mut self, extent: Extent) {
+        self.note_freed(extent);
+        self.put_back(extent);
+    }
+
+    /// Route blocks around active quarantine boundaries into the pool.
+    pub(super) fn put_back(&mut self, extent: Extent) {
         let target_starts = self.quarantine_starts_overlapping(extent);
         let mut cursor = extent.start.0;
         let end = extent.end_pba().0;

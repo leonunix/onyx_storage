@@ -465,6 +465,13 @@ pub trait BlockBackend: Send + Sync {
     /// the persistence barrier LV2's ack-after-durable gate waits on.
     fn flush(&self) -> OnyxResult<()>;
 
+    /// Tell the disks that nobody needs `ranges` (offset and length) any more, whole stripes
+    /// that the caller leaves alone meanwhile. They read as zeros after `true`; `false` means
+    /// that nothing was done. Only a chunklet LD does this.
+    fn discard_many(&self, _ranges: &[(u64, u64)]) -> OnyxResult<bool> {
+        Ok(false)
+    }
+
     /// Total addressable bytes. For a chunklet LD this is `capacity_bytes()`
     /// (already net of per-chunklet headers and parity).
     fn size(&self) -> u64;
@@ -1017,6 +1024,13 @@ impl BlockBackend for ChunkletBackend {
         with_io_class(self.nested_io_class, || {
             self.with_stale_retry("flush", |ld| ld.flush())
         })
+    }
+
+    fn discard_many(&self, ranges: &[(u64, u64)]) -> OnyxResult<bool> {
+        match &self.pool {
+            Some(pool) => Ok(pool.discard_in_ld(self.ld.load().id(), ranges)?),
+            None => Ok(false),
+        }
     }
 
     fn size(&self) -> u64 {
