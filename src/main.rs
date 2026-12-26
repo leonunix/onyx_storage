@@ -736,6 +736,12 @@ enum ChunkletOp {
         /// low, medium or high; omit to just read the current one
         priority: Option<String>,
     },
+    /// Read or flip the records of the stripes that are being written (`chunklet.write_intents`),
+    /// from which the parity is made good after a crash
+    WriteIntents {
+        /// `on` / `off`; omit to just read the current state
+        state: Option<String>,
+    },
     /// Poll a background job by id, or list all jobs if no id is given
     Job {
         /// Job id from a prior scrub/rebuild; omit to list all jobs
@@ -2637,6 +2643,10 @@ fn main() -> anyhow::Result<()> {
                 ChunkletOp::RecoveryPriority { priority } => match priority {
                     Some(priority) => format!("chunklet-recovery-priority {priority}"),
                     None => "chunklet-recovery-priority".to_string(),
+                },
+                ChunkletOp::WriteIntents { state } => match state {
+                    Some(state) => format!("chunklet-write-intents {state}"),
+                    None => "chunklet-write-intents".to_string(),
                 },
                 ChunkletOp::Job { id } => match id {
                     Some(i) => format!("chunklet-job {i}"),

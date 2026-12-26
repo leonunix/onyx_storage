@@ -1691,6 +1691,13 @@ pub struct ChunkletConfig {
     /// a pool has that is not in use ([`crate::chunklet_discard`]).
     #[serde(default = "default_true")]
     pub discard_free_space: bool,
+    /// Before a write to a RAID5/6 LD, put down on three of its disks (RAID5: two) which stripes
+    /// it is for. After a crash the engine makes the parity of just those good again, when it
+    /// opens the pool. Without it the parity of a stripe that was half written stays wrong
+    /// until somebody scrubs the LD, which takes a day, and if a disk fails before that, data
+    /// that is computed from it is wrong. Runtime switch `chunklet write-intents on|off`.
+    #[serde(default = "default_true")]
+    pub write_intents: bool,
     /// The metadata LD's batch writes exclude each other by exact range instead
     /// of by hashed bucket, and its reads take no range lock at all
     /// (`onyx_chunklet::Pool::{set_exact_key_locks, set_unlocked_reads}`). Safe
@@ -1933,6 +1940,7 @@ impl Default for ChunkletConfig {
             keep_recovery_room: true,
             discard_unused: true,
             discard_free_space: true,
+            write_intents: true,
             meta_exact_locks: true,
             uring_write_chunk_ops: 0,
             uring_write_window_sqes: default_uring_write_window_sqes(),

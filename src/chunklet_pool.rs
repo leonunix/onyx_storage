@@ -175,6 +175,7 @@ pub fn open_pool(cfg: &ChunkletConfig) -> OnyxResult<Arc<Pool>> {
     configure_pool_io_backend(&pool, cfg)?;
     pool.set_recovery_priority(cfg.recovery_priority);
     pool.set_keep_recovery_room(cfg.keep_recovery_room);
+    pool.set_write_intents(cfg.write_intents);
     // On by default, so an id that the pool does not have must not stop the engine here:
     // whoever opens that LD reports it.
     let exact = |what: &str, id: &str, set: &dyn Fn(LdId) -> OnyxResult<bool>| {
@@ -602,6 +603,7 @@ pub fn init_pool(cfg: &ChunkletConfig) -> OnyxResult<(Arc<Pool>, LdId, LdId, LdI
     )?;
     configure_pool_io_backend(&pool, cfg)?;
     pool.set_keep_recovery_room(cfg.keep_recovery_room);
+    pool.set_write_intents(cfg.write_intents);
     let lv3 = pool.create_ld(geom_to_spec(&cfg.lv3)?)?;
     let lv2 = pool.create_ld(geom_to_spec(&cfg.lv2)?)?;
     let meta = pool.create_ld(geom_to_spec(&cfg.meta)?)?;

@@ -169,6 +169,15 @@ fn run_loop(pool: &Arc<Pool>, cfg: WatchdogConfig, running: &AtomicBool) {
 
 fn sweep(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepState) {
     detect_failures(pool, cfg, state);
+    // Stripes whose parity a write that failed left behind, once their disks work again.
+    let resync = pool.resync();
+    if resync.checked > 0 {
+        tracing::info!(
+            checked = resync.checked,
+            repaired = resync.repaired,
+            "chunklet watchdog: made the parity of stripes good"
+        );
+    }
     if cfg.auto_failover {
         resume_failover(pool, cfg, state);
     }

@@ -3203,6 +3203,31 @@ impl ServiceController {
                     let _ = stream.write_all(reply.as_bytes());
                     let _ = stream.flush();
                 }
+                "chunklet-write-intents" => {
+                    require_engine!(engine, stream);
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let set = match parts.get(1).copied() {
+                        None => Ok(None),
+                        Some("on" | "true" | "1") => Ok(Some(true)),
+                        Some("off" | "false" | "0") => Ok(Some(false)),
+                        Some(_) => Err("error: usage: chunklet-write-intents [on|off]\n"),
+                    };
+                    let reply = match (opt.as_ref().unwrap().chunklet_pool(), set) {
+                        (None, _) => "error: chunklet backend not enabled\n".to_string(),
+                        (_, Err(usage)) => usage.to_string(),
+                        (Some(pool), Ok(set)) => {
+                            if let Some(on) = set {
+                                pool.set_write_intents(on);
+                                tracing::info!(on, "chunklet write intents switched");
+                            }
+                            let state = if pool.write_intents_enabled() { "on" } else { "off" };
+                            format!("{state}\nok\n")
+                        }
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                }
                 // extend holds only the LD read lock (additive rows) → fast,
                 // runs inline; returns the new LD capacity in bytes.
                 "chunklet-extend" => {

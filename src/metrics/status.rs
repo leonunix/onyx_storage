@@ -326,12 +326,28 @@ pub struct ChunkletRecoverySnapshot {
     pub short_chunklets: usize,
     /// Some sets have a member on every disk, so a failed one waits for a new disk.
     pub needs_new_disk: bool,
+    /// Writes to RAID5/6 LDs first put down which stripes they are for.
+    pub write_intents: bool,
+    /// How many of those records were written, the time that took, their bytes on all disks,
+    /// and how often a write had to wait for a free place.
+    pub intent_records: u64,
+    pub intent_ns: u64,
+    pub intent_bytes: u64,
+    pub intent_waits: u64,
+    /// Of the stripes that a crash caught in a write, how many the open looked at and how many
+    /// had wrong parity.
+    pub crash_checked: u64,
+    pub crash_repaired: u64,
+    /// With parity that is not known to be right now.
+    pub unreliable_stripes: usize,
 }
 
 impl ChunkletRecoverySnapshot {
     pub fn of(pool: &onyx_chunklet::Pool) -> Self {
         let status = pool.recovery_status();
         let room = pool.recovery_room().unwrap_or_default();
+        let writes = onyx_chunklet::write_path_stats();
+        let crash = pool.recovered_writes();
         Self {
             priority: status.priority.to_string(),
             work: status.work.map_or("idle", |work| work.as_str()).to_string(),
@@ -340,6 +356,14 @@ impl ChunkletRecoverySnapshot {
             bytes_left: status.bytes_left,
             short_chunklets: room.short.map_or(0, |(_, n)| n),
             needs_new_disk: room.needs_new_disk,
+            write_intents: pool.write_intents_enabled(),
+            intent_records: writes.intent_calls,
+            intent_ns: writes.intent_ns,
+            intent_bytes: writes.intent_bytes,
+            intent_waits: writes.intent_waits,
+            crash_checked: crash.checked,
+            crash_repaired: crash.repaired,
+            unreliable_stripes: pool.unreliable_stripes(),
         }
     }
 
@@ -366,6 +390,28 @@ impl ChunkletRecoverySnapshot {
                 "RECOVERY_ROOM_LOW: if another disk fails, {} chunklets of it find no place on \
                  the others; add a disk (`onyx-storage chunklet add-disk`)",
                 self.short_chunklets,
+            );
+        }
+        let _ = writeln!(
+            out,
+            "chunklet_write_intents: {} records={} ns={} bytes={} waits={} crash_checked={} \
+             crash_repaired={} unreliable_stripes={}",
+            if self.write_intents { "on" } else { "off" },
+            self.intent_records,
+            self.intent_ns,
+            self.intent_bytes,
+            self.intent_waits,
+            self.crash_checked,
+            self.crash_repaired,
+            self.unreliable_stripes,
+        );
+        if self.unreliable_stripes > 0 {
+            let _ = writeln!(
+                out,
+                "PARITY_UNRELIABLE: {} stripes were caught in a write that failed or that a crash \
+                 cut short, and disks are missing to repair them; what they hold of the missing \
+                 disks can be wrong, and then fails its checksum when it is read",
+                self.unreliable_stripes,
             );
         }
     }
@@ -2319,9 +2365,14 @@ mod tests {
         );
         assert!(!text.contains("RECOVERY_ROOM_LOW"));
         (recovery.bytes_per_sec, recovery.short_chunklets) = (0, 7);
-        let text = with(recovery).render_text();
+        let text = with(recovery.clone()).render_text();
         assert!(text.contains("eta_min=- short_chunklets=7"), "{text}");
         assert!(text.contains("RECOVERY_ROOM_LOW: if another disk fails, 7 chunklets"), "{text}");
+        assert!(text.contains("chunklet_write_intents: off records=0"), "{text}");
+        assert!(!text.contains("PARITY_UNRELIABLE"), "{text}");
+        recovery.unreliable_stripes = 3;
+        let text = with(recovery).render_text();
+        assert!(text.contains("PARITY_UNRELIABLE: 3 stripes"), "{text}");
     }
 
     #[test]
