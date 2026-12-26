@@ -385,6 +385,7 @@ fn bench_batch_hold_vs_alloc() {
     let (newly, failed) = allocator.retire_extents_batch(&chunk, Instant::now());
     let retire_ms = t.elapsed().as_secs_f64() * 1e3;
     let running = AtomicBool::new(true);
+    allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
     let t = Instant::now();
     let reclaimed = allocator
         .reclaim_retired_extents_batch(&chunk, &running)
@@ -454,6 +455,7 @@ fn bench_batch_hold_vs_alloc() {
                     }
                     let t = Instant::now();
                     let (_, _) = allocator.retire_extents_batch(&batch, Instant::now());
+                    allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
                     let _ = allocator.reclaim_retired_extents_batch(&batch, &running);
                     let busy = t.elapsed();
                     held_ns.fetch_add(busy.as_nanos() as u64, Ordering::Relaxed);

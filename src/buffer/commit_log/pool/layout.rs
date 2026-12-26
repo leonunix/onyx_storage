@@ -23,12 +23,67 @@ impl WriteBufferPool {
         COMMIT_LOG_SUPERBLOCK_SIZE + shard_count as u64 * SHARD_CHECKPOINT_SIZE
     }
 
+    /// Every version of the metadata page at `offset` that there is: what the device returns
+    /// comes first, then its copies one by one. A mirror does not know a damaged page from a
+    /// good one; the checksum in it does.
+    fn read_page_versions(
+        device: &dyn BlockBackend,
+        offset: u64,
+    ) -> OnyxResult<Vec<[u8; BLOCK_SIZE as usize]>> {
+        let mut page = [0u8; BLOCK_SIZE as usize];
+        device.read_at(&mut page, offset)?;
+        let mut versions = vec![page];
+        for copy in (0..device.copies()).filter(|_| device.copies() > 1) {
+            match device.read_copy(copy, &mut page, offset) {
+                Ok(()) if !versions.contains(&page) => versions.push(page),
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::warn!(copy, offset, %error, "a copy of a log page cannot be read");
+                }
+            }
+        }
+        Ok(versions)
+    }
+
+    /// The superblock page, from a copy where it is valid if there is one. If they are not
+    /// the same, that one is written to all of them: nothing else ever writes this page again.
+    pub(super) fn read_superblock_page(
+        device: &dyn BlockBackend,
+    ) -> OnyxResult<[u8; COMMIT_LOG_SUPERBLOCK_SIZE as usize]> {
+        let versions = Self::read_page_versions(device, 0)?;
+        let (mut valid, mut unchecked) = (Vec::new(), Vec::new());
+        for page in &versions {
+            match GlobalSuperblock::decode(page) {
+                Some(superblock) if !superblock.checked => unchecked.push(page),
+                Some(_) => valid.push(page),
+                None if LayoutMigrationMarker::decode(page).is_some() => valid.push(page),
+                None => {}
+            }
+        }
+        // One of the old ones is damaged and looks valid. With the wrong number of shards the
+        // log may look empty.
+        if valid.is_empty() && unchecked.len() > 1 {
+            return Err(OnyxError::Config(
+                "the copies of the log superblock differ, and nothing tells which one is right"
+                    .into(),
+            ));
+        }
+        let Some(page) = valid.into_iter().chain(unchecked).next() else {
+            return Ok(versions[0]);
+        };
+        if versions.len() > 1 {
+            tracing::error!("the copies of the log superblock differ; writing a valid one to all");
+            device.write_at(page, 0)?;
+            device.flush()?;
+        }
+        Ok(*page)
+    }
+
     /// Read the on-disk shard count from the superblock. Returns None if the
     /// device has no valid superblock (first use).
 
     pub fn read_disk_shard_count(device: &dyn BlockBackend) -> OnyxResult<Option<usize>> {
-        let mut buf = [0u8; COMMIT_LOG_SUPERBLOCK_SIZE as usize];
-        device.read_at(&mut buf, 0)?;
+        let buf = Self::read_superblock_page(device)?;
         let superblock = GlobalSuperblock::decode(&buf);
         let primary_marker = LayoutMigrationMarker::decode(&buf);
         let backup_marker = Self::read_layout_migration_backup(device)?;
@@ -56,9 +111,8 @@ impl WriteBufferPool {
         // This is the only location that is metadata in every v3 layout. Never
         // discover control records by scanning data pages: LV2 payload is fully
         // user-controlled and can reproduce any public magic/CRC format.
-        let mut buf = [0u8; SHARD_CHECKPOINT_SIZE as usize];
-        device.read_at(&mut buf, COMMIT_LOG_SUPERBLOCK_SIZE)?;
-        Ok(LayoutMigrationMarker::decode_checkpoint(&buf))
+        let versions = Self::read_page_versions(device, COMMIT_LOG_SUPERBLOCK_SIZE)?;
+        Ok(versions.iter().find_map(LayoutMigrationMarker::decode_checkpoint))
     }
 
     pub(super) fn validate_shard_count(shard_count: usize) -> OnyxResult<()> {
@@ -78,9 +132,9 @@ impl WriteBufferPool {
         shard_idx: usize,
     ) -> OnyxResult<Option<ShardCheckpoint>> {
         let offset = COMMIT_LOG_SUPERBLOCK_SIZE + shard_idx as u64 * SHARD_CHECKPOINT_SIZE;
-        let mut buf = [0u8; SHARD_CHECKPOINT_SIZE as usize];
-        device.read_at(&mut buf, offset)?;
-        Ok(ShardCheckpoint::decode(&buf))
+        let versions = Self::read_page_versions(device, offset)?;
+        let valid = versions.iter().filter_map(ShardCheckpoint::decode);
+        Ok(valid.max_by_key(|checkpoint| (checkpoint.head_seq, checkpoint.max_seq)))
     }
 
     pub(in crate::buffer::commit_log) fn read_packed_checkpoint(
@@ -92,25 +146,25 @@ impl WriteBufferPool {
         let mut newest: Option<PackedCheckpointTable> = None;
         for slot in 0..PACKED_CHECKPOINT_SLOT_COUNT {
             let offset = COMMIT_LOG_SUPERBLOCK_SIZE + slot as u64 * SHARD_CHECKPOINT_SIZE;
-            let mut buf = [0u8; SHARD_CHECKPOINT_SIZE as usize];
-            device.read_at(&mut buf, offset)?;
-            all_legacy &= ShardCheckpoint::decode(&buf).is_some();
-            let Some(table) = PackedCheckpointTable::decode(&buf) else {
-                continue;
-            };
-            if table.checkpoints.len() != shard_count {
-                continue;
-            }
+            let versions = Self::read_page_versions(device, offset)?;
+            all_legacy &= versions.iter().any(|page| ShardCheckpoint::decode(page).is_some());
             // A valid older slot is the last completed acknowledgement epoch
             // when the alternate slot tears: global sync writes the new page,
-            // barriers it, and only then advances waiters. This recovery model
-            // covers crash-during-newer-epoch, not latent media corruption after
-            // a successfully acknowledged durability barrier.
-            if newest
-                .as_ref()
-                .is_none_or(|current| table.generation > current.generation)
-            {
-                newest = Some(table);
+            // barriers it, and only then advances waiters.
+            for table in versions.iter().filter_map(PackedCheckpointTable::decode) {
+                if table.checkpoints.len() != shard_count {
+                    return Err(OnyxError::Config(format!(
+                        "the log superblock says {shard_count} shards, its checkpoint {}: one \
+                         of them is damaged",
+                        table.checkpoints.len()
+                    )));
+                }
+                if newest
+                    .as_ref()
+                    .is_none_or(|current| table.generation > current.generation)
+                {
+                    newest = Some(table);
+                }
             }
         }
         Ok(match newest {
@@ -156,6 +210,8 @@ impl WriteBufferPool {
             used_bytes: 0,
             tail_seq: 0,
             head_seq: 0,
+            acknowledged_seq: 0,
+            linked: LinkedFrom::default(),
         };
         let encoded = empty.encode();
         for i in 0..shard_count {
@@ -220,6 +276,8 @@ impl WriteBufferPool {
             used_bytes: 0,
             tail_seq: 0,
             head_seq: 0,
+            acknowledged_seq: 0,
+            linked: LinkedFrom::default(),
         }
         .encode();
         for i in 1..shard_count {
@@ -362,6 +420,7 @@ impl WriteBufferPool {
         let sb = GlobalSuperblock {
             shard_count: self.shards.len() as u32,
             version: self.disk_version,
+            checked: true,
         };
         let bytes = sb.encode();
         self.root_device.write_at(&bytes, 0)?;

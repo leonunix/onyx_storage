@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -12,7 +12,8 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 
 use crate::buffer::entry::{
-    BufferEntry, StoredPayload, BUFFER_ENTRY_MAGIC, MAX_ENTRY_SIZE, MIN_ENTRY_SIZE,
+    BufferEntry, EntryLink, StoredPayload, BUFFER_ENTRY_MAGIC, ENTRY_LINK_SIZE, MAX_ENTRY_SIZE,
+    MIN_ENTRY_SIZE,
 };
 use crate::error::{OnyxError, OnyxResult};
 use crate::io::aligned::{round_up, AlignedBuf};
@@ -52,23 +53,29 @@ const APPEND_ORDER_STRIPES: usize = 16 * 1024;
 const SHARD_CHECKPOINT_MAGIC: u32 = 0x5348_434B; // "SHCK"
 const SHARD_CHECKPOINT_VERSION: u32 = 1;
 const SHARD_CHECKPOINT_SIZE: u64 = 4096;
-/// Sequence numbers left out when a log is opened. Entries written behind the first
-/// hole of a crash were never acknowledged and are not recovered, but they are still
-/// on the disk, with numbers above the recovered ones. A new entry that ended where
-/// such an entry starts would make it look like the next one. More than can be on
-/// their way at once.
+/// Behind the extension that a layout migration puts into this page.
+const SHARD_CHECKPOINT_LINKS_OFFSET: usize = 96;
+/// Sequence numbers left out when a log is opened. An entry of the last run that recovery
+/// did not find, because it is too far behind the others, has a number above the recovered
+/// ones, and would pass for a new one after the next crash. More than can be on their way
+/// at once.
 const LOST_SEQ_ROOM: u64 = 1 << 20;
 const PACKED_CHECKPOINT_MAGIC: u32 = 0x5043_4B54; // "PCKT"
 const PACKED_CHECKPOINT_VERSION: u32 = 1;
 const PACKED_CHECKPOINT_HEADER_SIZE: usize = 32;
 const PACKED_CHECKPOINT_RECORD_SIZE: usize = 32;
 const PACKED_CHECKPOINT_CRC_OFFSET: usize = 24;
-/// `tail_seq` and `head_seq` of all shards, behind their records. Zero in pages of
-/// older versions, which in turn do not look at them.
+/// `tail_seq`, `head_seq` and `acknowledged_seq` of all shards, behind their records. Zero
+/// in pages of older versions, which in turn do not look at them.
 const PACKED_CHECKPOINT_TAIL_SEQ_OFFSET: usize =
     PACKED_CHECKPOINT_HEADER_SIZE + MAX_SHARDS_ON_DISK * PACKED_CHECKPOINT_RECORD_SIZE;
 const PACKED_CHECKPOINT_HEAD_SEQ_OFFSET: usize =
     PACKED_CHECKPOINT_TAIL_SEQ_OFFSET + MAX_SHARDS_ON_DISK * 8;
+const PACKED_CHECKPOINT_ACKNOWLEDGED_SEQ_OFFSET: usize =
+    PACKED_CHECKPOINT_HEAD_SEQ_OFFSET + MAX_SHARDS_ON_DISK * 8;
+/// [`LinkedFrom`] of shard 0
+const PACKED_CHECKPOINT_LINKED_OFFSET: usize =
+    PACKED_CHECKPOINT_ACKNOWLEDGED_SEQ_OFFSET + MAX_SHARDS_ON_DISK * 8;
 const PACKED_CHECKPOINT_SLOT_COUNT: usize = 2;
 const BACKPRESSURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Hard ceiling on how long a GC RELOCATION append will wait for ring space,
@@ -766,6 +773,8 @@ struct PreparedAppend {
 #[derive(Debug, Clone, Copy)]
 struct AppendReservation {
     seq: u64,
+    /// Seq of the entry before it in the ring ([`EntryLink::previous`]).
+    previous: u64,
     write_offset: u64,
     stage_order: u64,
     #[cfg(any(test, feature = "diagnostic-metrics"))]
@@ -808,6 +817,8 @@ impl Default for AppendOrderStripe {
 struct GlobalSuperblock {
     shard_count: u32,
     version: u32,
+    /// Its checksum covers the two above. Before 2026-12-26 it did not.
+    checked: bool,
 }
 
 impl GlobalSuperblock {
@@ -815,6 +826,7 @@ impl GlobalSuperblock {
         Self {
             shard_count: shard_count as u32,
             version: COMMIT_LOG_VERSION,
+            checked: true,
         }
     }
 
@@ -827,6 +839,11 @@ impl GlobalSuperblock {
         buf[0..4].copy_from_slice(&COMMIT_LOG_MAGIC.to_le_bytes());
         buf[4..8].copy_from_slice(&self.version.to_le_bytes());
         buf[8..12].copy_from_slice(&self.shard_count.to_le_bytes());
+        if self.checked {
+            let crc = crc32fast::hash(&buf[..12]);
+            buf[16..20].copy_from_slice(&crc.to_le_bytes());
+        }
+        // All that older versions look at.
         let crc = crc32fast::hash(&buf[16..]);
         buf[12..16].copy_from_slice(&crc.to_le_bytes());
         buf
@@ -846,6 +863,10 @@ impl GlobalSuperblock {
         if expected_crc != actual_crc {
             return None;
         }
+        let checked = buf[16..20] != [0; 4];
+        if checked && buf[16..20] != crc32fast::hash(&buf[..12]).to_le_bytes() {
+            return None;
+        }
         let shard_count = u32::from_le_bytes(buf[8..12].try_into().ok()?);
         if shard_count == 0 || shard_count as usize > MAX_SHARDS_ON_DISK {
             return None;
@@ -853,6 +874,7 @@ impl GlobalSuperblock {
         Some(Self {
             shard_count,
             version,
+            checked,
         })
     }
 }
@@ -899,6 +921,8 @@ impl LayoutMigrationMarker {
             used_bytes: 0,
             tail_seq: 0,
             head_seq: 0,
+            acknowledged_seq: 0,
+            linked: LinkedFrom::default(),
         };
         let mut buf = checkpoint.encode();
         let offset = LAYOUT_MIGRATION_EXTENSION_OFFSET;
@@ -998,6 +1022,32 @@ struct ShardCheckpoint {
     /// The last seq the shard had given out: what is in the ring has at most this
     /// one, what is appended after this checkpoint a higher one. 0 = not known.
     head_seq: u64,
+    /// Seq of the newest entry in the ring that was on the disk by then: this one is
+    /// still there, or space was freed up to it. 0 = none, or not known.
+    acknowledged_seq: u64,
+    linked: LinkedFrom,
+}
+
+/// Which entries of a shard have an [`EntryLink`]: those that have not are not believed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LinkedFrom {
+    /// The key of the links, 0 = none yet: the log is one of an older version. The shards
+    /// have different ones, so that an entry of one is none in another.
+    key: u64,
+    /// The first seq with a link.
+    seq: u64,
+}
+
+impl LinkedFrom {
+    /// The key of shard `idx`. All of them are made of the one of shard 0, which is the one
+    /// that a packed checkpoint has room for.
+    fn shard_key(log_key: u64, idx: usize) -> u64 {
+        log_key.rotate_left(idx as u32)
+    }
+
+    fn log_key(self, idx: usize) -> u64 {
+        self.key.rotate_right(idx as u32)
+    }
 }
 
 /// One complete checkpoint image for every shard in a global durability
@@ -1068,7 +1118,12 @@ impl PackedCheckpointTable {
             buf[offset..offset + 8].copy_from_slice(&checkpoint.tail_seq.to_le_bytes());
             let offset = PACKED_CHECKPOINT_HEAD_SEQ_OFFSET + idx * 8;
             buf[offset..offset + 8].copy_from_slice(&checkpoint.head_seq.to_le_bytes());
+            let offset = PACKED_CHECKPOINT_ACKNOWLEDGED_SEQ_OFFSET + idx * 8;
+            buf[offset..offset + 8].copy_from_slice(&checkpoint.acknowledged_seq.to_le_bytes());
         }
+        let at = PACKED_CHECKPOINT_LINKED_OFFSET;
+        buf[at..at + 8].copy_from_slice(&checkpoints[0].linked.key.to_le_bytes());
+        buf[at + 8..at + 16].copy_from_slice(&checkpoints[0].linked.seq.to_le_bytes());
         let crc = Self::crc(buf);
         buf[PACKED_CHECKPOINT_CRC_OFFSET..PACKED_CHECKPOINT_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
@@ -1100,17 +1155,21 @@ impl PackedCheckpointTable {
         }
         let generation = u64::from_le_bytes(buf[16..24].try_into().ok()?);
         let mut checkpoints = Vec::with_capacity(shard_count);
+        let number = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
         for idx in 0..shard_count {
             let offset = PACKED_CHECKPOINT_HEADER_SIZE + idx * PACKED_CHECKPOINT_RECORD_SIZE;
-            let tail_seq = PACKED_CHECKPOINT_TAIL_SEQ_OFFSET + idx * 8;
-            let head_seq = PACKED_CHECKPOINT_HEAD_SEQ_OFFSET + idx * 8;
             checkpoints.push(ShardCheckpoint {
-                head_offset: u64::from_le_bytes(buf[offset..offset + 8].try_into().ok()?),
-                tail_offset: u64::from_le_bytes(buf[offset + 8..offset + 16].try_into().ok()?),
-                max_seq: u64::from_le_bytes(buf[offset + 16..offset + 24].try_into().ok()?),
-                used_bytes: u64::from_le_bytes(buf[offset + 24..offset + 32].try_into().ok()?),
-                tail_seq: u64::from_le_bytes(buf[tail_seq..tail_seq + 8].try_into().ok()?),
-                head_seq: u64::from_le_bytes(buf[head_seq..head_seq + 8].try_into().ok()?),
+                head_offset: number(offset),
+                tail_offset: number(offset + 8),
+                max_seq: number(offset + 16),
+                used_bytes: number(offset + 24),
+                tail_seq: number(PACKED_CHECKPOINT_TAIL_SEQ_OFFSET + idx * 8),
+                head_seq: number(PACKED_CHECKPOINT_HEAD_SEQ_OFFSET + idx * 8),
+                acknowledged_seq: number(PACKED_CHECKPOINT_ACKNOWLEDGED_SEQ_OFFSET + idx * 8),
+                linked: LinkedFrom {
+                    key: LinkedFrom::shard_key(number(PACKED_CHECKPOINT_LINKED_OFFSET), idx),
+                    seq: number(PACKED_CHECKPOINT_LINKED_OFFSET + 8),
+                },
             });
         }
         Some(Self {
@@ -1251,6 +1310,7 @@ impl PackedCheckpointState {
     }
 }
 
+#[cfg_attr(test, derive(Debug))]
 enum PackedCheckpointLoad {
     /// Both reserved A/B pages are valid legacy shard checkpoints: read the
     /// original per-shard v3 pages and migrate on the first global durability
@@ -1286,7 +1346,22 @@ impl ShardCheckpoint {
         buf[56..64].copy_from_slice(&self.head_seq.to_le_bytes());
         let crc = Self::seqs_crc(&buf);
         buf[44..48].copy_from_slice(&crc.to_le_bytes());
+        let at = SHARD_CHECKPOINT_LINKS_OFFSET;
+        buf[at..at + 8].copy_from_slice(&self.acknowledged_seq.to_le_bytes());
+        buf[at + 8..at + 16].copy_from_slice(&self.linked.key.to_le_bytes());
+        buf[at + 16..at + 24].copy_from_slice(&self.linked.seq.to_le_bytes());
+        let crc = Self::links_crc(&buf);
+        buf[at + 24..at + 28].copy_from_slice(&crc.to_le_bytes());
         buf
+    }
+
+    /// Over the checkpoint and what came last, `acknowledged_seq` and `linked`.
+    fn links_crc(buf: &[u8; SHARD_CHECKPOINT_SIZE as usize]) -> u32 {
+        let at = SHARD_CHECKPOINT_LINKS_OFFSET;
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&buf[..64]);
+        hasher.update(&buf[at..at + 24]);
+        hasher.finalize()
     }
 
     /// Over the checkpoint and its tail and head seq, which older versions do not
@@ -1312,14 +1387,33 @@ impl ShardCheckpoint {
         if expected_crc != actual_crc {
             return None;
         }
+        // What an older version does not write is zero. Anything else is damage.
+        let written = |range: std::ops::Range<usize>| buf[range].iter().any(|byte| *byte != 0);
         let (tail_seq, head_seq) =
             if u32::from_le_bytes(buf[44..48].try_into().ok()?) == Self::seqs_crc(buf) {
                 (
                     u64::from_le_bytes(buf[48..56].try_into().ok()?),
                     u64::from_le_bytes(buf[56..64].try_into().ok()?),
                 )
+            } else if written(44..64) {
+                return None;
             } else {
                 (0, 0)
+            };
+        let at = SHARD_CHECKPOINT_LINKS_OFFSET;
+        let (acknowledged_seq, linked) =
+            if u32::from_le_bytes(buf[at + 24..at + 28].try_into().ok()?) == Self::links_crc(buf) {
+                (
+                    u64::from_le_bytes(buf[at..at + 8].try_into().ok()?),
+                    LinkedFrom {
+                        key: u64::from_le_bytes(buf[at + 8..at + 16].try_into().ok()?),
+                        seq: u64::from_le_bytes(buf[at + 16..at + 24].try_into().ok()?),
+                    },
+                )
+            } else if written(at..at + 28) {
+                return None;
+            } else {
+                (0, LinkedFrom::default())
             };
         Some(Self {
             head_offset: u64::from_le_bytes(buf[8..16].try_into().ok()?),
@@ -1328,6 +1422,8 @@ impl ShardCheckpoint {
             used_bytes: u64::from_le_bytes(buf[32..40].try_into().ok()?),
             tail_seq,
             head_seq,
+            acknowledged_seq,
+            linked,
         })
     }
 }
@@ -1342,6 +1438,10 @@ struct RingState {
     tail_offset: u64,
     /// See [`ShardCheckpoint::head_seq`]. Seqs are given out under this lock.
     head_seq: u64,
+    /// Seq of the last entry that went into the ring, released or not. 0 = none yet.
+    newest_entry: u64,
+    /// See [`LinkedFrom::seq`].
+    linked_from: u64,
     log_order: VecDeque<LogRecord>,
     flushed_seqs: HashSet<u64>,
     /// Sorted set of seqs that have been appended but not yet applied.
@@ -1408,6 +1508,15 @@ impl AdmissionWalk {
 }
 
 // ── BufferShard ─────────────────────────────────────────────────────
+
+/// See `BufferShard::unreadable_writes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableWrite {
+    pub seq: u64,
+    pub vol_id: String,
+    pub start_lba: Lba,
+    pub lba_count: u32,
+}
 
 /// See `BufferShard::unreadable`.
 struct UnreadableEntry {
@@ -1477,6 +1586,10 @@ struct BufferShard {
     /// Pending entries whose last read-back from the ring failed. Entries that
     /// left the ring meanwhile are only dropped by `unreadable_entries`.
     unreadable: parking_lot::Mutex<HashMap<u64, UnreadableEntry>>,
+    /// See [`LinkedFrom::key`].
+    link_key: u64,
+    /// What was wrong with the log when it was opened.
+    damage: parking_lot::Mutex<LogDamage>,
     lifecycle: parking_lot::Mutex<LifecycleState>,
     /// LV2 fdatasync watermark. Advanced by the sync thread after each
     /// successful fdatasync; append tickets park on it before returning
@@ -1864,8 +1977,53 @@ struct ScanResult {
     tail_offset: u64,
     log_order: VecDeque<LogRecord>,
     flushed_seqs: HashSet<u64>,
-    /// Where entries are that were not recovered, see `erase_left_behind`.
-    left_behind: Vec<u64>,
+    /// Seq of the newest entry that was recovered, 0 = none.
+    newest_entry: u64,
+    /// Entries to be written to every copy of the log, see `settle_device`.
+    rewrite: Vec<Rewrite>,
+    /// Where entries start that did not get to the disk as a whole.
+    erase: Vec<u64>,
+    damage: LogDamage,
+}
+
+impl ScanResult {
+    fn empty() -> Self {
+        Self {
+            max_seq: 0,
+            used_bytes: 0,
+            head_offset: 0,
+            tail_offset: 0,
+            log_order: VecDeque::new(),
+            flushed_seqs: HashSet::new(),
+            newest_entry: 0,
+            rewrite: Vec::new(),
+            erase: Vec::new(),
+            damage: LogDamage::default(),
+        }
+    }
+}
+
+/// An entry that is missing in some copy, or that nobody was told of so far.
+struct Rewrite {
+    disk_offset: u64,
+    disk_len: u32,
+    seq: u64,
+    /// The copy that has it, `None` = what [`BlockBackend::read_at`] returns.
+    source: Option<usize>,
+    /// Its link from now on.
+    link: Option<EntryLink>,
+}
+
+/// What was found wrong with entries that had been acknowledged, most of it by recovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LogDamage {
+    /// Seqs of entries that were damaged in one copy of the log and came from another one.
+    restored: BTreeSet<u64>,
+    /// Seqs of entries that have lost their payload in every copy.
+    damaged: Vec<u64>,
+    /// Seqs of entries of which nothing is left, or not what tells whether the one before
+    /// it is there.
+    lost: Vec<u64>,
 }
 
 struct BufferShardHandle {
@@ -1881,6 +2039,8 @@ struct StagedEntry {
     payload: Payload,
     /// What the log stores instead of `payload` ([`PreparedAppend::stored`]).
     stored: Option<StoredPayload>,
+    /// [`AppendReservation::previous`]
+    previous: u64,
     #[cfg(any(test, feature = "diagnostic-metrics"))]
     staged_at: Instant,
 }
@@ -1891,5 +2051,7 @@ mod staging;
 
 #[cfg(test)]
 mod crash_model;
+#[cfg(test)]
+mod damage_tests;
 #[cfg(test)]
 mod tests;

@@ -987,6 +987,36 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Acknowledged writes that the log cannot read back: list or give up.
+                "log-unreadable" => {
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let give_up = match parts.get(1).copied() {
+                        None => Ok(false),
+                        Some("drop") => Ok(true),
+                        Some(_) => Err("usage: log-unreadable [drop]".to_string()),
+                    };
+                    let writes = give_up.and_then(|give_up| {
+                        let pool = opt.as_ref().and_then(OnyxEngine::buffer_pool);
+                        let pool = pool.ok_or("log-unreadable needs a started engine")?;
+                        pool.unreadable_writes(give_up).map_err(|error| error.to_string())
+                    });
+                    let msg = match writes {
+                        Ok(writes) => {
+                            let mut msg = String::new();
+                            for write in &writes {
+                                msg += &format!(
+                                    "volume {} blocks {}+{} seq {}\n",
+                                    write.vol_id, write.start_lba.0, write.lba_count, write.seq
+                                );
+                            }
+                            msg + &format!("unreadable_writes: {}\nok\n", writes.len())
+                        }
+                        Err(error) => format!("error: {error}\n"),
+                    };
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Compressed units that fill a RAID stripe. The reply is what is in
                 // effect: `off` after `on` means it does not apply to this LV3.
                 "compress-fill" => {

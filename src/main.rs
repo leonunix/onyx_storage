@@ -368,6 +368,13 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// List the acknowledged writes that cannot be read back from the log
+    /// (`LV2_UNREADABLE` in `status`). They keep their part of the log from being
+    /// used again. `drop` gives them up: their blocks have older data then.
+    LogUnreadable {
+        /// `drop`; omit to just list them.
+        action: Option<String>,
+    },
     /// Read or flip compressed units that fill a RAID stripe
     /// (`flush.compress_fill_stripe`). Default `off`.
     CompressFill {
@@ -1982,6 +1989,21 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("log-compress {s}"),
                 None => "log-compress".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::LogUnreadable { action } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "log-unreadable talks to a running engine (socket {sock:?} not found)"
+                );
+            }
+            let cmd = match action {
+                Some(action) => format!("log-unreadable {action}"),
+                None => "log-unreadable".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

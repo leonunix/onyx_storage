@@ -214,6 +214,7 @@ fn rapid_pba_recycle_no_ghost_blockmap_refs() {
         );
 
         assert!(allocator.is_retired(pba));
+        allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
         assert!(
             allocator
                 .reclaim_retired_extent(Extent::new(pba, 1))
@@ -703,6 +704,7 @@ fn duplicate_flush_entry_causes_premature_pba_free() {
         "dup_flush_test",
     );
     assert!(allocator.is_retired(pba_a), "PBA A should be retired now");
+    allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
     assert!(
         allocator
             .reclaim_retired_extent(Extent::new(pba_a, 1))

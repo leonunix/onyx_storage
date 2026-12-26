@@ -99,6 +99,8 @@ fn packed_test_checkpoints(shards: usize, seq_base: u64) -> Vec<ShardCheckpoint>
             used_bytes: idx as u64 * 8192,
             tail_seq: seq_base / 2 + idx as u64,
             head_seq: 0,
+            acknowledged_seq: 0,
+            linked: LinkedFrom::default(),
         })
         .collect()
 }
@@ -882,6 +884,8 @@ fn invalid_superblock_with_existing_checkpoint_never_reinitializes_as_fresh() {
         used_bytes: 0,
         tail_seq: 0,
         head_seq: 0,
+        acknowledged_seq: 0,
+        linked: LinkedFrom::default(),
     }
     .encode();
 
@@ -1068,6 +1072,7 @@ fn drained_v2_layout_can_be_explicitly_reinitialized() {
     let old_superblock = GlobalSuperblock {
         shard_count: 1,
         version: COMMIT_LOG_VERSION_V2,
+        checked: false,
     };
     dev.write_at(&old_superblock.encode(), 0).unwrap();
     let payload = [0xB2; BLOCK_SIZE as usize];
@@ -1136,6 +1141,7 @@ fn interrupted_layout_migration_marker_preserves_sequence_floor() {
         let old_superblock = GlobalSuperblock {
             shard_count: 1,
             version: COMMIT_LOG_VERSION_V2,
+            checked: false,
         };
         dev.write_at(&old_superblock.encode(), 0).unwrap();
         let marker = LayoutMigrationMarker::new(2, seq);
@@ -1149,6 +1155,8 @@ fn interrupted_layout_migration_marker_preserves_sequence_floor() {
                 used_bytes: 0,
                 tail_seq: 0,
                 head_seq: 0,
+                acknowledged_seq: 0,
+                linked: LinkedFrom::default(),
             })
         );
         assert_eq!(
@@ -1209,6 +1217,8 @@ fn torn_first_migration_backup_fails_closed_without_sequence_evidence() {
         used_bytes: 0,
         tail_seq: 0,
         head_seq: 0,
+        acknowledged_seq: 0,
+        linked: LinkedFrom::default(),
     };
     dev.write_at(&old_checkpoint.encode(), COMMIT_LOG_SUPERBLOCK_SIZE)
         .unwrap();
@@ -1259,6 +1269,8 @@ fn open_replaces_the_migration_backup_with_a_checkpoint_above_its_floor() {
         used_bytes: 0,
         tail_seq: 0,
         head_seq: 0,
+        acknowledged_seq: 0,
+        linked: LinkedFrom::default(),
     };
     dev.write_at(
         &LayoutMigrationMarker::new(2, seq).encode_checkpoint(),
@@ -1291,14 +1303,12 @@ fn open_replaces_the_migration_backup_with_a_checkpoint_above_its_floor() {
         WriteBufferPool::read_layout_migration_backup(&dev).unwrap(),
         None
     );
-    assert_eq!(
-        WriteBufferPool::read_shard_checkpoint(&dev, 0).unwrap(),
-        Some(ShardCheckpoint {
-            max_seq: seq + LOST_SEQ_ROOM,
-            head_seq: seq + LOST_SEQ_ROOM,
-            ..empty
-        }),
-    );
+    let checkpoint = WriteBufferPool::read_shard_checkpoint(&dev, 0).unwrap().unwrap();
+    let last_seq = seq + LOST_SEQ_ROOM;
+    assert_eq!(checkpoint.linked.seq, last_seq + 1);
+    assert_ne!(checkpoint.linked.key, 0);
+    let linked = checkpoint.linked;
+    assert_eq!(checkpoint, ShardCheckpoint { max_seq: last_seq, head_seq: last_seq, linked, ..empty });
 }
 
 #[test]
@@ -2196,6 +2206,7 @@ fn uring_sync_batch_chunks_over_sq_depth() {
             pending,
             payload,
             stored: None,
+            previous: 0,
             staged_at: Instant::now(),
         });
     }
@@ -2373,6 +2384,7 @@ fn uring_sync_fast_path_single_linked_chain() {
             pending,
             payload,
             stored: None,
+            previous: 0,
             staged_at: Instant::now(),
         });
     }
@@ -2868,6 +2880,8 @@ fn guided_recovery_treats_zero_used_checkpoint_as_empty_even_if_offsets_differ()
         used_bytes: 0,
         tail_seq: 0,
         head_seq: 0,
+        acknowledged_seq: 0,
+        linked: LinkedFrom::default(),
     };
 
     let scan = BufferShard::rebuild_indices_guided(
@@ -2926,6 +2940,8 @@ fn guided_recovery_crosses_one_wrap_gap_from_previous_packed_generation() {
         used_bytes: 0,
         tail_seq: 0,
         head_seq: 0,
+        acknowledged_seq: 0,
+        linked: LinkedFrom::default(),
     };
 
     let scan = BufferShard::rebuild_indices_guided(
@@ -3103,11 +3119,13 @@ fn make_ring(capacity_slots: u32) -> RingState {
         reclaim_ready: 0,
         head_offset: 0,
         tail_offset: 0,
+        linked_from: 0,
         log_order: VecDeque::new(),
         flushed_seqs: HashSet::new(),
         pending_seqs: BTreeSet::new(),
         head_became_at: None,
         head_seq: 0,
+        newest_entry: 0,
     }
 }
 
@@ -4314,6 +4332,8 @@ fn packed_checkpoint_fold_accumulates_across_epochs_and_survives_commit() {
         used_bytes: seq,
         tail_seq: 0,
         head_seq: 0,
+        acknowledged_seq: 0,
+        linked: LinkedFrom::default(),
     };
     // Two epochs fold before a single write.
     state.fold_pending(0, bump(200));
@@ -4700,6 +4720,8 @@ fn packed_generation_reservation_never_hands_out_a_number_twice() {
         used_bytes: 0,
         tail_seq: 0,
         head_seq: 0,
+        acknowledged_seq: 0,
+        linked: LinkedFrom::default(),
     };
     let mut state = PackedCheckpointState::new(5, vec![checkpoint; 4]).unwrap();
     // Lane-publish thread reserves 6 and writes it outside the mutex...
@@ -4833,6 +4855,8 @@ fn recover_ring(
             used_bytes: used * slot,
             tail_seq,
             head_seq,
+            acknowledged_seq: 0,
+            linked: LinkedFrom::default(),
         },
         &fast_dashmap(DASHMAP_SHARDS),
         &fast_dashmap(DASHMAP_SHARDS),
@@ -4934,20 +4958,21 @@ fn recovery_knows_the_entry_at_zero_that_the_checkpoint_counts() {
 }
 
 /// Entries 5 and 6 at the tail were reclaimed, and 10 to 14 on their way, when the first run
-/// crashed. Only 11 and 14, in the place of 6, reached the disk. They must neither appear at
-/// a later recovery nor hide what is behind them.
+/// crashed. Only 11 and 14, in the place of 6, reached the disk. A log of an older version
+/// has nothing that tells them from user data, so they are left out. Then they must neither
+/// appear at a later recovery nor hide what is behind them.
 #[test]
 fn recovery_erases_what_it_leaves_out() {
     let entries = [(2, 5, 1), (4, 6, 1), (6, 7, 1), (8, 8, 1), (12, 11, 1), (4, 14, 1)];
     let (first, scan) = recover_ring(14, &entries, (2, 10, 8, 8, (5, 8)));
     assert_eq!(first, [5, 7, 8]);
     let slot = BufferShard::slot_size();
-    assert_eq!(scan.left_behind, [4 * slot, 12 * slot]);
+    assert_eq!(scan.erase, [4 * slot, 12 * slot]);
 
     let tmp = NamedTempFile::new().unwrap();
     let dev = RawDevice::open_or_create(tmp.path(), 14 * slot).unwrap();
     dev.write_at(&vec![0xAB; 14 * slot as usize], 0).unwrap();
-    BufferShard::erase_left_behind(&dev, &scan.left_behind).unwrap();
+    BufferShard::settle_device(&dev, LinkedFrom::default(), &scan).unwrap();
     let mut ring = vec![0u8; 14 * slot as usize];
     dev.read_at(&mut ring, 0).unwrap();
     for (at, block) in ring.chunks(slot as usize).enumerate() {
@@ -4961,7 +4986,18 @@ fn recovery_erases_what_it_leaves_out() {
     let max_seq = scan.max_seq + LOST_SEQ_ROOM;
     let (second, scan) = recover_ring(14, &entries, (tail, head, used, max_seq, (5, max_seq)));
     assert_eq!(first, second);
-    assert!(scan.left_behind.is_empty());
+    assert!(scan.erase.is_empty());
+}
+
+/// In a log of an older version nothing tells whether entry 6 was damaged or never complete.
+/// It is left out for good: the next recovery must not find it and take it for damaged.
+#[test]
+fn recovery_erases_an_incomplete_entry_of_an_old_log() {
+    let entries = [(2, 5, 1), (4, 6, 2), (7, 7, 1), (5, 0, 1)];
+    let (seqs, scan) = recover_ring(14, &entries, (2, 9, 7, 7, (5, 7)));
+    assert_eq!(seqs, [5, 7]);
+    assert_eq!(scan.erase, [4 * BufferShard::slot_size()]);
+    assert_eq!(scan.damage, LogDamage::default());
 }
 
 /// A block of user data that is an entry itself, at the start of the region that the
@@ -5000,6 +5036,8 @@ fn recovery_does_not_erase_data_that_looks_like_an_entry() {
         used_bytes: 6 * slot as u64,
         tail_seq: 5,
         head_seq: 7,
+        acknowledged_seq: 0,
+        linked: LinkedFrom::default(),
     };
     let scan = BufferShard::rebuild_indices_guided(
         &dev,
@@ -5015,11 +5053,12 @@ fn recovery_does_not_erase_data_that_looks_like_an_entry() {
     let mut seqs: Vec<u64> = pending_entries.iter().map(|entry| *entry.key()).collect();
     seqs.sort_unstable();
     assert_eq!(seqs, [6, 7, 8, 9]);
-    assert!(scan.left_behind.is_empty(), "{:?}", scan.left_behind);
+    assert!(scan.erase.is_empty(), "{:?}", scan.erase);
 }
 
 /// A write is lost in a crash although a later one, never acknowledged either, reached the
-/// disk. The next run writes the same block in the place of the lost one, and crashes too.
+/// disk. That one is there from then on, until the next run writes the same block, and
+/// crashes too.
 #[test]
 fn a_write_that_was_never_acknowledged_does_not_hide_a_newer_one() {
     for (shards, used_before) in [(1, true), (4, true), (1, false), (4, false)] {
@@ -5051,20 +5090,30 @@ fn a_write_that_was_never_acknowledged_does_not_hide_a_newer_one() {
 
         let pool = open(&file);
         let crashed = copy(&file);
-        pool.append("vol", Lba(128), 1, &block(2), 1).unwrap();
+        let never_there = pool.append("vol", Lba(128), 1, &block(2), 1).unwrap();
         let written = pool.append("vol", Lba(0), 1, &block(3), 1).unwrap();
         let entry = pool.pending_entry_arc(written).unwrap();
         let at = (1 + shards) * u64::from(BLOCK_SIZE) + entry.disk_offset;
         let mut bytes = vec![0u8; entry.disk_len as usize];
         pool.root_device.read_at(&mut bytes, at).unwrap();
+        // As if both had been on their way at once.
+        let key = pool.shards[pool.shard_for_lba(Lba(0))].shard.link_key;
+        EntryLink { previous: never_there, acknowledged: 0 }
+            .write(key, written, entry.disk_offset, &mut bytes);
         RawDevice::open_or_create(crashed.path(), size).unwrap().write_at(&bytes, at).unwrap();
 
-        let pool = open(&crashed);
-        assert!(pool.lookup("vol", Lba(0)).unwrap().is_none());
-        pool.append("vol", Lba(0), 1, &block(4), 1).unwrap();
+        let content = |pool: &WriteBufferPool| {
+            pool.lookup("vol", Lba(0)).unwrap().unwrap().payload.unwrap()[0]
+        };
+        for _ in 0..2 {
+            let pool = open(&crashed);
+            assert_eq!(content(&pool), 3);
+            assert_eq!(pool.shard_snapshots().iter().map(|shard| shard.lost_entries).sum::<usize>(), 0);
+        }
+        open(&crashed).append("vol", Lba(0), 1, &block(4), 1).unwrap();
         let pool = open(&copy(&crashed));
-        let found = pool.lookup("vol", Lba(0)).unwrap().unwrap().payload.unwrap();
-        assert_eq!(found[0], 4, "{shards} shards, used before: {used_before}");
+        assert_eq!(content(&pool), 4, "{shards} shards, used before: {used_before}");
+        assert_eq!(pool.shard_snapshots().iter().map(|shard| shard.lost_entries).sum::<usize>(), 0);
     }
 }
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::config::MetaConfig;
@@ -107,6 +108,7 @@ pub enum DedupHitResult {
 }
 
 pub struct MetaStore {
+    checkpoint_wanted: AtomicBool,
     backend: MetadbBackend,
 }
 
@@ -120,6 +122,7 @@ impl MetaStore {
     pub fn open(config: &MetaConfig) -> OnyxResult<Self> {
         Ok(Self {
             backend: MetadbBackend::open(config)?,
+            checkpoint_wanted: AtomicBool::new(false),
         })
     }
 
@@ -133,6 +136,7 @@ impl MetaStore {
     ) -> OnyxResult<Self> {
         Ok(Self {
             backend: MetadbBackend::open_on_meta_ld(config, meta_backend, pool)?,
+            checkpoint_wanted: AtomicBool::new(false),
         })
     }
 
@@ -174,11 +178,35 @@ impl MetaStore {
         self.backend.set_buffer_applied_watermark(seq);
     }
 
+    /// Nothing gets durable here before `flush` has made durable what LV3 was given.
+    pub(crate) fn flush_data_before_sync(
+        &self,
+        flush: impl Fn() -> OnyxResult<()> + Send + Sync + 'static,
+    ) {
+        self.backend.flush_data_before_sync(flush);
+    }
+
     /// Buffer sequence committed in the current durable metadb manifest.
     /// A newly initialized LV2 must allocate strictly above this value so
     /// sequence numbers cannot be reused across the two persistence domains.
     pub(crate) fn durable_buffer_applied_watermark(&self) -> u64 {
         self.backend.durable_buffer_applied_watermark()
+    }
+
+    /// Everything that was applied by then survives a crash. `None`: not known yet. Each
+    /// call starts to watch the time of the call, so it has to be called again and again.
+    pub fn durable_until(&self) -> Option<std::time::Instant> {
+        self.backend.durable_until()
+    }
+
+    /// Somebody waits until what has been applied by now is durable. It does not have to be
+    /// in the log, whose frontier is what requests a checkpoint otherwise.
+    pub(crate) fn want_checkpoint(&self) {
+        self.checkpoint_wanted.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_checkpoint_wanted(&self) -> bool {
+        self.checkpoint_wanted.swap(false, Ordering::Relaxed)
     }
 
     /// [[no-refcount-hot-path-design]] Rc-neutral path: pull every PBA that the

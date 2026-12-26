@@ -50,6 +50,7 @@ const DEDUP_PERSIST_BATCH_LIMIT: usize = crate::dedup::config::DEDUP_PUT_BATCH_H
 pub(crate) struct MetadbBackend {
     db: Arc<Db>,
     checkpoint: AsyncCheckpoint,
+    durable_time: Mutex<durable_time::DurableTime>,
     unlogged_flush_commits: bool,
     catalog: Mutex<VolumeCatalog>,
     volume_ordinals: DashMap<String, VolumeOrdinal, crate::types::FastHasher>,
@@ -85,6 +86,7 @@ pub(crate) struct MetadbBackend {
 
 mod catalog;
 mod checkpoint;
+mod durable_time;
 mod meta_ld;
 mod values;
 
@@ -470,6 +472,7 @@ impl MetadbBackend {
         Ok(Self {
             db,
             checkpoint,
+            durable_time: Mutex::default(),
             unlogged_flush_commits: config.unlogged_flush_commits,
             catalog: Mutex::new(catalog),
             volume_ordinals,
@@ -1825,6 +1828,22 @@ impl MetadbBackend {
 
     pub(crate) fn set_buffer_applied_watermark(&self, seq: u64) {
         self.db.set_buffer_applied_watermark(seq);
+    }
+
+    pub(crate) fn durable_until(&self) -> Option<std::time::Instant> {
+        let mut time = self.durable_time.lock().unwrap();
+        let now = std::time::Instant::now();
+        let (open, durable) = self.db.open_and_durable_group();
+        time.update(now, open, durable)
+    }
+
+    /// See `onyx_metadb::Db::flush_data_before_sync`.
+    pub(crate) fn flush_data_before_sync(
+        &self,
+        flush: impl Fn() -> OnyxResult<()> + Send + Sync + 'static,
+    ) {
+        let error = |error: OnyxError| std::io::Error::other(error.to_string()).into();
+        self.db.flush_data_before_sync(Arc::new(move || flush().map_err(error)));
     }
 
     pub(crate) fn durable_buffer_applied_watermark(&self) -> u64 {

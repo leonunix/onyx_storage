@@ -976,6 +976,39 @@ fn cross_zone_overwrite_must_not_return_stale_buffer_data() {
     );
 }
 
+/// A crash right after a metadb checkpoint, before the page of the log that says that its
+/// space is free. Everything in the log is done then, and the number of shards may change.
+#[test]
+fn the_shard_count_can_change_when_all_of_the_log_was_applied_before_a_crash() {
+    let (mut config, _md, buf, _df) = make_config_with_buffer_shards(2);
+    config.meta.checkpoint_interval_ms = 600_000;
+    config.dedup.enabled = false;
+    let block = |lba: u64| vec![lba as u8 + 1; 4096];
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("v", 512 * 4096, CompressionAlgo::None).unwrap();
+    let vol = engine.open_volume("v").unwrap();
+    for lba in 0..20 {
+        vol.write(lba * 16 * 4096, &block(lba)).unwrap();
+    }
+    assert!(wait_for_buffer_drain(&engine, 5000));
+    let log = std::fs::read(buf.path()).unwrap();
+    drop(vol);
+    engine.shutdown().unwrap();
+    drop(engine);
+    std::fs::write(buf.path(), log).unwrap();
+
+    for shards in [4, 2] {
+        config.buffer.shards = shards;
+        let engine = OnyxEngine::open(&config).unwrap();
+        let vol = engine.open_volume("v").unwrap();
+        for lba in 0..20 {
+            assert_eq!(vol.read(lba * 16 * 4096, 4096).unwrap(), block(lba));
+        }
+        drop(vol);
+        engine.shutdown().unwrap();
+    }
+}
+
 #[test]
 fn all_zero_write_flushes_as_zero_mapping() {
     let (mut config, _md, _bf, _df) = make_config();

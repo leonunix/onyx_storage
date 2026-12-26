@@ -95,8 +95,7 @@ impl WriteBufferPool {
         let device_size = device.size();
 
         // ── Read or initialize superblock ────────────────────────────
-        let mut sb_buf = [0u8; COMMIT_LOG_SUPERBLOCK_SIZE as usize];
-        device.read_at(&mut sb_buf, 0)?;
+        let sb_buf = Self::read_superblock_page(device.as_ref())?;
         let decoded_superblock = GlobalSuperblock::decode(&sb_buf);
         let primary_migration_marker = LayoutMigrationMarker::decode(&sb_buf);
         let backup_migration_marker = Self::read_layout_migration_backup(device.as_ref())?;
@@ -271,6 +270,14 @@ impl WriteBufferPool {
             ));
         }
 
+        // A log gets its key once.
+        let log_key = shard_configs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, shard)| Some(shard.checkpoint.as_ref()?.linked.log_key(idx)))
+            .find(|key| *key != 0)
+            .unwrap_or_else(crate::io::superblock::random_key);
+
         // ── Parallel shard recovery ──────────────────────────────────
         let metrics = Arc::new(OnceLock::new());
         let persistence_fence = Arc::new(OnceLock::new());
@@ -325,6 +332,7 @@ impl WriteBufferPool {
                                 m,
                                 cfg.checkpoint,
                                 cfg.checkpoint_device,
+                                LinkedFrom::shard_key(log_key, idx),
                                 pb,
                                 max_payload_memory,
                                 runtime_limits,
@@ -356,6 +364,7 @@ impl WriteBufferPool {
                         metrics.clone(),
                         cfg.checkpoint,
                         cfg.checkpoint_device,
+                        LinkedFrom::shard_key(log_key, idx),
                         payload_bytes_in_memory.clone(),
                         max_payload_memory,
                         runtime_limits,
@@ -384,17 +393,12 @@ impl WriteBufferPool {
             let (shard, shard_max_seq) = result?;
             shard.compact_recovered_stale_ranges();
 
-            // Recovered entries were durable on LV2 by definition, so seed
-            // the LV2 watermark with the max recovered seq before publishing
-            // them — otherwise `is_seq_ready_for_flush` would gate them off
-            // immediately after open.
-            shard.lv2_durability.advance(
-                shard
-                    .lv2_durability
-                    .synced_seq
-                    .load(Ordering::Relaxed)
-                    .max(shard_max_seq),
-            );
+            // Recovered entries are durable on LV2, so seed the LV2 watermark with the last
+            // of them before publishing them — otherwise `is_seq_ready_for_flush` would gate
+            // them off immediately after open. With this one and no other: an `EntryLink`
+            // takes the watermark for the seq of an entry that was there.
+            let newest_entry = shard.ring.lock().newest_entry;
+            shard.lv2_durability.advance(newest_entry);
 
             let shard_ready_tx_for_loop = shard_ready_txs_for_open[shard_idx].clone();
             let mut recovered_seqs: Vec<u64> = shard
@@ -493,7 +497,7 @@ impl WriteBufferPool {
                 .iter()
                 .map(|(_, shard, _)| {
                     let mut checkpoint = shard.snapshot_checkpoint();
-                    checkpoint.max_seq = shard.lv2_durability.synced_seq.load(Ordering::Acquire);
+                    checkpoint.max_seq = max_seq;
                     checkpoint
                 })
                 .collect();
@@ -584,6 +588,7 @@ impl WriteBufferPool {
         let expected_sb = GlobalSuperblock {
             shard_count: shard_count as u32,
             version: disk_version,
+            checked: true,
         };
         if superblock.encode() != expected_sb.encode() {
             pool.persist_superblock(true)?;
@@ -592,7 +597,11 @@ impl WriteBufferPool {
         // the same seqs be given out again, nor hide what was appended to a new log
         // (see `ShardCheckpoint::is_fresh_empty`).
         for shard in &pool.shards {
-            shard.shard.ring.lock().head_seq = max_seq + LOST_SEQ_ROOM;
+            let mut ring = shard.shard.ring.lock();
+            ring.head_seq = max_seq + LOST_SEQ_ROOM;
+            if ring.linked_from == 0 {
+                ring.linked_from = ring.head_seq + 1;
+            }
         }
         pool.persist_checkpoints()?;
 

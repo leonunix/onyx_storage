@@ -33,7 +33,7 @@ impl WriteBufferPool {
         }
     }
 
-    fn shard_for_lba(&self, lba: Lba) -> usize {
+    pub(super) fn shard_for_lba(&self, lba: Lba) -> usize {
         if self.shards.len() == 1 {
             0
         } else {
@@ -1410,6 +1410,28 @@ impl WriteBufferPool {
             .unwrap_or(max_allocated)
     }
 
+    /// [`Self::applied_frontier`] for a manifest, which must not claim more than would be
+    /// there after a crash. The flusher drops an acknowledged write for a newer one to the
+    /// same addresses that may still be on its way to the log. So this waits, for `timeout`
+    /// at most, until the log has whatever had been appended when the frontier was read.
+    pub(crate) fn frontier_for_manifest(&self, timeout: Duration) -> OnyxResult<u64> {
+        let frontier = self.applied_frontier();
+        let deadline = Instant::now() + timeout;
+        for (shard_idx, handle) in self.shards.iter().enumerate() {
+            let newest = handle.shard.ring.lock().newest_entry;
+            while !handle.shard.lv2_durability.poll(newest)? {
+                if Instant::now() >= deadline {
+                    return Err(OnyxError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("shard {shard_idx} of the log is still writing entry {newest}"),
+                    )));
+                }
+                thread::sleep(Duration::from_micros(100));
+            }
+        }
+        Ok(frontier)
+    }
+
     /// Ensure future buffer records use a sequence strictly above a durable
     /// metadb manifest watermark.
     ///
@@ -1425,6 +1447,35 @@ impl WriteBufferPool {
         let _frontier_guard = self.frontier_gate.write();
         let previous = self.next_seq.fetch_max(required_next, Ordering::AcqRel);
         Ok(previous < required_next)
+    }
+
+    /// See `BufferShard::unreadable_writes`.
+    pub fn unreadable_writes(&self, give_up: bool) -> OnyxResult<Vec<UnreadableWrite>> {
+        let shards = self.shards.iter().map(|handle| handle.shard.unreadable_writes(give_up));
+        Ok(shards.collect::<OnyxResult<Vec<_>>>()?.concat())
+    }
+
+    /// Finish recovery with what only the metadata knows: it durably has every write up to
+    /// `durable_manifest_seq`. To be called before anything reads or flushes the log.
+    ///
+    /// Such writes are done, and they must not be read from the log: an entry behind one of
+    /// them, with newer data for the same address, may have been freed and overwritten.
+    /// Whatever is wrong with them does not matter either. All other damage does.
+    pub(crate) fn settle_recovery(&self, durable_manifest_seq: u64) -> OnyxResult<()> {
+        // Before 2026-12-26 a manifest could claim more than it had. All that is in the log
+        // from then has to be applied once more.
+        let linked_from = self.shards.iter().map(|handle| handle.shard.ring.lock().linked_from);
+        let durable_manifest_seq = match linked_from.max() {
+            // The first one since claims all that is not linked. The older ones are far below.
+            Some(linked_from) if durable_manifest_seq + 1 >= linked_from => durable_manifest_seq,
+            _ => 0,
+        };
+        self.durable_seq.fetch_max(durable_manifest_seq, Ordering::AcqRel);
+        for (shard_idx, handle) in self.shards.iter().enumerate() {
+            handle.shard.settle_recovery(shard_idx, durable_manifest_seq)?;
+        }
+        self.release_below(durable_manifest_seq)?;
+        Ok(())
     }
 
     pub(crate) fn next_sequence(&self) -> u64 {
@@ -1505,6 +1556,10 @@ impl WriteBufferPool {
                 } else {
                     100
                 };
+                let (lost_entries, restored_entries) = {
+                    let damage = s.damage.lock();
+                    (damage.lost.len(), damage.restored.len())
+                };
                 BufferShardSnapshot {
                     shard_idx: idx,
                     used_bytes: used,
@@ -1536,6 +1591,8 @@ impl WriteBufferPool {
                     },
                     volatile_payloads: 0,
                     unreadable_entries: s.unreadable_entries(),
+                    lost_entries,
+                    restored_entries,
                 }
             })
             .collect()

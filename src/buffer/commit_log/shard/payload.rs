@@ -124,15 +124,19 @@ impl BufferShard {
     /// An error means that an acknowledged write cannot be read. The entry stays
     /// where it is: dropping it would bring the older data of its LBAs back.
     fn read_back(&self, pending: &PendingEntry) -> OnyxResult<Option<Payload>> {
-        // Every read of a mirror goes to the next copy, and a copy that returns
-        // wrong bytes without an error is only noticed here.
-        const SLOT_READS: usize = 4;
-        let mut result = self.read_slot(pending);
-        for _ in 1..SLOT_READS {
-            if !matches!(result, Ok(Err(_))) || !self.is_pending(pending.seq) {
-                break;
+        let mut result = self.read_slot(pending, None);
+        if matches!(result, Ok(Err(_))) && self.is_pending(pending.seq) {
+            // A copy that returns wrong bytes without an error is only noticed here. An entry
+            // may be damaged in both, in different places: then another read of the whole,
+            // which takes its parts from other copies than before, may still have it.
+            let copies = (0..self.device.copies()).map(Some);
+            for source in copies.chain([None; 3]) {
+                if let Ok(Ok(payload)) = self.read_slot(pending, source) {
+                    self.note_restored(pending);
+                    result = Ok(Ok(payload));
+                    break;
+                }
             }
-            result = self.read_slot(pending);
         }
         match result.and_then(|decoded| decoded) {
             Ok(payload) => {
@@ -149,10 +153,84 @@ impl BufferShard {
 
     /// Outer error: the device could not read the slot. Inner error: it could,
     /// and the slot does not hold the entry.
-    fn read_slot(&self, pending: &PendingEntry) -> OnyxResult<OnyxResult<Payload>> {
-        let slots = self.read_entry_slots(&[pending])?;
-        let slot = &slots.as_slice()[..pending.disk_len as usize];
-        Ok(self.decode_hydrated_payload(pending, slot))
+    fn read_slot(
+        &self,
+        pending: &PendingEntry,
+        copy: Option<usize>,
+    ) -> OnyxResult<OnyxResult<Payload>> {
+        let len = pending.disk_len as usize;
+        let slot = match copy {
+            None => self.read_entry_slots(&[pending])?,
+            Some(copy) => {
+                let mut slot = AlignedBuf::new(len, false)?;
+                let buf = &mut slot.as_mut_slice()[..len];
+                let unreadable = &mut Vec::new();
+                recovery::read_from_copy(&*self.device, copy, buf, pending.disk_offset, unreadable)?;
+                slot
+            }
+        };
+        Ok(self.decode_hydrated_payload(pending, &slot.as_slice()[..len]))
+    }
+
+    fn note_restored(&self, pending: &PendingEntry) {
+        if self.is_pending(pending.seq) && self.damage.lock().restored.insert(pending.seq) {
+            tracing::error!(
+                seq = pending.seq,
+                disk_offset = pending.disk_offset,
+                "an acknowledged write is damaged in one copy of LV2; it came from another one. \
+                 A disk of LV2 returns wrong data"
+            );
+        }
+    }
+
+    /// See `WriteBufferPool::settle_recovery`.
+    pub(in crate::buffer::commit_log) fn settle_recovery(
+        &self,
+        shard_idx: usize,
+        durable_manifest_seq: u64,
+    ) -> OnyxResult<()> {
+        let applied: Vec<Arc<PendingEntry>> = self
+            .pending_entries
+            .iter()
+            .filter(|entry| *entry.key() <= durable_manifest_seq)
+            .map(|entry| entry.value().clone())
+            .collect();
+        for entry in applied {
+            self.mark_applied(entry.seq, entry.start_lba, entry.lba_count)?;
+        }
+
+        let damage = {
+            let mut damage = self.damage.lock();
+            let LogDamage { restored, damaged, lost } = &mut *damage;
+            restored.retain(|seq| *seq > durable_manifest_seq);
+            damaged.retain(|seq| *seq > durable_manifest_seq);
+            lost.retain(|seq| *seq > durable_manifest_seq);
+            damage.clone()
+        };
+        if !damage.restored.is_empty() {
+            tracing::error!(
+                shard = shard_idx,
+                entries = damage.restored.len(),
+                "acknowledged writes were damaged in one copy of LV2; they were read from another \
+                 one, and every copy has them again. A disk of LV2 returns wrong data"
+            );
+        }
+        for seq in damage.damaged {
+            // Reports and lists it, if it is still not there.
+            if let Some(pending) = self.pending_entries.get(&seq).map(|entry| entry.value().clone()) {
+                let _ = self.read_back(&pending);
+            }
+        }
+        for seq in damage.lost {
+            tracing::error!(
+                shard = shard_idx,
+                seq,
+                "an acknowledged write, or the end of it, is gone from LV2 in every copy. Nothing \
+                 is left that tells which blocks have older data now than they should. There may \
+                 have been more of them right before it"
+            );
+        }
+        Ok(())
     }
 
     fn is_pending(&self, seq: u64) -> bool {
@@ -199,6 +277,43 @@ impl BufferShard {
             pending
         });
         seqs.len()
+    }
+
+    /// The acknowledged writes that cannot be read back. They keep all space of the ring
+    /// from them on, across restarts too. With `give_up` they are dropped: their blocks have
+    /// again what they had before, and only an operator can decide that. Each is tried once
+    /// more first.
+    pub(in crate::buffer::commit_log) fn unreadable_writes(
+        &self,
+        give_up: bool,
+    ) -> OnyxResult<Vec<UnreadableWrite>> {
+        let mut seqs: BTreeSet<u64> = self.unreadable.lock().keys().copied().collect();
+        seqs.extend(self.damage.lock().damaged.iter().copied());
+        let mut writes = Vec::new();
+        for seq in seqs {
+            let entry = self.pending_entries.get(&seq).map(|entry| entry.value().clone());
+            let Some(entry) = entry.filter(|entry| self.read_back(entry).is_err()) else {
+                continue;
+            };
+            if give_up {
+                tracing::error!(
+                    seq,
+                    vol_id = %entry.vol_id,
+                    start_lba = entry.start_lba.0,
+                    lba_count = entry.lba_count,
+                    "an acknowledged write was given up by the operator; its blocks have older \
+                     data now"
+                );
+                self.mark_applied(seq, entry.start_lba, entry.lba_count)?;
+            }
+            writes.push(UnreadableWrite {
+                seq,
+                vol_id: entry.vol_id.clone(),
+                start_lba: entry.start_lba,
+                lba_count: entry.lba_count,
+            });
+        }
+        Ok(writes)
     }
 
     /// For how long `seq` has been unreadable.

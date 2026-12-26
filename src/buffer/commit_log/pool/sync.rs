@@ -129,6 +129,7 @@ impl WriteBufferPool {
     /// `alloc_zeroed` was pure waste on this path even before it was measured.
     fn encode_entries_into_spans(
         entries: &[StagedEntry],
+        (link_key, acknowledged): (u64, u64),
         arena: Option<&Arc<SlabArena>>,
     ) -> OnyxResult<Vec<CoalescedSpan>> {
         let mut spans: Vec<CoalescedSpan> = Vec::new();
@@ -156,6 +157,7 @@ impl WriteBufferPool {
                     let disk_len = pending.disk_len as usize;
                     let slot = &mut dst[cursor..cursor + disk_len];
                     cursor += disk_len;
+                    let link = EntryLink { previous: entry.previous, acknowledged };
                     if let Some(stored) = &entry.stored {
                         debug_assert_eq!(
                             disk_len,
@@ -173,6 +175,7 @@ impl WriteBufferPool {
                             pending.disk_len,
                             slot,
                         )?;
+                        link.write(link_key, pending.seq, pending.disk_offset, slot);
                         continue;
                     }
                     debug_assert_eq!(
@@ -195,6 +198,7 @@ impl WriteBufferPool {
                         pending.disk_len,
                         slot,
                     )?;
+                    link.write(link_key, pending.seq, pending.disk_offset, slot);
                 }
             }
             spans.push(CoalescedSpan {
@@ -210,6 +214,22 @@ impl WriteBufferPool {
     pub(super) fn sync_device_impl(device: &dyn BlockBackend) -> OnyxResult<()> {
         Self::consume_test_sync_failpoint()?;
         device.flush()
+    }
+
+    /// After a failed flush: whether another one can still make the writes durable. If not,
+    /// the appends that wait for it, and all later ones, fail.
+    fn can_flush_again<'a>(
+        device: &dyn BlockBackend,
+        shards: impl IntoIterator<Item = &'a BufferShard>,
+        error: &OnyxError,
+    ) -> bool {
+        let broken = device.flush_is_broken();
+        if broken {
+            for shard in shards {
+                shard.fence_stage(format!("the log device cannot be flushed any more: {error}"));
+            }
+        }
+        !broken
     }
 
     /// Pull one hit off the failpoint counter; returns Err if it was armed.
@@ -247,7 +267,8 @@ impl WriteBufferPool {
             return Ok(());
         }
 
-        let spans = Self::encode_entries_into_spans(entries, shard.lv2_arena())?;
+        let spans =
+            Self::encode_entries_into_spans(entries, shard.link_stamp(), shard.lv2_arena())?;
 
         #[cfg(any(test, feature = "diagnostic-metrics"))]
         let write_start = Instant::now();
@@ -347,7 +368,8 @@ impl WriteBufferPool {
         //    coalescing contiguous reserved ranges into one buffer per span
         //    (one write SQE each). See `encode_entries_into_spans` for why
         //    this avoids the per-entry Vec / madvise-TLB-IPI churn.
-        let spans = Self::encode_entries_into_spans(entries, shard.lv2_arena())?;
+        let spans =
+            Self::encode_entries_into_spans(entries, shard.link_stamp(), shard.lv2_arena())?;
 
         // 3. Optional checkpoint payload (only when the shard has a checkpoint
         //    device — same condition as `write_checkpoint`).
@@ -654,7 +676,8 @@ impl WriteBufferPool {
         // their seq). OOM here means the system is already collapsing; the
         // serial path likewise retries its inflight batch indefinitely.
         let spans = loop {
-            match Self::encode_entries_into_spans(&to_persist, shard.lv2_arena()) {
+            let link = shard.link_stamp();
+            match Self::encode_entries_into_spans(&to_persist, link, shard.lv2_arena()) {
                 Ok(s) => break s,
                 Err(e) => {
                     tracing::error!(error = %e, "uring pipeline encode failed; retrying");
@@ -1182,11 +1205,11 @@ impl WriteBufferPool {
     /// Write the packed page synchronously under the state mutex, retrying
     /// until it is durable: lane-publish's fail-closed path (a fresh shard, or
     /// the checkpoint thread too far behind), the same contract the
-    /// coordinator keeps for every page it writes.
+    /// coordinator keeps for every page it writes. Fails if it never will be.
     fn write_lane_publish_page_locked(
         root_device: &dyn BlockBackend,
         state: &mut PackedCheckpointState,
-    ) {
+    ) -> OnyxResult<()> {
         let mut failures = 0u32;
         loop {
             let result = state.reserve_pending().and_then(|(generation, written)| {
@@ -1199,7 +1222,7 @@ impl WriteBufferPool {
                 Ok((generation, written)) => {
                     state.commit_written(generation, written);
                     LV2_CKPT_SYNC_PAGES.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return Ok(());
                 }
                 Err(error) => {
                     failures = failures.saturating_add(1);
@@ -1209,6 +1232,9 @@ impl WriteBufferPool {
                         consecutive_failures = failures,
                         "LV2 lane-publish synchronous checkpoint page write failed; acks wait"
                     );
+                    if root_device.flush_is_broken() {
+                        return Err(error);
+                    }
                     thread::sleep(Self::sync_retry_backoff(failures));
                 }
             }
@@ -1271,7 +1297,7 @@ impl WriteBufferPool {
                             consecutive_failures = failures,
                             "LV2 lane-publish checkpoint page write failed; retrying (acks do not wait for it)"
                         );
-                        if shutdown.load(Ordering::Acquire) {
+                        if shutdown.load(Ordering::Acquire) || root_device.flush_is_broken() {
                             break;
                         }
                         thread::sleep(Self::sync_retry_backoff(failures));
@@ -1428,6 +1454,7 @@ impl WriteBufferPool {
             uncovered: &AtomicU64,
             max_uncovered: u64,
         ) {
+            let shards = || members.iter().map(|(_, shard, _)| shard.as_ref());
             let flush_started = Instant::now();
             let mut failures = 0u32;
             while let Err(error) = WriteBufferPool::sync_device_impl(root_device) {
@@ -1437,6 +1464,9 @@ impl WriteBufferPool {
                     consecutive_failures = failures,
                     "LV2 lane-publish flush failed; retrying epoch"
                 );
+                if !WriteBufferPool::can_flush_again(root_device, shards(), &error) {
+                    return;
+                }
                 thread::sleep(WriteBufferPool::sync_retry_backoff(failures));
             }
             let flush_elapsed = flush_started.elapsed();
@@ -1464,7 +1494,12 @@ impl WriteBufferPool {
                 if behind > max_uncovered {
                     let _page_io = packed.page_io.lock();
                     let mut state = packed.lock();
-                    WriteBufferPool::write_lane_publish_page_locked(root_device, &mut state);
+                    if let Err(error) =
+                        WriteBufferPool::write_lane_publish_page_locked(root_device, &mut state)
+                    {
+                        WriteBufferPool::can_flush_again(root_device, shards(), &error);
+                        return;
+                    }
                     uncovered.store(0, Ordering::Release);
                 }
             }
@@ -1607,7 +1642,9 @@ impl WriteBufferPool {
                                 .collect::<Vec<_>>()
                         };
                         let spans = loop {
-                            match Self::encode_entries_into_spans(&persist, shard.lv2_arena()) {
+                            let link = shard.link_stamp();
+                            match Self::encode_entries_into_spans(&persist, link, shard.lv2_arena())
+                            {
                                 Ok(spans) => break spans,
                                 Err(error) => {
                                     tracing::error!(
@@ -1922,7 +1959,7 @@ impl WriteBufferPool {
             // Epochs since the last packed-checkpoint page write. Coordinator-local:
             // this is the only thread that advances hot-path generations.
             let mut epochs_since_checkpoint = 0usize;
-            loop {
+            'epochs: loop {
                 // Everything from here to `publish` is serial and single
                 // threaded: every acknowledged append waits behind it, so
                 // `1 - idle/interval` is the ceiling this stage can sustain.
@@ -2142,6 +2179,11 @@ impl WriteBufferPool {
                                 shard_batches = batches.len(),
                                 "global persistent slot sync failed; retrying epoch"
                             );
+                            let shards = members.iter().map(|(_, shard, _)| shard.as_ref());
+                            if !Self::can_flush_again(root_device.as_ref(), shards, &err) {
+                                // The lanes still have to come to their end.
+                                continue 'epochs;
+                            }
                             thread::sleep(Self::sync_retry_backoff(consecutive_failures));
                         }
                     }
@@ -2489,6 +2531,7 @@ impl WriteBufferPool {
                         consecutive_failures,
                         "persistent slot sync failed; retrying"
                     );
+                    Self::can_flush_again(device.as_ref(), [shard.as_ref()], &err);
                 }
             }
 
@@ -2535,6 +2578,7 @@ mod span_encode_tests {
             pending,
             payload,
             stored: None,
+            previous: 0,
             staged_at: Instant::now(),
         }
     }
@@ -2580,7 +2624,7 @@ mod span_encode_tests {
         assert_eq!(arena.live_slots(), 0, "poison buffers must be released");
 
         let spans =
-            WriteBufferPool::encode_entries_into_spans(&entries, Some(&arena)).unwrap();
+            WriteBufferPool::encode_entries_into_spans(&entries, (1, 0), Some(&arena)).unwrap();
         assert_eq!(spans.len(), 2, "two contiguous entries must share one span");
 
         for span in &spans {
@@ -2611,7 +2655,7 @@ mod span_encode_tests {
         let entry = staged(1, 0, 17 * 4096, 0);
         let expected = entry.pending.disk_len as usize;
         let spans =
-            WriteBufferPool::encode_entries_into_spans(&[entry], Some(&arena)).unwrap();
+            WriteBufferPool::encode_entries_into_spans(&[entry], (1, 0), Some(&arena)).unwrap();
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].len as usize, expected);
         assert!(
@@ -2628,8 +2672,8 @@ mod span_encode_tests {
         let arena = arena();
         let entries = three_entries();
         let with_arena =
-            WriteBufferPool::encode_entries_into_spans(&entries, Some(&arena)).unwrap();
-        let with_heap = WriteBufferPool::encode_entries_into_spans(&entries, None).unwrap();
+            WriteBufferPool::encode_entries_into_spans(&entries, (1, 0), Some(&arena)).unwrap();
+        let with_heap = WriteBufferPool::encode_entries_into_spans(&entries, (1, 0), None).unwrap();
         assert_eq!(with_arena.len(), with_heap.len());
         for (a, h) in with_arena.iter().zip(with_heap.iter()) {
             assert_eq!(a.offset, h.offset);
@@ -2650,7 +2694,7 @@ mod span_encode_tests {
     fn spans_release_their_slots_from_a_foreign_thread() {
         let arena = arena();
         let spans =
-            WriteBufferPool::encode_entries_into_spans(&three_entries(), Some(&arena)).unwrap();
+            WriteBufferPool::encode_entries_into_spans(&three_entries(), (1, 0), Some(&arena)).unwrap();
         assert_eq!(arena.live_slots(), 2);
         std::thread::spawn(move || drop(spans)).join().unwrap();
         assert_eq!(

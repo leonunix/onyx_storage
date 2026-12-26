@@ -210,6 +210,7 @@ impl BufferShard {
         ring.head_offset = (offset + len_bytes) % ring.capacity_bytes;
         ring.used_bytes += len_bytes + gap;
         ring.head_seq = seq;
+        ring.newest_entry = seq;
         ring.log_order.push_back(LogRecord {
             seq,
             disk_offset: offset,
@@ -298,6 +299,12 @@ impl BufferShard {
         if (pending.disk_len as usize) < raw_len {
             // The markers below take the length of the entry from its payload.
             let mut block = AlignedBuf::new_zeroed(BLOCK_SIZE as usize, false)?;
+            // The link of an entry of one block is in this block.
+            let mut link = [0u8; ENTRY_LINK_SIZE];
+            if pending.disk_len == BLOCK_SIZE {
+                device.read_at(block.as_mut_slice(), pending.disk_offset)?;
+                link.copy_from_slice(&block.as_slice()[BLOCK_SIZE as usize - ENTRY_LINK_SIZE..]);
+            }
             BufferEntry::encode_compressed_into_slice(
                 pending.seq,
                 &pending.vol_id,
@@ -310,6 +317,7 @@ impl BufferShard {
                 pending.disk_len,
                 block.as_mut_slice(),
             )?;
+            block.as_mut_slice()[BLOCK_SIZE as usize - ENTRY_LINK_SIZE..].copy_from_slice(&link);
             device.write_at(&block.as_slice()[..BLOCK_SIZE as usize], pending.disk_offset)?;
         } else if device.direct_io() {
             let bytes = BufferEntry::encode_direct_compact_header(
@@ -352,6 +360,7 @@ impl BufferShard {
         metrics: Arc<OnceLock<Arc<EngineMetrics>>>,
         checkpoint: Option<ShardCheckpoint>,
         checkpoint_device: Option<Arc<dyn BlockBackend>>,
+        link_key: u64,
         payload_bytes_in_memory: Arc<AtomicU64>,
         max_payload_memory: u64,
         runtime_limits: BufferRuntimeLimits,
@@ -386,12 +395,13 @@ impl BufferShard {
                 &pending_entries,
                 &pending_count,
             )?;
-            Self::erase_left_behind(device.as_ref(), &r.left_behind)?;
+            Self::settle_device(device.as_ref(), ckpt.linked, &r)?;
             tracing::info!(
                 shard = shard_idx,
                 elapsed_us = recover_start.elapsed().as_micros() as u64,
                 pending = pending_entries.len(),
-                never_acknowledged = r.left_behind.len(),
+                rewritten = r.rewrite.len(),
+                incomplete = r.erase.len(),
                 head = ckpt.head_offset,
                 tail = ckpt.tail_offset,
                 "shard recovery (checkpoint-guided)"
@@ -464,6 +474,8 @@ impl BufferShard {
                     head_offset: scan.head_offset,
                     tail_offset: scan.tail_offset,
                     head_seq: scan.max_seq,
+                    newest_entry: scan.newest_entry,
+                    linked_from: checkpoint.as_ref().map_or(0, |checkpoint| checkpoint.linked.seq),
                     log_order,
                     flushed_seqs: scan.flushed_seqs,
                     pending_seqs,
@@ -501,6 +513,8 @@ impl BufferShard {
                 sync_batch_max_bytes: runtime_limits.sync_batch_max_bytes.max(BLOCK_SIZE as usize),
                 cached_payload_order: parking_lot::Mutex::new(VecDeque::with_capacity(1024)),
                 unreadable: parking_lot::Mutex::new(HashMap::new()),
+                link_key,
+                damage: parking_lot::Mutex::new(scan.damage),
                 payload_order_recount_at: AtomicUsize::new(PAYLOAD_ORDER_MIN_LEN),
                 lifecycle: parking_lot::Mutex::new(LifecycleState {
                     cancelled: HashSet::with_capacity(64),
@@ -524,6 +538,7 @@ impl BufferShard {
 
     /// Snapshot current ring state into a checkpoint structure.
     pub(super) fn snapshot_checkpoint(&self) -> ShardCheckpoint {
+        let synced_seq = self.lv2_durability.synced_seq.load(Ordering::Acquire);
         let ring = self.ring.lock();
         let tail_offset = if ring.used_bytes == 0 {
             ring.head_offset
@@ -540,7 +555,20 @@ impl BufferShard {
                 _ => 0,
             },
             head_seq: ring.head_seq,
+            // Only those on their way to the disk are behind it.
+            acknowledged_seq: ring
+                .log_order
+                .iter()
+                .rev()
+                .find(|record| record.seq <= synced_seq)
+                .map_or(0, |record| record.seq),
+            linked: LinkedFrom { key: self.link_key, seq: ring.linked_from },
         }
+    }
+
+    /// Key and `acknowledged` for the [`EntryLink`]s of entries encoded from now on.
+    pub(super) fn link_stamp(&self) -> (u64, u64) {
+        (self.link_key, self.lv2_durability.synced_seq.load(Ordering::Acquire))
     }
 
     /// Write the current checkpoint to disk (no sync — this is a hint).
@@ -927,11 +955,13 @@ impl BufferShard {
                 }
                 if Self::log_space_offset(&ring, slot_count).is_some() {
                     let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+                    let previous = ring.newest_entry;
                     let write_offset = Self::reserve_log_space(&mut ring, seq, slot_count)
                         .expect("ring geometry unchanged while mutex is held");
                     let stage_order = self.next_reservation_order.fetch_add(1, Ordering::Relaxed);
                     let reservation = AppendReservation {
                         seq,
+                        previous,
                         write_offset,
                         stage_order,
                         #[cfg(any(test, feature = "diagnostic-metrics"))]
@@ -1154,6 +1184,7 @@ impl BufferShard {
                 pending: pending.clone(),
                 payload,
                 stored,
+                previous: reservation.previous,
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 staged_at: Instant::now(),
             };

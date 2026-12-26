@@ -485,6 +485,7 @@ fn largest_hint_equals_the_truth_after_every_mutation() {
     let running = AtomicBool::new(true);
     for extent in held.drain(..) {
         allocator.retire_extent(extent).unwrap();
+        allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
         let _ = allocator.reclaim_retired_extents_batch(&[extent], &running);
     }
     check("retire + reclaim");
@@ -1303,6 +1304,7 @@ fn concurrent_exhaustion_and_quarantine_never_double_allocate() {
                                 // Reclaim is the GC gate's job; model both the
                                 // single and the batch entry point.
                                 let running = AtomicBool::new(true);
+                                allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
                                 let reclaimed = if next() % 2 == 0 {
                                     allocator
                                         .reclaim_retired_extent(extent)

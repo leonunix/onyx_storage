@@ -1078,60 +1078,37 @@ fn stale_checkpoint_forward_scan_recovers_large_post_checkpoint_batch() {
     assert_eq!(&**final_entry.payload.as_ref().unwrap(), &*data_final);
 }
 
+/// Both writes are in the log after a crash. Only the newer one is handed out again.
 #[test]
 fn recovery_compacts_superseded_entry_before_requeue() {
-    use std::io::{Seek, SeekFrom, Write};
-
     let tmp = NamedTempFile::new().unwrap();
     let size = 4096 + 4096 + 8 * 8192;
     tmp.as_file().set_len(size).unwrap();
 
-    let old_payload = vec![0x3A; 4096];
-    let old_seq;
-    {
+    let open = || {
         let dev = RawDevice::open_or_create(tmp.path(), size).unwrap();
-        let pool = WriteBufferPool::open(dev).unwrap();
-        old_seq = pool.append("vol", Lba(0), 1, &old_payload, 0).unwrap();
-        assert_eq!(
-            pool.recv_ready_timeout(Duration::from_secs(2)).unwrap(),
-            old_seq
-        );
-    }
-
-    let new_payload = Payload::from(vec![0x4B; 4096]);
-    let new_entry = BufferEntry {
-        seq: old_seq + 1,
-        vol_id: "vol".to_string(),
-        start_lba: Lba(0),
-        lba_count: 1,
-        payload_crc32: crc32fast::hash(&new_payload),
-        flushed: false,
-        vol_created_at: 0,
-        payload: new_payload.clone(),
+        WriteBufferPool::open(dev).unwrap()
     };
-    let new_bytes = new_entry.to_bytes().unwrap();
-
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(tmp.path())
-            .unwrap();
-        let second_entry_offset = 4096 + 4096 + 8192;
-        file.seek(SeekFrom::Start(second_entry_offset)).unwrap();
-        file.write_all(&new_bytes).unwrap();
-        file.flush().unwrap();
+    let new_payload = vec![0x4B; 4096];
+    let seqs = {
+        let pool = open();
+        let write = |payload: &[u8]| pool.append("vol", Lba(0), 1, payload, 0).unwrap();
+        [write(&[0x3A; 4096]), write(&new_payload)]
+    };
+    let log = std::fs::read(tmp.path()).unwrap();
+    for seq in seqs {
+        let in_header = |block: &[u8]| block.windows(8).take(64).any(|at| at == seq.to_le_bytes());
+        assert!(log.chunks(4096).skip(2).any(in_header), "entry {seq} is still there");
     }
 
-    let dev = RawDevice::open_or_create(tmp.path(), size).unwrap();
-    let pool = WriteBufferPool::open(dev).unwrap();
-
+    let pool = open();
     assert_eq!(pool.pending_count(), 1);
     let recovered = pool.recover().unwrap();
     assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].seq, old_seq + 1);
+    assert_eq!(recovered[0].seq, seqs[1]);
     assert_eq!(
         pool.recv_ready_timeout(Duration::from_secs(2)).unwrap(),
-        old_seq + 1
+        seqs[1]
     );
     assert!(matches!(
         pool.try_recv_ready(),

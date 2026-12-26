@@ -6,7 +6,7 @@ use onyx_storage::space::extent::Extent;
 use onyx_storage::types::{Lba, Pba, VolumeId, RESERVED_BLOCKS};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn ensure_blockmap_cf(store: &MetaStore, vol_id: &str) {
     store.create_blockmap_cf(vol_id).unwrap();
@@ -85,6 +85,7 @@ fn retired_extent_is_not_reused_until_reclaimed() {
         "retired PBA must not be reused before GC reclaim"
     );
 
+    alloc.aged_candidates(1, Duration::ZERO, Instant::now());
     assert!(alloc.reclaim_retired_extent(Extent::single(first)).unwrap());
     assert!(alloc.is_free(first));
     assert_eq!(alloc.retired_block_count(), 0);

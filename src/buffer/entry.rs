@@ -169,7 +169,7 @@ impl BufferSuperblock {
 ///  40..48: vol_created_at (u64 LE) — volume generation epoch
 ///  48 .. 48+vol_id_len              : vol_id
 ///  48+vol_id_len .. +payload_len    : payload (lba_count * BLOCK_SIZE raw)
-///  ... zero padding to 4KB alignment
+///  ... zero padding to 4KB alignment, with an [`EntryLink`] at the very end
 ///
 /// Header version 2 entries are used by the buffered fast path. Their entry CRC
 /// covers only header bytes (including vol_id); payload integrity relies on the
@@ -196,6 +196,59 @@ pub struct BufferEntry {
 pub(crate) struct StoredPayload {
     blocks: Payload,
     len: usize,
+}
+
+/// What an entry knows of the ones before it in its shard. Recovery cannot see a missing
+/// entry, but the next one says that it was there, and later ones that it was acknowledged.
+///
+/// The last bytes of the entry, behind everything its own checksum covers. Older versions
+/// have zeros there and do not look at them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EntryLink {
+    /// Seq of the entry before this one. 0 = the shard had none, or it is not known.
+    pub(crate) previous: u64,
+    /// Seq of the last entry that was on the disk, like all before it, when this one was
+    /// written. 0 = none.
+    pub(crate) acknowledged: u64,
+}
+
+pub(crate) const ENTRY_LINK_SIZE: usize = 24;
+const ENTRY_LINK_MAGIC: u32 = 0x4B4E_4C42; // "BLNK"
+
+impl EntryLink {
+    /// `key` is a random number of the shard. It is what tells an entry from user data that
+    /// was made to look like one: recovery comes across the insides of older entries that
+    /// were overwritten in part. The seq is there because of what may be left of those, and
+    /// `offset`, where the entry is in the ring, because a disk may write to another place.
+    fn crc(key: u64, seq: u64, offset: u64, link: &[u8]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&key.to_le_bytes());
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(&offset.to_le_bytes());
+        hasher.update(&link[..ENTRY_LINK_SIZE - 4]);
+        hasher.finalize()
+    }
+
+    /// `slot` is the whole entry `seq`.
+    pub(crate) fn write(self, key: u64, seq: u64, offset: u64, slot: &mut [u8]) {
+        let at = slot.len() - ENTRY_LINK_SIZE;
+        let link = &mut slot[at..];
+        link[0..4].copy_from_slice(&ENTRY_LINK_MAGIC.to_le_bytes());
+        link[4..12].copy_from_slice(&self.previous.to_le_bytes());
+        link[12..20].copy_from_slice(&self.acknowledged.to_le_bytes());
+        let crc = Self::crc(key, seq, offset, link);
+        link[20..24].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    pub(crate) fn read(key: u64, seq: u64, offset: u64, slot: &[u8]) -> Option<Self> {
+        let link = &slot[slot.len().checked_sub(ENTRY_LINK_SIZE)?..];
+        let magic = u32::from_le_bytes(link[0..4].try_into().unwrap());
+        let crc = u32::from_le_bytes(link[20..24].try_into().unwrap());
+        (magic == ENTRY_LINK_MAGIC && crc == Self::crc(key, seq, offset, link)).then(|| Self {
+            previous: u64::from_le_bytes(link[4..12].try_into().unwrap()),
+            acknowledged: u64::from_le_bytes(link[12..20].try_into().unwrap()),
+        })
+    }
 }
 
 impl std::ops::Deref for StoredPayload {
@@ -474,8 +527,11 @@ impl BufferEntry {
         })
     }
 
+    /// A raw entry always has room for its [`EntryLink`]: the header takes a block of its
+    /// own next to a payload of whole ones. Here it has to be counted.
     pub(crate) fn compressed_disk_len(vol_id: &str, stored_len: usize) -> usize {
-        round_up(COMPRESSED_FIXED_SIZE + vol_id.len() + stored_len, BLOCK_SIZE as usize)
+        let len = COMPRESSED_FIXED_SIZE + vol_id.len() + stored_len + ENTRY_LINK_SIZE;
+        round_up(len, BLOCK_SIZE as usize)
     }
 
     /// Fill `buf`, the whole slot of a version 4 entry. An entry that is `flushed`
@@ -806,79 +862,62 @@ impl BufferEntry {
         })
     }
 
-    /// Parse only metadata from the first 4KB header block, without reading
-    /// the payload. Returns `(entry_without_payload, slot_count)`.
-    /// CRC is validated for compact/direct-compact formats (header-only CRC).
-    /// For full-CRC v1 entries, payload CRC is deferred to hydration time.
-    pub fn from_header_block(buf: &[u8]) -> Option<(Self, u32)> {
-        if buf.len() < FIXED_HEADER_SIZE {
-            return None;
-        }
+    /// The seq that a header claims, before anything is checked. `None`: not a header.
+    pub(crate) fn claimed_seq(buf: &[u8]) -> Option<u64> {
+        let magic = u32::from_le_bytes(buf.get(4..8)?.try_into().unwrap());
+        let seq = u64::from_le_bytes(buf.get(8..16)?.try_into().unwrap());
+        (magic == BUFFER_ENTRY_MAGIC).then_some(seq)
+    }
 
-        let total_len = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-        if (total_len as usize) < FIXED_HEADER_SIZE || total_len > MAX_ENTRY_SIZE {
-            return None;
-        }
-
-        let magic = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        if magic != BUFFER_ENTRY_MAGIC {
-            return None;
-        }
-
-        let header_version = buf[31];
-        if header_version != FULL_CRC_HEADER_VERSION
-            && header_version != COMPACT_HEADER_VERSION
-            && header_version != DIRECT_COMPACT_HEADER_VERSION
+    /// An entry whose header is as it was written, whatever became of its payload. It
+    /// comes without the payload, and with its length on the disk. Only for the versions
+    /// that check the payload; the others are valid if their header is.
+    pub(crate) fn from_intact_header(buf: &[u8]) -> Option<(Self, u32)> {
+        let header = buf.get(..FIXED_HEADER_SIZE)?;
+        let total_len = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let seq = Self::claimed_seq(header)?;
+        let version = header[31];
+        let fixed = match version {
+            FULL_CRC_HEADER_VERSION => FIXED_HEADER_SIZE,
+            COMPRESSED_HEADER_VERSION => COMPRESSED_FIXED_SIZE,
+            _ => return None,
+        };
+        let vol_id_len = u16::from_le_bytes(header[28..30].try_into().unwrap()) as usize;
+        let lba_count = u32::from_le_bytes(header[24..28].try_into().unwrap());
+        let payload_crc32 = u32::from_le_bytes(header[32..36].try_into().unwrap());
+        let header_end = fixed + vol_id_len;
+        if total_len > MAX_ENTRY_SIZE
+            || vol_id_len > MAX_VOLUME_ID_BYTES
+            || header_end > (total_len as usize).min(buf.len())
         {
             return None;
         }
-
-        let vol_id_len = u16::from_le_bytes(buf[28..30].try_into().unwrap()) as usize;
-        if vol_id_len > MAX_VOLUME_ID_BYTES {
-            return None;
-        }
-
-        let header_end = FIXED_HEADER_SIZE + vol_id_len;
-        if header_end > buf.len() {
-            return None;
-        }
-
-        // Verify header CRC. For compact formats, CRC covers only header bytes
-        // which fit in the first 4KB block. For full-CRC v1, we can only validate
-        // the header portion — payload CRC is deferred.
-        let stored_crc = u32::from_le_bytes(buf[36..40].try_into().unwrap());
-        if header_version >= COMPACT_HEADER_VERSION {
-            let mut hasher = crc32fast::Hasher::new();
-            hasher.update(&buf[0..36]);
-            hasher.update(&buf[40..header_end]);
-            if stored_crc != hasher.finalize() {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&buf[0..36]);
+        hasher.update(&buf[40..header_end]);
+        if version == FULL_CRC_HEADER_VERSION {
+            // The checksum of the whole is made of those of the header and the payload,
+            // and the header has the latter.
+            let payload_len = u64::from(lba_count) * u64::from(BLOCK_SIZE);
+            if header_end as u64 + payload_len > u64::from(total_len) {
                 return None;
             }
+            hasher.combine(&crc32fast::Hasher::new_with_initial_len(payload_crc32, payload_len));
         }
-        // For FULL_CRC_HEADER_VERSION: CRC covers header + payload.
-        // We can't validate it without the payload, so we skip CRC here and
-        // rely on payload_crc32 validation at hydration time.
-
-        let lba_count = u32::from_le_bytes(buf[24..28].try_into().unwrap());
-        let slot_count = round_up(total_len as usize, BLOCK_SIZE as usize) as u32 / BLOCK_SIZE;
-
-        let vol_id = std::str::from_utf8(&buf[FIXED_HEADER_SIZE..header_end])
-            .ok()?
-            .to_string();
-
-        Some((
-            Self {
-                seq: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
-                vol_id,
-                start_lba: Lba(u64::from_le_bytes(buf[16..24].try_into().unwrap())),
-                lba_count,
-                payload_crc32: u32::from_le_bytes(buf[32..36].try_into().unwrap()),
-                flushed: buf[30] != 0,
-                vol_created_at: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
-                payload: Payload::from(Vec::new()),
-            },
-            slot_count,
-        ))
+        if hasher.finalize() != u32::from_le_bytes(buf[36..40].try_into().unwrap()) {
+            return None;
+        }
+        let entry = Self {
+            seq,
+            vol_id: std::str::from_utf8(&buf[fixed..header_end]).ok()?.to_string(),
+            start_lba: Lba(u64::from_le_bytes(buf[16..24].try_into().unwrap())),
+            lba_count,
+            payload_crc32,
+            flushed: buf[30] != 0,
+            vol_created_at: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
+            payload: Payload::from(Vec::new()),
+        };
+        Some((entry, round_up(total_len as usize, BLOCK_SIZE as usize) as u32))
     }
 }
 
@@ -1016,5 +1055,75 @@ mod tests {
         torn[BLOCK_SIZE as usize..].fill(0);
         assert!(BufferEntry::from_bytes(&torn).is_none());
         assert!(BufferEntry::from_bytes(&slot[..slot.len() - 1]).is_none());
+    }
+
+    fn entry_of(version: u8) -> Vec<u8> {
+        let payload = blocks(4, if version == COMPRESSED_HEADER_VERSION { 3000 } else { 0 });
+        if version == COMPRESSED_HEADER_VERSION {
+            return compressed_entry("volume", &payload).unwrap();
+        }
+        let crc = crc32fast::hash(&payload);
+        BufferEntry::encode(9, "volume", Lba(5), 4, crc, false, 3, &payload).unwrap()
+    }
+
+    #[test]
+    fn a_header_is_known_to_be_intact_without_the_payload() {
+        for version in [FULL_CRC_HEADER_VERSION, COMPRESSED_HEADER_VERSION] {
+            let whole = entry_of(version);
+            assert_eq!(whole[31], version);
+            let entry = BufferEntry::from_bytes(&whole).unwrap();
+
+            let mut damaged = whole.clone();
+            damaged[BLOCK_SIZE as usize..].fill(0);
+            assert!(BufferEntry::from_bytes(&damaged).is_none());
+            let (header, len) = BufferEntry::from_intact_header(&damaged).unwrap();
+            assert_eq!(len as usize, whole.len());
+            assert_eq!(
+                (header.seq, header.vol_id, header.start_lba, header.lba_count),
+                (entry.seq, entry.vol_id, entry.start_lba, entry.lba_count)
+            );
+            assert_eq!(
+                (header.payload_crc32, header.vol_created_at, header.payload.len()),
+                (entry.payload_crc32, entry.vol_created_at, 0)
+            );
+
+            for at in 0..FIXED_HEADER_SIZE + 4 {
+                let mut damaged = damaged.clone();
+                damaged[at] ^= 0x10;
+                assert!(BufferEntry::from_intact_header(&damaged).is_none(), "byte {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_does_not_touch_its_entry_and_belongs_to_no_other() {
+        let link = EntryLink { previous: 7, acknowledged: 4 };
+        for version in [FULL_CRC_HEADER_VERSION, COMPRESSED_HEADER_VERSION] {
+            let mut slot = entry_of(version);
+            let payload = BufferEntry::from_bytes(&slot).unwrap().payload.to_vec();
+            assert_eq!(EntryLink::read(1, 9, 8192, &slot), None);
+            link.write(1, 9, 8192, &mut slot);
+            assert_eq!(BufferEntry::from_bytes(&slot).unwrap().payload.to_vec(), payload);
+            assert_eq!(EntryLink::read(1, 9, 8192, &slot), Some(link));
+            assert_eq!(EntryLink::read(1, 10, 8192, &slot), None);
+            assert_eq!(EntryLink::read(2, 9, 8192, &slot), None, "another log's");
+            assert_eq!(EntryLink::read(1, 9, 4096, &slot), None, "written to another place");
+            let at = slot.len() - 10;
+            slot[at] ^= 1;
+            assert_eq!(EntryLink::read(1, 9, 8192, &slot), None);
+        }
+    }
+
+    #[test]
+    fn every_entry_has_room_for_its_link() {
+        for vol_id_len in [1, 7, MAX_VOLUME_ID_BYTES] {
+            for stored in 1..3 * BLOCK_SIZE as usize {
+                let used = COMPRESSED_FIXED_SIZE + vol_id_len + stored;
+                let disk_len = BufferEntry::compressed_disk_len(&"v".repeat(vol_id_len), stored);
+                assert!(disk_len - used >= ENTRY_LINK_SIZE);
+            }
+            let raw = BufferEntry::raw_size_for(&"v".repeat(vol_id_len), BLOCK_SIZE as usize);
+            assert!(round_up(raw, BLOCK_SIZE as usize) - raw >= ENTRY_LINK_SIZE);
+        }
     }
 }

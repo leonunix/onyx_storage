@@ -3,7 +3,54 @@ use std::sync::Arc;
 
 use crate::affinity::{self, ThreadRole};
 use crate::buffer::pool::WriteBufferPool;
+use crate::error::OnyxResult;
+use crate::io::engine::IoEngine;
 use crate::meta::store::{DurableCheckpointOutcome, MetaStore};
+
+/// Let the next checkpoint release the log up to the frontier of the applied writes, and
+/// return that.
+///
+/// Until then the log holds the only copy of these writes that is known to survive a power
+/// loss: a disk with a volatile cache reports an LV3 write as done before it is on the
+/// medium. So LV3 is flushed first. Writes above the frontier may be in the same
+/// checkpoint without being flushed; the log still has those, and its replay writes them
+/// to LV3 again.
+///
+/// metadb flushes LV3 once more before it makes a group durable
+/// ([`flush_lv3_before_metadb`]). Here a failure costs nothing: the log keeps the writes.
+pub(super) fn cover_applied_writes(
+    meta: &MetaStore,
+    io_engine: &IoEngine,
+    pool: &WriteBufferPool,
+) -> OnyxResult<u64> {
+    const LOG_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let applied_frontier = pool.frontier_for_manifest(LOG_WRITE_TIMEOUT)?;
+    io_engine.sync()?;
+    meta.set_buffer_applied_watermark(applied_frontier);
+    Ok(applied_frontier)
+}
+
+/// From now on, no metadb sync gets durable before the data that its mappings point at. The
+/// log repeats a write after a crash, together with its data, but not what the dedup scanner
+/// does: an address that it moved to another block would point at nothing.
+///
+/// metadb does not go on after an error. So this waits for as long as it takes the pool to
+/// drop a dead disk.
+pub(super) fn flush_lv3_before_metadb(meta: &MetaStore, io_engine: &Arc<IoEngine>) {
+    let io_engine = io_engine.clone();
+    meta.flush_data_before_sync(move || {
+        let started = std::time::Instant::now();
+        loop {
+            match io_engine.sync() {
+                Err(error) if started.elapsed() < DurabilityWatermarkHandle::FLUSH_FENCE_AFTER => {
+                    tracing::warn!(%error, "LV3 cannot be flushed; the metadb sync waits for it");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                result => return result,
+            }
+        }
+    });
+}
 
 /// Handle for the durability-watermark background thread.
 ///
@@ -33,6 +80,7 @@ impl DurabilityWatermarkHandle {
     /// between ticks.
     pub(super) fn start(
         meta: Arc<MetaStore>,
+        io_engine: Arc<IoEngine>,
         buffer_pool: Arc<WriteBufferPool>,
         durable_seq: Arc<AtomicU64>,
         checkpoint_interval: std::time::Duration,
@@ -56,6 +104,8 @@ impl DurabilityWatermarkHandle {
                 let mut consecutive_failures = 0u32;
                 // Log space was released and the log's checkpoint does not say so yet.
                 let mut release_unrecorded = false;
+                // LV3 or the log cannot be flushed: since when, and when it was last tried.
+                let mut flush_failing: Option<(std::time::Instant, std::time::Instant)> = None;
                 while !stop_clone.load(Ordering::Relaxed) {
                     std::thread::sleep(TICK_INTERVAL);
 
@@ -191,10 +241,16 @@ impl DurabilityWatermarkHandle {
                         continue;
                     }
                     last_checkpoint = std::time::Instant::now();
-                    if !Self::checkpoint_needed(captured, last_checkpoint_request_seq) {
+                    let log_moved = Self::checkpoint_needed(captured, last_checkpoint_request_seq);
+                    if !meta.take_checkpoint_wanted() && !log_moved {
                         continue;
                     }
                     if pending_checkpoint.is_some() {
+                        continue;
+                    }
+                    if flush_failing.is_some_and(|(since, tried)| {
+                        tried.elapsed() < Self::flush_retry_interval(tried - since)
+                    }) {
                         continue;
                     }
                     let trigger = if early_trigger {
@@ -203,10 +259,41 @@ impl DurabilityWatermarkHandle {
                         "ring_fill"
                     } else if space_trigger {
                         "ring_space"
-                    } else {
+                    } else if log_moved {
                         "interval"
+                    } else {
+                        "reclaim"
                     };
-                    meta.set_buffer_applied_watermark(captured);
+                    let covered = cover_applied_writes(&meta, &io_engine, &buffer_pool_thread);
+                    let captured = match covered {
+                        Ok(frontier) => frontier,
+                        Err(e) => {
+                            // One lost disk of a RAID LD ends here as well. The pool takes it
+                            // out of use, and a later flush covers the disks that are left.
+                            let now = std::time::Instant::now();
+                            let since = flush_failing.map_or(now, |(since, _)| since);
+                            flush_failing = Some((since, now));
+                            tracing::error!(
+                                applied_frontier = captured,
+                                error = %e,
+                                "could not flush what was applied; the log keeps it and this is \
+                                 tried again"
+                            );
+                            if since.elapsed() >= Self::FLUSH_FENCE_AFTER {
+                                buffer_pool_thread.fence_meta(format!(
+                                    "LV3 or the log could not be flushed for {} s (last: {e})",
+                                    since.elapsed().as_secs()
+                                ));
+                            }
+                            continue;
+                        }
+                    };
+                    if let Some((since, _)) = flush_failing.take() {
+                        tracing::warn!(
+                            failing_for_s = since.elapsed().as_secs(),
+                            "what was applied can be flushed again"
+                        );
+                    }
                     match meta.try_request_durable_checkpoint_token() {
                         Ok(Some(token)) => {
                             last_checkpoint_request_seq = captured;
@@ -237,9 +324,8 @@ impl DurabilityWatermarkHandle {
                 }
                 // Final checkpoint at shutdown so any committed-but-not-yet-
                 // durable seqs get folded into manifest pages before exit.
-                let requested_frontier = buffer_pool_thread.applied_frontier();
-                meta.set_buffer_applied_watermark(requested_frontier);
-                match meta.sync_durable() {
+                let covered = cover_applied_writes(&meta, &io_engine, &buffer_pool_thread);
+                match covered.and_then(|_| meta.sync_durable()) {
                     Ok(buffer_seq) => {
                         durable_seq.fetch_max(buffer_seq, Ordering::Release);
                         if let Err(e) = buffer_pool_thread.release_below(buffer_seq) {
@@ -252,7 +338,6 @@ impl DurabilityWatermarkHandle {
                     }
                     Err(e) => {
                         tracing::error!(
-                            requested_frontier,
                             error = %e,
                             "durability watermark final checkpoint failed at shutdown; ring retained"
                         );
@@ -270,6 +355,18 @@ impl DurabilityWatermarkHandle {
     /// pool is fenced. Fatal failures (capacity exhausted / persistence
     /// subsystem failed) fence on the first occurrence regardless.
     const FENCE_FAILURE_THRESHOLD: u32 = 3;
+
+    /// The pool needs a few seconds to take a dead disk out of use. After this long the log
+    /// can only fill up.
+    const FLUSH_FENCE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn flush_retry_interval(failing_for: std::time::Duration) -> std::time::Duration {
+        if failing_for < Self::FLUSH_FENCE_AFTER {
+            std::time::Duration::from_secs(1)
+        } else {
+            Self::FLUSH_FENCE_AFTER
+        }
+    }
 
     fn checkpoint_needed(captured: u64, last_checkpoint_request_seq: u64) -> bool {
         captured > last_checkpoint_request_seq
@@ -350,24 +447,33 @@ mod tests {
         assert!(DurabilityWatermarkHandle::should_fence(4, false));
     }
 
-    /// End-to-end: a real MetaStore + WriteBufferPool + durability thread. Arm
-    /// the checkpoint failpoint so the next checkpoint reports a fatal
-    /// `CapacityExhausted`; the durability thread must observe it, fence the
-    /// pool, and make `append` fail fast — while reads and reopen stay fine.
-    #[test]
-    fn durability_thread_fences_pool_on_fatal_checkpoint() {
-        use crate::buffer::pool::WriteBufferPool;
-        use crate::config::MetaConfig;
-        use crate::error::OnyxError;
-        use crate::io::device::RawDevice;
-        use crate::meta::store::MetaStore;
-        use crate::types::Lba;
-        use std::sync::Arc;
-        use std::time::{Duration, Instant};
+    use crate::buffer::pool::WriteBufferPool;
+    use crate::config::MetaConfig;
+    use crate::error::OnyxError;
+    use crate::io::block_backend::VolatileCacheBackend;
+    use crate::io::device::RawDevice;
+    use crate::io::engine::IoEngine;
+    use crate::meta::store::MetaStore;
+    use crate::metrics::EngineMetrics;
+    use crate::types::{Lba, Pba};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-        let meta_dir = tempfile::tempdir().unwrap();
-        let meta = Arc::new(
-            MetaStore::open(&MetaConfig {
+    /// A real metadata store and log, with LV3 on a disk that has a volatile cache.
+    struct Rig {
+        meta: Arc<MetaStore>,
+        pool: Arc<WriteBufferPool>,
+        lv3: Arc<VolatileCacheBackend>,
+        io: Arc<IoEngine>,
+        _meta_dir: tempfile::TempDir,
+        _log: tempfile::NamedTempFile,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let meta_dir = tempfile::tempdir().unwrap();
+            let meta = MetaStore::open(&MetaConfig {
                 path: Some(meta_dir.path().to_path_buf()),
                 block_cache_mb: 16,
                 checkpoint_interval_ms: 20,
@@ -375,16 +481,12 @@ mod tests {
                 dedup_l1_cache_entries: 4096,
                 ..MetaConfig::default()
             })
-            .unwrap(),
-        );
-
-        let size = 4096 + 1024 * 4096;
-        let buf = tempfile::NamedTempFile::new().unwrap();
-        buf.as_file().set_len(size).unwrap();
-        let dev = RawDevice::open_or_create(buf.path(), size).unwrap();
-        let pool = Arc::new(
-            WriteBufferPool::open_with_options_full(
-                dev,
+            .unwrap();
+            let size = 4096 + 1024 * 4096;
+            let log = tempfile::NamedTempFile::new().unwrap();
+            log.as_file().set_len(size).unwrap();
+            let pool = WriteBufferPool::open_with_options_full(
+                RawDevice::open_or_create(log.path(), size).unwrap(),
                 Duration::from_millis(1),
                 1,
                 256,
@@ -392,31 +494,161 @@ mod tests {
                 0,
                 None,
             )
-            .unwrap(),
-        );
+            .unwrap();
+            let lv3 = Arc::new(VolatileCacheBackend::new(4 << 20));
+            let metrics = Arc::new(EngineMetrics::default());
+            Self {
+                meta: Arc::new(meta),
+                pool: Arc::new(pool),
+                io: Arc::new(IoEngine::new_chunklet(lv3.clone(), false, metrics)),
+                lv3,
+                _meta_dir: meta_dir,
+                _log: log,
+            }
+        }
+
+        fn start(&self) -> DurabilityWatermarkHandle {
+            DurabilityWatermarkHandle::start(
+                self.meta.clone(),
+                self.io.clone(),
+                self.pool.clone(),
+                self.pool.durable_seq_handle(),
+                Duration::from_millis(20),
+                0,
+                0,
+            )
+        }
+
+        /// One write that went all the way: in the log, on LV3, applied.
+        fn write_through(&self, block: u64, fill: u8) -> u64 {
+            let data = [fill; 4096];
+            let seq = self.pool.append("vol", Lba(block), 1, &data, 0).unwrap();
+            self.io.write_block(Pba(block), &data).unwrap();
+            self.pool.mark_applied(seq, Lba(block), 1).unwrap();
+            seq
+        }
+
+        fn survives_power_loss(&self, block: u64, fill: u8) -> bool {
+            let offset = (self.io.device_size() / 4096 - self.io.total_blocks() + block) * 4096;
+            self.lv3.on_medium(offset, 4096) == [fill; 4096]
+        }
+
+        fn released(&self) -> u64 {
+            self.pool.durable_seq_handle().load(Ordering::Acquire)
+        }
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn log_space_is_released_only_for_writes_lv3_has_on_the_medium() {
+        let rig = Rig::new();
+        let _watermark = rig.start();
+        for round in 1..=20u8 {
+            let seq = rig.write_through(u64::from(round), round);
+            wait_until("the log was never released", || rig.released() >= seq);
+            assert!(rig.survives_power_loss(u64::from(round), round), "{round}");
+        }
+        assert!(!rig.pool.is_meta_fenced());
+    }
+
+    #[test]
+    fn a_failed_lv3_flush_keeps_the_log_until_one_works() {
+        let rig = Rig::new();
+        rig.lv3.fail_flush(true);
+        let _watermark = rig.start();
+        let seq = rig.write_through(1, 7);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(rig.released(), 0);
+        assert_eq!(rig.meta.durable_buffer_applied_watermark(), 0);
+        assert!(!rig.pool.physical_is_empty());
+        assert!(!rig.pool.is_meta_fenced(), "a pool drops a dead disk by itself");
+
+        rig.lv3.fail_flush(false);
+        wait_until("the flush was not tried again", || rig.released() >= seq);
+        assert!(rig.survives_power_loss(1, 7));
+    }
+
+    /// Whatever makes metadb sync: what it says about LV3 is true after a power loss.
+    #[test]
+    fn a_metadb_sync_flushes_lv3_first_and_waits_until_that_works() {
+        let rig = Rig::new();
+        super::flush_lv3_before_metadb(&rig.meta, &rig.io);
+        rig.io.write_block(Pba(1), &[7; 4096]).unwrap();
+        assert!(!rig.survives_power_loss(1, 7));
+        rig.lv3.fail_flush(true);
+        let syncs = {
+            let meta = rig.meta.clone();
+            std::thread::spawn(move || meta.sync_durable())
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!syncs.is_finished());
+        rig.lv3.fail_flush(false);
+        syncs.join().unwrap().unwrap();
+        assert!(rig.survives_power_loss(1, 7));
+    }
+
+    /// What waits for it may be in no log, whose frontier then does not move.
+    #[test]
+    fn an_idle_engine_makes_durable_what_somebody_waits_for() {
+        let rig = Rig::new();
+        let _watermark = rig.start();
+        // One is made for the seqs that opening the log has left out.
+        std::thread::sleep(Duration::from_millis(300));
+        let applied = Instant::now();
+        let is_durable = || rig.meta.durable_until().is_some_and(|until| until >= applied);
+        assert!(!is_durable());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!is_durable(), "a checkpoint that nobody needs");
+        rig.meta.want_checkpoint();
+        wait_until("no checkpoint was made", is_durable);
+        assert!(!rig.meta.take_checkpoint_wanted());
+    }
+
+    #[test]
+    fn a_failed_lv3_flush_at_shutdown_keeps_the_log() {
+        let rig = Rig::new();
+        rig.lv3.fail_flush(true);
+        let mut watermark = rig.start();
+        rig.write_through(1, 7);
+        watermark.stop();
+        assert_eq!(rig.released(), 0);
+        assert_eq!(rig.meta.durable_buffer_applied_watermark(), 0);
+        assert!(!rig.pool.physical_is_empty());
+    }
+
+    #[test]
+    fn lv3_flush_is_retried_every_second_until_the_fence_then_rarely() {
+        let interval = DurabilityWatermarkHandle::flush_retry_interval;
+        assert_eq!(interval(Duration::ZERO), Duration::from_secs(1));
+        assert_eq!(interval(Duration::from_secs(59)), Duration::from_secs(1));
+        assert_eq!(interval(Duration::from_secs(60)), Duration::from_secs(60));
+    }
+
+    /// End-to-end: a real MetaStore + WriteBufferPool + durability thread. Arm
+    /// the checkpoint failpoint so the next checkpoint reports a fatal
+    /// `CapacityExhausted`; the durability thread must observe it, fence the
+    /// pool, and make `append` fail fast — while reads and reopen stay fine.
+    #[test]
+    fn durability_thread_fences_pool_on_fatal_checkpoint() {
+        let rig = Rig::new();
+        let pool = &rig.pool;
 
         // Arm the per-instance failpoint and complete one buffer entry so the
         // contiguous applied frontier makes the watermark thread request a
         // checkpoint.
-        meta.arm_checkpoint_capacity_fail();
+        rig.meta.arm_checkpoint_capacity_fail();
         let seq = pool.append("vol", Lba(0), 1, &[0u8; 4096], 0).unwrap();
         pool.mark_applied(seq, Lba(0), 1).unwrap();
 
-        let _watermark = DurabilityWatermarkHandle::start(
-            meta.clone(),
-            pool.clone(),
-            pool.durable_seq_handle(),
-            Duration::from_millis(20),
-            0,
-            0,
-        );
-
-        // Wait for the fence to trip (should be well under a second).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !pool.is_meta_fenced() {
-            assert!(Instant::now() < deadline, "pool was never fenced");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let _watermark = rig.start();
+        wait_until("pool was never fenced", || pool.is_meta_fenced());
 
         // The fence reason carries the fatal error; new appends fail fast.
         assert!(pool

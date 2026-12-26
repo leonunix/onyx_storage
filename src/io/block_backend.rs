@@ -451,6 +451,18 @@ pub trait BlockBackend: Send + Sync {
         Ok(())
     }
 
+    /// How many copies of the data [`BlockBackend::read_copy`] can read one by one.
+    fn copies(&self) -> usize {
+        1
+    }
+
+    /// [`BlockBackend::read_at`] from the given copy: a mirror does not know which of its
+    /// copies is right, the checksums of what is stored there may. What is on a disk that is
+    /// not there comes from another copy. A disk that cannot read a block is an error.
+    fn read_copy(&self, _copy: usize, buf: &mut [u8], offset: u64) -> OnyxResult<()> {
+        self.read_at(buf, offset)
+    }
+
     /// Write several independent `(offset, buf)` pairs. The default loops
     /// `write_at`; a chunklet backend overrides this to fan the batch across
     /// PDs in one submit. Durability still requires a following `flush`.
@@ -464,6 +476,12 @@ pub trait BlockBackend: Send + Sync {
     /// Make every prior `write_at` / `write_many_at` crash-durable. This is
     /// the persistence barrier LV2's ack-after-durable gate waits on.
     fn flush(&self) -> OnyxResult<()>;
+
+    /// A flush has failed in a way that no later one makes good: what had been written
+    /// before it may be lost. A RAID LD never is, it goes on with other disks.
+    fn flush_is_broken(&self) -> bool {
+        false
+    }
 
     /// Tell the disks that nobody needs `ranges` (offset and length) any more, whole stripes
     /// that the caller leaves alone meanwhile. They read as zeros after `true`; `false` means
@@ -531,6 +549,10 @@ impl BlockBackend for RawDevice {
 
     fn flush(&self) -> OnyxResult<()> {
         self.sync()
+    }
+
+    fn flush_is_broken(&self) -> bool {
+        self.sync_failed()
     }
 
     fn size(&self) -> u64 {
@@ -659,6 +681,15 @@ impl BlockBackend for BackendSlice {
         self.inner.read_many_at(&mut abs_ops)
     }
 
+    fn copies(&self) -> usize {
+        self.inner.copies()
+    }
+
+    fn read_copy(&self, copy: usize, buf: &mut [u8], offset: u64) -> OnyxResult<()> {
+        let abs = self.translate(offset, buf.len())?;
+        self.inner.read_copy(copy, buf, abs)
+    }
+
     fn write_many_at(&self, ops: &[(u64, &[u8])]) -> OnyxResult<()> {
         let mut abs_ops: Vec<(u64, &[u8])> = Vec::with_capacity(ops.len());
         for (offset, buf) in ops {
@@ -670,6 +701,10 @@ impl BlockBackend for BackendSlice {
 
     fn flush(&self) -> OnyxResult<()> {
         self.inner.flush()
+    }
+
+    fn flush_is_broken(&self) -> bool {
+        self.inner.flush_is_broken()
     }
 
     fn size(&self) -> u64 {
@@ -1008,6 +1043,14 @@ impl BlockBackend for ChunkletBackend {
     fn read_many_at(&self, ops: &mut [(u64, &mut [u8])]) -> OnyxResult<()> {
         // Signature matches chunklet's `LogicalDisk::read_many_at` exactly.
         self.with_stale_retry("read_many_at", |ld| ld.read_many_at(ops))
+    }
+
+    fn copies(&self) -> usize {
+        self.ld.load().copies()
+    }
+
+    fn read_copy(&self, copy: usize, buf: &mut [u8], offset: u64) -> OnyxResult<()> {
+        self.with_stale_retry("read_copy", |ld| ld.read_copy(copy, offset, buf))
     }
 
     fn write_many_at(&self, ops: &[(u64, &[u8])]) -> OnyxResult<()> {
@@ -1705,5 +1748,64 @@ impl BlockBackend for UnreadableRangeBackend {
 
     fn direct_io(&self) -> bool {
         self.inner.is_direct_io()
+    }
+}
+
+/// A disk with a volatile write cache: only a flush puts writes on the medium. Reads see
+/// the cache, as on a real one.
+#[cfg(test)]
+pub(crate) struct VolatileCacheBackend {
+    cached: std::sync::Mutex<Vec<u8>>,
+    medium: std::sync::Mutex<Vec<u8>>,
+    fail_flush: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl VolatileCacheBackend {
+    pub(crate) fn new(size: usize) -> Self {
+        Self {
+            cached: std::sync::Mutex::new(vec![0; size]),
+            medium: std::sync::Mutex::new(vec![0; size]),
+            fail_flush: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn fail_flush(&self, fail: bool) {
+        self.fail_flush.store(fail, Ordering::SeqCst);
+    }
+
+    /// What a power loss would leave at `offset`.
+    pub(crate) fn on_medium(&self, offset: u64, len: usize) -> Vec<u8> {
+        self.medium.lock().unwrap()[offset as usize..][..len].to_vec()
+    }
+}
+
+#[cfg(test)]
+impl BlockBackend for VolatileCacheBackend {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> OnyxResult<()> {
+        buf.copy_from_slice(&self.cached.lock().unwrap()[offset as usize..][..buf.len()]);
+        Ok(())
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> OnyxResult<()> {
+        self.cached.lock().unwrap()[offset as usize..][..buf.len()].copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn flush(&self) -> OnyxResult<()> {
+        if self.fail_flush.load(Ordering::SeqCst) {
+            return Err(OnyxError::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+        }
+        let cached = self.cached.lock().unwrap();
+        self.medium.lock().unwrap().copy_from_slice(&cached);
+        Ok(())
+    }
+
+    fn size(&self) -> u64 {
+        self.cached.lock().unwrap().len() as u64
+    }
+
+    fn direct_io(&self) -> bool {
+        false
     }
 }

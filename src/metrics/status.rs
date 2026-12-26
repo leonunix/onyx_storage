@@ -533,16 +533,31 @@ impl EngineStatusSnapshot {
         if let Some(panics) = &self.panicked_threads {
             let _ = writeln!(out, "THREADS_PANICKED: {panics} (restart required)");
         }
-        let unreadable: usize = self
-            .buffer_shards
-            .iter()
-            .map(|shard| shard.unreadable_entries)
-            .sum();
+        let in_shards = |count: fn(&BufferShardSnapshot) -> usize| -> usize {
+            self.buffer_shards.iter().map(count).sum()
+        };
+        let lost = in_shards(|shard| shard.lost_entries);
+        if lost > 0 {
+            let _ = writeln!(
+                out,
+                "LV2_WRITES_LOST: at least {lost} acknowledged writes were damaged in every copy of \
+                 LV2 when the engine started; their blocks have older data (see the log)"
+            );
+        }
+        let restored = in_shards(|shard| shard.restored_entries);
+        if restored > 0 {
+            let _ = writeln!(
+                out,
+                "LV2_COPY_DAMAGED: {restored} acknowledged writes were damaged in one copy of LV2 \
+                 and came from another; one of its disks returns wrong data (see the log)"
+            );
+        }
+        let unreadable = in_shards(|shard| shard.unreadable_entries);
         if unreadable > 0 {
             let _ = writeln!(
                 out,
                 "LV2_UNREADABLE: {unreadable} acknowledged writes cannot be read back from LV2 \
-                 (see the log for their volumes and addresses)"
+                 (`log-unreadable` lists them; `log-unreadable drop` gives them up)"
             );
         }
         let _ = writeln!(out, "uptime_secs: {}", self.metrics.uptime_secs);

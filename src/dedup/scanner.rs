@@ -640,15 +640,16 @@ impl DedupScanner {
                             // because the dedup_index lookup + this
                             // tx.commit can take >100 us during which a
                             // newer commit may land.
-                            let decremented =
-                                meta.atomic_dedup_hit(vol_id, *lba, &new_bv, &hash, observed_seq)?;
-                            if let Some(cleanup) = decremented {
-                                BufferFlusher::cleanup_dead_pba_post_commit(
-                                    pba_lifecycle,
-                                    cleanup,
-                                    "dedup_scanner_cleanup",
-                                );
-                            }
+                            Self::remap(
+                                meta,
+                                pba_lifecycle,
+                                vol_id,
+                                *lba,
+                                (&current, observed_seq),
+                                &new_bv,
+                                &hash,
+                                "dedup_scanner_cleanup",
+                            )?;
                             stats.hits += 1;
                         }
                         _ => {
@@ -689,6 +690,34 @@ impl DedupScanner {
         }
 
         Ok(stats)
+    }
+
+    /// Points `lba`, which is mapped to `current`, at `target` with the same content,
+    /// unless its seq has changed. The caller has a hazard pin on both.
+    ///
+    /// The write log does not have this. After a crash the address is back at `current`
+    /// until this is durable, so the space of `current` must not be used again before
+    /// that, even if it had been retired long ago (its last reference may be this one).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn remap(
+        meta: &MetaStore,
+        pba_lifecycle: &PbaLifecycle,
+        vol_id: &VolumeId,
+        lba: Lba,
+        (current, seq): (&BlockmapValue, u64),
+        target: &BlockmapValue,
+        hash: &ContentHash,
+        caller: &'static str,
+    ) -> OnyxResult<()> {
+        let emptied = meta.atomic_dedup_hit(vol_id, lba, target, hash, seq);
+        let blocks = current.physical_blocks(BLOCK_SIZE);
+        if blocks > 0 {
+            pba_lifecycle.allocator().restamp_retired(Extent::new(current.pba, blocks));
+        }
+        if let Some(cleanup) = emptied? {
+            BufferFlusher::cleanup_dead_pba_post_commit(pba_lifecycle, cleanup, caller);
+        }
+        Ok(())
     }
 
     /// Cold-tail warming pass: walk a chunk of live blockmap entries
@@ -1020,15 +1049,16 @@ impl DedupScanner {
                         flags: 0,
                         ..existing_bv
                     };
-                    let decremented =
-                        meta.atomic_dedup_hit(vol_id, *lba, &new_bv, &hash, observed_seq)?;
-                    if let Some(cleanup) = decremented {
-                        BufferFlusher::cleanup_dead_pba_post_commit(
-                            pba_lifecycle,
-                            cleanup,
-                            "dedup_cold_tail_cleanup",
-                        );
-                    }
+                    Self::remap(
+                        meta,
+                        pba_lifecycle,
+                        vol_id,
+                        *lba,
+                        (&current, observed_seq),
+                        &new_bv,
+                        &hash,
+                        "dedup_cold_tail_cleanup",
+                    )?;
                     Ok(1) // remapped
                 });
 

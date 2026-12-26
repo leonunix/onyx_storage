@@ -45,6 +45,12 @@ pub struct BufferShardSnapshot {
     pub volatile_payloads: usize,
     /// Acknowledged writes that cannot be read back from LV2 at present.
     pub unreadable_entries: usize,
+    /// Acknowledged writes that recovery did not find in any copy of LV2.
+    #[serde(default)]
+    pub lost_entries: usize,
+    /// Acknowledged writes that recovery had to take from another copy of LV2.
+    #[serde(default)]
+    pub restored_entries: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

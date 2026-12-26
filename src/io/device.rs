@@ -2,6 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{OnyxError, OnyxResult};
 use crate::io::aligned::AlignedBuf;
@@ -14,6 +15,9 @@ pub struct RawDevice {
     base_offset: u64,
     path: PathBuf,
     direct_io: bool,
+    /// A flush failed. The kernel says so once and drops what it could not write; the next
+    /// flush would succeed and prove nothing.
+    flush_failed: AtomicBool,
 }
 
 impl RawDevice {
@@ -41,6 +45,7 @@ impl RawDevice {
             base_offset: 0,
             path: path.to_path_buf(),
             direct_io,
+            flush_failed: AtomicBool::new(false),
         })
     }
 
@@ -66,6 +71,7 @@ impl RawDevice {
             base_offset: 0,
             path: path.to_path_buf(),
             direct_io,
+            flush_failed: AtomicBool::new(false),
         })
     }
 
@@ -290,10 +296,22 @@ impl RawDevice {
         (ptr as usize) % BLOCK_SIZE as usize == 0
     }
 
+    /// Whether [`Self::sync`] has failed, and with that will fail for ever.
+    pub fn sync_failed(&self) -> bool {
+        self.flush_failed.load(Ordering::Acquire)
+    }
+
     pub fn sync(&self) -> OnyxResult<()> {
-        self.file.sync_all().map_err(|e| OnyxError::Device {
+        let error = |reason| OnyxError::Device {
             path: self.path.clone(),
-            reason: format!("sync: {}", e),
+            reason,
+        };
+        if self.sync_failed() {
+            return Err(error("sync: an earlier one failed".into()));
+        }
+        self.file.sync_all().map_err(|e| {
+            self.flush_failed.store(true, Ordering::Release);
+            error(format!("sync: {}", e))
         })
     }
 
@@ -327,6 +345,7 @@ impl RawDevice {
             base_offset: self.base_offset + base_offset,
             path: self.path.clone(),
             direct_io: self.direct_io,
+            flush_failed: AtomicBool::new(false),
         })
     }
 

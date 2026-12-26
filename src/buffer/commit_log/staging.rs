@@ -429,6 +429,7 @@ mod tests {
                 pending,
                 payload,
                 stored: None,
+                previous: 0,
                 staged_at: Instant::now(),
             },
             permit,

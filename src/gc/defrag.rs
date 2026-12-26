@@ -1313,6 +1313,7 @@ mod tests {
         let reserve_before = a.contiguity_stats().stripe_reserve_blocks;
 
         // Reclaim the retired remainder — nothing was rewritten, no LBA moved.
+        a.aged_candidates(usize::MAX, std::time::Duration::ZERO, std::time::Instant::now());
         a.reclaim_retired_extent(Extent::new(Pba(win + 4), 2)).unwrap();
         let c = st.maintain(&a, &cfg(), 50, &m);
         assert!(

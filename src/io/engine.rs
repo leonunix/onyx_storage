@@ -1904,25 +1904,9 @@ impl IoEngine {
         self.device.size() / self.block_size as u64 - self.pba_offset
     }
 
+    /// Make every write that has completed survive a power loss.
     pub fn sync(&self) -> OnyxResult<()> {
-        match &self.backend {
-            IoBackend::Syscall => self.device.flush(),
-            IoBackend::Uring(session) => {
-                let (fd, _base) = self.uring_fd_base()?;
-                let op = UringOp::FsyncData { fd };
-                let results = unsafe { session.submit_batch(std::slice::from_ref(&op))? };
-                if let Some(errno) = results[0].errno() {
-                    return Err(OnyxError::Device {
-                        path: PathBuf::from(self.device.label()),
-                        reason: format!(
-                            "io_uring fdatasync failed: errno={errno} ({})",
-                            std::io::Error::from_raw_os_error(errno)
-                        ),
-                    });
-                }
-                Ok(())
-            }
-        }
+        self.device.flush()
     }
 }
 

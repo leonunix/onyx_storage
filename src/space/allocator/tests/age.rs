@@ -226,46 +226,96 @@ fn young_block_not_emitted_before_grace() {
     assert_eq!(deferred, 1);
 }
 
-/// Idempotent re-retire does not refresh the original age (no re-aging).
+/// A block that is retired again was in use in between: a dedup hit found it before it
+/// was reclaimed. What emptied it the first time does not count any more.
 #[test]
-fn reretire_does_not_refresh_age() {
+fn a_block_retired_again_starts_anew() {
     let a = new_alloc(64);
     let n = alloc_first(&a, 1);
     let t0 = Instant::now();
     assert_eq!(a.retire_extent_at(Extent::single(Pba(n)), t0).unwrap(), 1);
-    // Re-retire much later → newly==0, and the age must STILL be t0.
-    assert_eq!(
-        a.retire_extent_at(Extent::single(Pba(n)), t0 + secs(8))
-            .unwrap(),
-        0,
-        "already-retired → no new blocks"
-    );
-    assert_eq!(a.retired_block_count(), 1);
-    // At t0+11s it is eligible (age 11≥10). If the re-retire had refreshed to
-    // t0+8s it would still be young (age 3<10) and NOT emitted.
-    let (cands, _) = a.aged_candidates(64, GRACE, t0 + secs(11));
-    assert_eq!(cands, vec![Extent::new(Pba(n), 1)]);
+    // Once while it is young, once when it has been handed out as a candidate already.
+    for again in [t0 + secs(8), t0 + secs(30)] {
+        assert_eq!(
+            a.retire_extent_at(Extent::single(Pba(n)), again).unwrap(),
+            0,
+            "already-retired → no new blocks"
+        );
+        assert_eq!(a.retired_block_count(), 1);
+        let (young, deferred) = a.aged_candidates(64, GRACE, again + secs(9));
+        assert_eq!((young, deferred), (vec![], 1));
+        let (aged, deferred) = a.aged_candidates(64, GRACE, again + secs(10));
+        assert_eq!((aged, deferred), (vec![Extent::new(Pba(n), 1)], 0));
+    }
 }
 
-/// Partial-overlap retire records only the genuinely-new tail with a newer
-/// age; the already-retired prefix keeps its original (older) age.
+/// A retire changes the age of its own blocks and of no other, wherever it lies in what was
+/// retired before.
 #[test]
-fn partial_overlap_ages_only_new_tail() {
-    let a = new_alloc(64);
-    let n = alloc_first(&a, 6);
-    let t0 = Instant::now();
-    assert_eq!(a.retire_extent_at(Extent::new(Pba(n), 3), t0).unwrap(), 3);
-    // [N+1,3) overlaps N+1,N+2 (already retired) → only N+3 is new.
-    assert_eq!(
-        a.retire_extent_at(Extent::new(Pba(n + 1), 3), t0 + secs(5))
-            .unwrap(),
-        1
-    );
-    assert_eq!(a.retired_block_count(), 4);
-    // t0+11s: N..N+2 aged (t0), N+3 young (t5, age 6) → emit [N,3] only.
-    let (cands, deferred) = a.aged_candidates(64, GRACE, t0 + secs(11));
-    assert_eq!(cands, vec![Extent::new(Pba(n), 3)]);
-    assert_eq!(deferred, 1);
+fn a_retire_stamps_exactly_its_own_blocks() {
+    const LEN: u64 = 7;
+    let ranges = || (0..LEN).flat_map(|from| (from + 1..=LEN).map(move |to| (from, to)));
+    for (first, second, third) in ranges()
+        .flat_map(|a| ranges().map(move |b| (a, b)))
+        .flat_map(|(a, b)| [(0, 2), (3, 4), (2, 6)].map(move |c| (a, b, c)))
+    {
+        let a = new_alloc(64);
+        let n = alloc_first(&a, LEN as usize);
+        let t0 = Instant::now();
+        let mut expected = [None; LEN as usize];
+        for (nth, (from, to)) in [first, second, third].into_iter().enumerate() {
+            let at = nth as u64 * 5;
+            let extent = Extent::new(Pba(n + from), (to - from) as u32);
+            let new = expected[from as usize..to as usize].iter().filter(|b| b.is_none()).count();
+            assert_eq!(a.retire_extent_at(extent, t0 + secs(at)).unwrap(), new as u32);
+            expected[from as usize..to as usize].fill(Some(at));
+        }
+        for now in [10, 14, 15, 20] {
+            let aged = |block: &u64| {
+                expected[*block as usize].is_some_and(|at| at + GRACE.as_secs() <= now)
+            };
+            let (found, deferred) = a.aged_candidates(64, GRACE, t0 + secs(now));
+            let found: Vec<u64> =
+                found.iter().flat_map(|e| e.start.0 - n..e.end_pba().0 - n).collect();
+            assert_eq!(found, (0..LEN).filter(aged).collect::<Vec<_>>());
+            let retired = expected.iter().flatten().count();
+            assert_eq!(deferred as usize, retired - found.len());
+        }
+    }
+}
+
+/// What has been retired again, or has been restamped, since it was selected is not given
+/// back: whoever selected it has checked an older state of it.
+#[test]
+fn a_block_that_starts_anew_is_not_reclaimed_by_an_earlier_selection() {
+    for again in [false, true] {
+        let a = new_alloc(64);
+        let n = alloc_first(&a, 6);
+        let block = |offset| Extent::single(Pba(n + offset));
+        a.retire_extent(Extent::new(Pba(n), 4)).unwrap();
+        select_all(&a);
+        if again {
+            assert_eq!(a.retire_extent(block(2)).unwrap(), 0);
+        } else {
+            // Of this only block 2 and 3 are retired, and nothing else becomes so.
+            a.restamp_retired(Extent::new(Pba(n + 2), 4));
+            assert_eq!(a.retired_block_count_exact(), 4);
+            let (aged, young) = a.aged_candidates(64, GRACE, Instant::now());
+            assert_eq!((aged, young), (vec![Extent::new(Pba(n), 2)], 2));
+            assert!(!a.is_retired(Pba(n + 4)) && !a.is_retired(Pba(n + 5)));
+            assert!(!a.reclaim_retired_extent(block(3)).unwrap());
+        }
+        assert!(!a.reclaim_retired_extent(Extent::new(Pba(n), 4)).unwrap());
+        assert!(!a.reclaim_retired_extent(block(2)).unwrap());
+        let (blocks, _) =
+            a.reclaim_retired_extents_batch(&[block(0), block(1), block(2)], &run_flag()).unwrap();
+        assert_eq!(blocks, 2);
+        assert!(a.is_retired(Pba(n + 2)));
+        select_all(&a);
+        assert!(a.reclaim_retired_extent(Extent::new(Pba(n + 2), 2)).unwrap());
+        assert_eq!(a.retired_block_count(), 0);
+        assert_eq!(a.retired_block_count_exact(), 0);
+    }
 }
 
 /// Throughput: contiguous aged retires emit as one fat extent, and the budget
@@ -401,6 +451,11 @@ fn reclaim_splits_coalesced_extent() {
     assert_eq!(a.retired_block_count(), a.retired_block_count_exact());
 }
 
+/// Reclaim takes only what has been selected since it was retired.
+fn select_all(a: &SpaceAllocator) {
+    a.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
+}
+
 fn run_flag() -> AtomicBool {
     AtomicBool::new(true)
 }
@@ -423,10 +478,12 @@ fn batch_reclaim_equals_sequence() {
         (0..100u64).map(|i| Extent::single(Pba(n + i))).collect()
     };
     let (a_seq, _) = mk();
+    select_all(&a_seq);
     for e in &extents {
         assert!(a_seq.reclaim_retired_extent(*e).unwrap());
     }
     let (a_batch, n) = mk();
+    select_all(&a_batch);
     let (blocks, cnt) = a_batch
         .reclaim_retired_extents_batch(&extents, &run_flag())
         .unwrap();
@@ -452,6 +509,7 @@ fn batch_reclaim_splits_sub_extent() {
     let n = alloc_first(&a, 6);
     let t0 = Instant::now();
     a.retire_extent_at(Extent::new(Pba(n), 6), t0).unwrap(); // one coalesced [n,6]
+    select_all(&a);
     let (blocks, cnt) = a
         .reclaim_retired_extents_batch(&[Extent::new(Pba(n), 3)], &run_flag())
         .unwrap();
@@ -476,6 +534,7 @@ fn batch_reclaim_fail_closed_on_non_retired() {
     a.retire_extent_at(Extent::single(Pba(n)), t0).unwrap();
     // n+10 is allocated but never retired → not reclaimable.
     let batch = [Extent::single(Pba(n)), Extent::single(Pba(n + 10))];
+    select_all(&a);
     let (blocks, cnt) = a
         .reclaim_retired_extents_batch(&batch, &run_flag())
         .unwrap();
@@ -501,6 +560,7 @@ fn batch_reclaim_conflict_reinserts() {
     a.test_region_pools(0)
         .general
         .insert_for_test(Extent::single(p));
+    select_all(&a);
     let (blocks, cnt) = a
         .reclaim_retired_extents_batch(&[Extent::single(p)], &run_flag())
         .unwrap();
@@ -524,6 +584,7 @@ fn batch_reclaim_spans_chunks() {
         a.retire_extent_at(*e, t0).unwrap();
     }
     assert_eq!(a.retired_block_count(), count as u64);
+    select_all(&a);
     let (blocks, cnt) = a
         .reclaim_retired_extents_batch(&extents, &run_flag())
         .unwrap();
@@ -553,6 +614,7 @@ fn batch_reclaim_gauge_stays_consistent() {
         Extent::single(Pba(n + 10)), // skip (never retired)
         Extent::single(Pba(n + 8)),  // conflict → stays retired
     ];
+    select_all(&a);
     let (blocks, _) = a
         .reclaim_retired_extents_batch(&batch, &run_flag())
         .unwrap();

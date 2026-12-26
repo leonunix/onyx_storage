@@ -22,12 +22,19 @@ impl SpaceAllocator {
     }
 
     pub fn retire_extent(&self, extent: Extent) -> OnyxResult<u32> {
-        self.retire_extent_at(extent, Instant::now())
+        self.retire_extent_at(extent, None)
     }
 
     /// `retire_extent` with an injectable retire timestamp (so age-mechanism
-    /// tests can control settle ages deterministically without sleeping).
-    pub(crate) fn retire_extent_at(&self, extent: Extent, now: Instant) -> OnyxResult<u32> {
+    /// tests can control settle ages deterministically without sleeping). `None`
+    /// = when it gets into the retired set, and not when somebody asked for it:
+    /// see [`Self::restamp_retired`], which may have come in between.
+    pub(crate) fn retire_extent_at(
+        &self,
+        extent: Extent,
+        now: impl Into<Option<Instant>>,
+    ) -> OnyxResult<u32> {
+        let now = now.into();
         self.validate_extent_shape(extent, "retire_extent")?;
         self.ensure_not_in_lane_cache(extent, "retire_extent")?;
 
@@ -52,7 +59,7 @@ impl SpaceAllocator {
             // shard span, so the overlap check can't race a concurrent free.
             let mut retired = self.lock_retired_span(RetiredLockSite::RetireOne, extent);
             retired.charge_items(1);
-            let newly = retired.retire(extent, now);
+            let newly = retired.retire(extent, now.unwrap_or_else(Instant::now));
             if newly > 0 {
                 // Keep the O(1) depth gauge in lockstep with the set (only the
                 // genuinely-new blocks; idempotent re-retire adds nothing).
@@ -83,7 +90,14 @@ impl SpaceAllocator {
     /// `retired_age` — so a concurrent free cannot race the overlap check, and
     /// there is no inversion with the reclaim batch (which never holds `free`
     /// and `retired` at the same time).
-    pub fn retire_extents_batch(&self, extents: &[Extent], now: Instant) -> (u64, Vec<Extent>) {
+    ///
+    /// For `now` see [`Self::retire_extent_at`].
+    pub fn retire_extents_batch(
+        &self,
+        extents: &[Extent],
+        now: impl Into<Option<Instant>>,
+    ) -> (u64, Vec<Extent>) {
+        let now = now.into();
         let mut total_newly: u64 = 0;
         let mut failed: Vec<Extent> = Vec::new();
         for (chunk_idx, chunk) in extents.chunks(BATCH_LOCK_CHUNK).enumerate() {
@@ -114,6 +128,7 @@ impl SpaceAllocator {
                 let mut retired =
                     self.lock_retired_span_range(RetiredLockSite::RetireBatch, lo, hi);
                 retired.charge_items(hold.len() as u64);
+                let now = now.unwrap_or_else(Instant::now);
                 for &extent in hold {
                     if self
                         .validate_extent_shape(extent, "retire_extents_batch")
@@ -147,6 +162,17 @@ impl SpaceAllocator {
             }
         }
         (total_newly, failed)
+    }
+
+    /// The caller has just taken a reference to `extent` away in a way that no log
+    /// repeats after a crash. What of it is retired had been retired before that,
+    /// and starts to age anew: its space must not be used again before the change
+    /// is durable. The caller holds a hazard pin on `extent` since before the
+    /// change, so that a reclaim that is on its way to free it comes after this.
+    pub fn restamp_retired(&self, extent: Extent) {
+        let mut retired = self.lock_retired_span(RetiredLockSite::RetireOne, extent);
+        retired.charge_items(1);
+        retired.restamp(extent, Instant::now());
     }
 
     /// Batch analogue of [`Self::free_extent`] (never-committed rollback
@@ -651,18 +677,6 @@ impl SpaceAllocator {
             aged.push(Extent::new(Pba(cursor), (end - cursor) as u32));
         }
         aged
-    }
-
-    /// Remove young age-log entries whose start lies within `[ext.start,
-    /// ext.end)`. Aged candidates are carved between young entries so this is
-    /// normally a no-op; kept defensive for the failure/reclaim paths.
-    pub(super) fn purge_age_range(age: &mut BTreeMap<u64, RetiredRun>, ext: Extent) {
-        let s = ext.start.0;
-        let e = ext.end_pba().0;
-        let keys: Vec<u64> = age.range(s..e).map(|(&k, _)| k).collect();
-        for k in keys {
-            age.remove(&k);
-        }
     }
 
     pub fn is_retired(&self, pba: Pba) -> bool {

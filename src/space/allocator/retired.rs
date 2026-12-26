@@ -57,33 +57,68 @@ impl RetiredShard {
         SpaceAllocator::overlapping_extent(&self.set, extent)
     }
 
-    /// Retire `part` (already clipped to this shard): stamp the genuinely-new
-    /// sub-ranges with `now` and coalesce `part` into the set. Returns the newly
-    /// retired block count (0 = idempotent re-retire).
+    /// Retire `part` (already clipped to this shard): stamp it with `now` and
+    /// coalesce it into the set. Returns the newly retired block count (0 = all
+    /// of it was retired already).
     ///
-    /// The gaps are computed BEFORE coalescing so already-retired sub-ranges keep
-    /// their original age and can never be refreshed.
+    /// Every retire is for a block whose last reference has just gone. One that is
+    /// retired already has been in use again since (a dedup hit found it in time),
+    /// so its age starts anew: only what happened before a durable checkpoint may
+    /// be relied on (see `GcRunner::reusable_age`).
     pub(super) fn retire(&mut self, part: Extent, now: Instant) -> u32 {
         let gaps = SpaceAllocator::uncovered_subranges(&self.set, part);
-        let newly: u32 = gaps.iter().map(|g| g.count).sum();
         SpaceAllocator::coalesce_and_insert_any_overlap(&mut self.set, part);
-        for g in gaps {
-            self.age.insert(
-                g.start.0,
-                RetiredRun {
-                    count: g.count,
-                    retired_at: now,
-                },
-            );
+        self.stamp(part, now);
+        gaps.iter().map(|g| g.count).sum()
+    }
+
+    /// `part` is as old as `now` says, whatever it was before. The entries of the
+    /// log never overlap: those around `part` keep the rest of theirs.
+    fn stamp(&mut self, part: Extent, now: Instant) {
+        let (start, end) = (part.start.0, part.end_pba().0);
+        let before = self.age.range(..start).next_back();
+        let overlapping: Vec<(u64, RetiredRun)> = before
+            .into_iter()
+            .chain(self.age.range(start..end))
+            .map(|(&at, &run)| (at, run))
+            .filter(|(at, run)| at + u64::from(run.count) > start)
+            .collect();
+        for (at, run) in overlapping {
+            let run_end = at + u64::from(run.count);
+            self.age.remove(&at);
+            if at < start {
+                self.age.insert(at, RetiredRun { count: (start - at) as u32, ..run });
+            }
+            if run_end > end {
+                self.age.insert(end, RetiredRun { count: (run_end - end) as u32, ..run });
+            }
         }
-        newly
+        self.age.insert(start, RetiredRun { count: part.count, retired_at: now });
+    }
+
+    /// See [`SpaceAllocator::restamp_retired`].
+    fn restamp(&mut self, part: Extent, now: Instant) {
+        let mut at = part.start.0;
+        for gap in SpaceAllocator::uncovered_subranges(&self.set, part) {
+            if gap.start.0 > at {
+                self.stamp(Extent::new(Pba(at), (gap.start.0 - at) as u32), now);
+            }
+            at = gap.end_pba().0;
+        }
+        if part.end_pba().0 > at {
+            self.stamp(Extent::new(Pba(at), (part.end_pba().0 - at) as u32), now);
+        }
     }
 
     /// Reclaim-side removal of `part`: require it to be FULLY contained in one
     /// coalesced retired extent, split the cover and keep the remainders retired.
-    /// `false` = no longer (fully) retired — a raced reclaim/realloc; **fail
-    /// closed**, never release a span we did not verify.
+    /// `false` = no longer (fully) retired — a raced reclaim/realloc — or retired
+    /// again since the candidates were selected, which are carved around all
+    /// young entries; **fail closed**, never release a span we did not verify.
     pub(super) fn take_for_reclaim(&mut self, part: Extent) -> bool {
+        if SpaceAllocator::aged_subranges(&self.age, part) != [part] {
+            return false;
+        }
         let cover = match self.covering(part.start) {
             Some(c) if c.end_pba().0 >= part.end_pba().0 => c,
             _ => return false,
@@ -101,9 +136,6 @@ impl RetiredShard {
                 (cover.end_pba().0 - part.end_pba().0) as u32,
             ));
         }
-        // Defensive: aged candidates are carved between young entries, so
-        // normally there is nothing to purge.
-        SpaceAllocator::purge_age_range(&mut self.age, part);
         true
     }
 
@@ -190,6 +222,16 @@ impl RetiredSpan<'_> {
             }
         }
         newly
+    }
+
+    /// See [`SpaceAllocator::restamp_retired`].
+    pub(super) fn restamp(&mut self, extent: Extent, now: Instant) {
+        let (lo, hi) = self.layout.span(extent);
+        for idx in lo..=hi {
+            if let Some(part) = self.layout.clip(idx, extent) {
+                self.shard_mut(idx).restamp(part, now);
+            }
+        }
     }
 
     /// Reclaim-side removal across shards, per clipped part, fail-closed per

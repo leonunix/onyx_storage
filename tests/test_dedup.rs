@@ -1790,6 +1790,10 @@ fn start_reclaim_gc(
     lifecycle: &Arc<VolumeLifecycleManager>,
     allocator: &Arc<SpaceAllocator>,
 ) -> onyx_storage::gc::runner::GcRunner {
+    // Nothing is freed before what emptied it is durable, and no engine runs here that
+    // makes checkpoints.
+    meta.durable_until();
+    meta.sync_durable().unwrap();
     let heat = onyx_storage::gc::heatmap::HeatMap::new(allocator.total_block_count(), 256);
     let cfg = onyx_storage::gc::config::GcConfig {
         enabled: false,

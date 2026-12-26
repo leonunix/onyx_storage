@@ -179,7 +179,7 @@ impl PbaLifecycle {
                 (0..extent.count).map(|off| Pba(extent.start.0 + u64::from(off)))
             }),
         );
-        let (total_newly, failed) = self.allocator.retire_extents_batch(extents, Instant::now());
+        let (total_newly, failed) = self.allocator.retire_extents_batch(extents, None);
         if total_newly > 0 {
             self.metrics
                 .pba_blocks_retired

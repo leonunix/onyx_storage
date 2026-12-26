@@ -159,7 +159,8 @@ impl SpaceAllocator {
     /// reader gets `CRC mismatch` on an LBA that was never touched. Box forensics
     /// 2026-08-12: 476 double-claimed blocks, and all 126 of their consecutive
     /// runs sat inside ONE stripe-aligned window each (1–5 of 6 blocks, never a
-    /// whole stripe) — the fingerprint of exactly this publish.
+    /// whole stripe). That the publish itself went wrong has not been reproduced:
+    /// see `default_defrag_enabled` for what most likely had freed those blocks.
     ///
     /// So the gate is STRUCTURAL, not a block count. `free_parts` is built only
     /// through `coalesce_insert`, so a genuinely-complete window is one folded

@@ -335,6 +335,20 @@ impl GcRunner {
         }
     }
 
+    /// How long ago a block has to have been retired, at `now`, for its space to be used
+    /// again: `grace`, and longer if metadb is not durable up to then.
+    ///
+    /// After a crash the addresses that had moved away from the block are back at it, unless
+    /// that is durable. The log brings most of them up to date, but not the ones that the
+    /// dedup scanner moved: that is in no log. They would read what was written there since.
+    fn reusable_age(meta: &MetaStore, grace: Duration, now: Instant) -> Duration {
+        let behind = match meta.durable_until() {
+            Some(durable) => now.saturating_duration_since(durable),
+            None => Duration::MAX,
+        };
+        grace.max(behind)
+    }
+
     /// One pass of a parallel reclaim worker over its slice, starting at shard
     /// `cursor`: select up to `budget` grace-aged blocks, then the shared
     /// proof-and-free ([`Self::reclaim_candidates`], no heat deferral).
@@ -352,14 +366,12 @@ impl GcRunner {
         running: &AtomicBool,
     ) -> ReclaimPass {
         let started = Instant::now();
-        let (candidates, deferred_blocks, next_shard) = allocator.aged_candidates_sharded(
-            budget,
-            grace,
-            Instant::now(),
-            worker,
-            workers,
-            cursor,
-        );
+        let age = Self::reusable_age(meta, grace, started);
+        let (candidates, deferred_blocks, next_shard) =
+            allocator.aged_candidates_sharded(budget, age, started, worker, workers, cursor);
+        if age > grace && deferred_blocks > 0 {
+            meta.want_checkpoint();
+        }
         metrics
             .gc_reclaim_grace_deferred
             .fetch_add(deferred_blocks, Ordering::Relaxed);
@@ -990,10 +1002,11 @@ impl GcRunner {
         // tracked per-original-retire in the allocator (`aged_candidates`), so
         // coalescing the retired set can no longer re-age it (the old
         // runner-side `BTreeMap<Extent, Instant>` re-aged on every coalesce →
-        // starved reclaim). `None` = immediate (tests).
+        // starved reclaim). `None` = immediate, durable or not (tests).
         grace: Option<Duration>,
     ) -> usize {
-        let grace = grace.unwrap_or(Duration::ZERO);
+        let t_select = Instant::now();
+        let age = grace.map_or(Duration::ZERO, |grace| Self::reusable_age(meta, grace, t_select));
         // Backlog gauge: the full retired-set depth (NOT just this cycle's
         // budget). O(retired extents) under one lock, once per GC cycle — cheap
         // at the 5 s cadence, and the direct signal for "draining or filling".
@@ -1002,9 +1015,10 @@ impl GcRunner {
             .store(allocator.retired_block_count(), Ordering::Relaxed);
 
         // Grace-satisfied (settled ≥ grace) retired sub-ranges, block-budgeted.
-        let t_select = Instant::now();
-        let (candidates, deferred_blocks) =
-            allocator.aged_candidates(limit_blocks, grace, std::time::Instant::now());
+        let (candidates, deferred_blocks) = allocator.aged_candidates(limit_blocks, age, t_select);
+        if grace.is_some_and(|grace| age > grace) && deferred_blocks > 0 {
+            meta.want_checkpoint();
+        }
         // Diagnostic: retired-but-still-young blocks held back by the grace. Once
         // the re-aging fix is in this is small (only the last `grace` window of
         // retires); its dominance vs `gc_reclaim_rc_rejected` is how the
@@ -2393,6 +2407,8 @@ mod reclaim_consistency_tests {
         for &pba in &retired {
             assert!(allocator.retire_one(pba).unwrap() > 0);
         }
+        meta.durable_until();
+        meta.sync_durable().unwrap();
 
         let running = AtomicBool::new(true);
         let grace = std::time::Duration::ZERO;
@@ -2435,6 +2451,188 @@ mod reclaim_consistency_tests {
             total as u64
         );
         assert_eq!(metrics.gc_reclaim_parallel_passes.load(Ordering::Relaxed), 2);
+    }
+
+    /// The remap that emptied the block is in no log (the dedup scanner made it), so until
+    /// it is durable a crash brings the old mapping back, to whatever is in the block then.
+    #[test]
+    fn a_block_is_not_reused_before_what_emptied_it_is_durable() {
+        let (_dir, meta) = rc_auth_meta();
+        let allocator = Arc::new(SpaceAllocator::new(4096 * 4096, 0));
+        let metrics = Arc::new(EngineMetrics::default());
+        let candidate = CandidateCache::new(1, 1);
+        let lifecycle = PbaLifecycle::new(allocator.clone(), candidate, metrics.clone());
+        let running = AtomicBool::new(true);
+        let pba = allocator.allocate_one().unwrap();
+        // On one path and on the other.
+        let reclaim = |parallel: bool| {
+            let grace = std::time::Duration::ZERO;
+            if parallel {
+                let pass = GcRunner::reclaim_worker_pass(
+                    0, 1, 0, 64, grace, &metrics, &meta, &allocator, &lifecycle, &running,
+                );
+                pass.reclaimed
+            } else {
+                GcRunner::reclaim_retired_extents(
+                    &metrics, &meta, &allocator, &lifecycle, 64, &running, None, Some(grace),
+                )
+            }
+        };
+        for parallel in [false, true] {
+            // Durable up to a moment before it is retired.
+            meta.durable_until();
+            meta.sync_durable().unwrap();
+            assert_eq!(reclaim(parallel), 0);
+            assert!(!meta.take_checkpoint_wanted(), "nothing waits for one");
+
+            assert!(allocator.retire_one(pba).unwrap() > 0);
+            for _ in 0..3 {
+                assert_eq!(reclaim(parallel), 0);
+                assert!(allocator.is_retired(pba));
+            }
+            assert!(meta.take_checkpoint_wanted());
+            meta.sync_durable().unwrap();
+            assert_eq!(reclaim(parallel), 1);
+            assert!(allocator.is_free(pba));
+            assert_eq!(allocator.allocate_one().unwrap(), pba);
+        }
+    }
+
+    /// As above, but the block was retired, and that was durable, while an address still had
+    /// it: the lineage GC does that with a unit of several LBAs, and with `authoritative` it
+    /// is a dedup hit that found the block before. Then the dedup scanner moves that last
+    /// address away. `selected`: the reclaim had chosen the block before that.
+    fn last_reference_moved_after_the_retire(authoritative: bool, selected: bool) {
+        use crate::buffer::flush::BufferFlusher;
+        use crate::dedup::scanner::DedupScanner;
+        use crate::meta::schema::{BlockmapValue, DedupEntry};
+        use crate::types::{CompressionAlgo, Lba, VolumeConfig, VolumeId};
+        use std::time::{Duration, Instant};
+
+        let (_dir, meta) = if authoritative {
+            rc_auth_meta()
+        } else {
+            let dir = tempfile::tempdir().unwrap();
+            let config = MetaConfig {
+                path: Some(dir.path().to_path_buf()),
+                block_cache_mb: 8,
+                dedup_shards: 8,
+                dedup_cuckoo_buckets: 1_000_000,
+                dedup_l1_cache_entries: 256_000,
+                ..MetaConfig::default()
+            };
+            (dir, Arc::new(MetaStore::open(&config).unwrap()))
+        };
+        assert_eq!(meta.rc_authoritative_reclaim(), authoritative);
+        let allocator = Arc::new(SpaceAllocator::new(4096 * 4096, 0));
+        let metrics = Arc::new(EngineMetrics::default());
+        let candidate = CandidateCache::new(1, 1);
+        let lifecycle = PbaLifecycle::new(allocator.clone(), candidate, metrics.clone());
+        let running = AtomicBool::new(true);
+        let vol = VolumeId("v".into());
+        meta.put_volume(&VolumeConfig {
+            id: vol.clone(),
+            size_bytes: 1 << 30,
+            block_size: 4096,
+            compression: CompressionAlgo::None,
+            created_at: 1,
+            zone_count: 1,
+        })
+        .unwrap();
+        let [unit, new, target] = [(); 3].map(|()| allocator.allocate_one().unwrap());
+        let value = |pba, offset_in_unit, lbas: u16| BlockmapValue {
+            pba,
+            compression: 1,
+            unit_compressed_size: 4096,
+            unit_original_size: 4096 * u32::from(lbas),
+            unit_lba_count: lbas,
+            offset_in_unit,
+            crc32: 0,
+            slot_offset: 0,
+            flags: 0,
+        };
+        let retire_freed = || {
+            meta.wait_apply_idle();
+            lifecycle.retire_committed_batch("t", &meta.drain_rc_freed_extents());
+        };
+        let write = |mappings: &[(Lba, BlockmapValue)]| {
+            let count = mappings.len() as u32;
+            let freed = meta.atomic_batch_write(&vol, mappings, count).unwrap();
+            retire_freed();
+            for cleanup in freed.into_values() {
+                BufferFlusher::cleanup_dead_pba_post_commit(&lifecycle, cleanup, "t");
+            }
+        };
+        let hash = [7; 8];
+        write(&[(Lba(9), value(target, 0, 1))]);
+        let entry = DedupEntry {
+            pba: target,
+            slot_offset: 0,
+            compression: 1,
+            unit_compressed_size: 4096,
+            unit_original_size: 4096,
+            unit_lba_count: 1,
+            offset_in_unit: 0,
+            crc32: 0,
+        };
+        meta.put_dedup_entries(&[(hash, entry)]).unwrap();
+        let last = if authoritative {
+            write(&[(Lba(0), value(unit, 0, 1))]);
+            write(&[(Lba(0), value(new, 0, 1))]);
+            assert!(allocator.is_retired(unit));
+            let last = value(unit, 0, 1);
+            write(&[(Lba(1), last)]);
+            last
+        } else {
+            write(&[(Lba(0), value(unit, 0, 2)), (Lba(1), value(unit, 1, 2))]);
+            write(&[(Lba(0), value(new, 0, 1))]);
+            lifecycle.retire_committed_batch("lineage_gc_surfaced", &[Extent::single(unit)]);
+            value(unit, 1, 2)
+        };
+        assert_eq!(meta.get_mapping(&vol, Lba(1)).unwrap(), Some(last));
+        assert!(allocator.is_retired(unit), "while LBA 1 has it");
+        meta.durable_until();
+        meta.sync_durable().unwrap();
+        let grace = Duration::ZERO;
+        let reclaim = || {
+            GcRunner::reclaim_retired_extents(
+                &metrics, &meta, &allocator, &lifecycle, 64, &running, None, Some(grace),
+            )
+        };
+        assert_eq!(reclaim(), 0, "LBA 1 has it");
+        let now = Instant::now();
+        let age = GcRunner::reusable_age(&meta, grace, now);
+        let (candidates, _) = allocator.aged_candidates(64, age, now);
+        assert_eq!(candidates, [Extent::single(unit)]);
+
+        let to = value(target, 0, 1);
+        DedupScanner::remap(&meta, &lifecycle, &vol, Lba(1), (&last, 0), &to, &hash, "t").unwrap();
+        retire_freed();
+        assert_eq!(meta.get_mapping(&vol, Lba(1)).unwrap().unwrap().pba, target);
+
+        let before_durable = "after a crash LBA 1 has it again";
+        if selected {
+            let freed = GcRunner::reclaim_candidates(
+                &metrics, &meta, &allocator, &lifecycle, candidates, &running, None, 0,
+            );
+            assert_eq!(freed, 0, "{before_durable}");
+        }
+        assert_eq!(reclaim(), 0, "{before_durable}");
+        assert!(allocator.is_retired(unit));
+        meta.durable_until();
+        meta.sync_durable().unwrap();
+        assert_eq!(reclaim(), 1);
+        assert!(allocator.is_free(unit));
+    }
+
+    #[test]
+    fn a_retired_block_that_the_scanner_empties_waits_for_that_too() {
+        for authoritative in [false, true] {
+            for selected in [false, true] {
+                eprintln!("authoritative {authoritative}, selected {selected}");
+                last_reference_moved_after_the_retire(authoritative, selected);
+            }
+        }
     }
 
     /// A retired extent whose every PBA reads rc==0 consistently is freed even

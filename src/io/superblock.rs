@@ -606,6 +606,13 @@ fn current_time_nanos() -> u64 {
 }
 
 /// Generate a UUID v4 (random) by reading 16 bytes from /dev/urandom.
+/// Not 0.
+pub(crate) fn random_key() -> u64 {
+    let uuid = generate_uuid_v4();
+    let half = |at: usize| u64::from_le_bytes(uuid[at..at + 8].try_into().unwrap());
+    (half(0) ^ half(8).rotate_left(32)).max(1)
+}
+
 fn generate_uuid_v4() -> [u8; 16] {
     let mut uuid = [0u8; 16];
     // Read from /dev/urandom

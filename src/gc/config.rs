@@ -115,7 +115,7 @@ pub struct GcConfig {
     //     count (memory: `coalesce_admission_cap_64_is_the_drain_wall` — an
     //     arbitrary per-cycle count cap on admitted work becomes the next wall).
     //     ---
-    /// Master switch for defrag target selection (default true). Trigger-gated:
+    /// Master switch for defrag target selection (default false). Trigger-gated:
     /// inert until the free pool's stripe-capable fraction
     /// (`eff_capacity / free_blocks`) drops below
     /// `defrag_stripe_capable_min_pct`, so a healthy pool pays nothing.
@@ -454,18 +454,17 @@ fn default_compactor_slot_evac_max_live() -> u16 {
     16
 }
 fn default_defrag_enabled() -> bool {
-    // Default OFF since 2026-08-12. Publishing a quarantined window is the only
-    // path that hands a whole stripe back to the allocatable pool without a
-    // per-block proof, and on the box it published a window that still held live
-    // blocks: 20 hours of clean running, first `defrag published stripes` at
-    // 04:51:36, first foreground `CRC mismatch` at 05:02:21 — 10.75 minutes
-    // later — then 476 double-claimed blocks whose consecutive runs each sat
-    // inside ONE stripe-aligned window (memory: `defrag_stripe_publish_crc_p0`).
-    // `complete_defrag_quarantine`'s gate is structural now, so the specific
-    // publish is blocked, but the upstream accounting drift that made the window
-    // look complete is NOT root-caused yet. Selection also measured ZERO benefit
-    // on the box (`gc_reclaim_defrag_criticality_inversion`), so there is nothing
-    // to trade against the residual risk. Re-enable per-config to test it.
+    // Off because it was not worth anything on the box
+    // (`gc_reclaim_defrag_criticality_inversion`), and not because it is known to do
+    // harm. It was turned off on 2026-08-12, when the box had 476 blocks with two owners
+    // after the first published windows. Rerun on 2026-12-26 with the code of that day,
+    // 100,619 published windows damaged nothing as long as the engine was not killed,
+    // and kills damaged blocks with this switch off as well: the dedup index was written
+    // in place while its refcounts waited for a checkpoint, so a restart gave away blocks
+    // that were in use (fixed in metadb `1d19356`). Since then 110 kills with 170,206
+    // published windows have damaged nothing. That the blocks of 2026-08-12 all lay in
+    // published windows has not been reproduced, so for that incident this is the
+    // likely cause and not a proven one (memory: `defrag_stripe_publish_crc_p0`).
     false
 }
 fn default_defrag_stripe_capable_min_pct() -> u8 {

@@ -718,11 +718,12 @@ impl OnyxEngine {
                             old_pool.attach_metrics(metrics.clone());
                             let durable_manifest_seq = meta.durable_buffer_applied_watermark();
                             old_pool.ensure_next_seq_above(durable_manifest_seq)?;
+                            old_pool.settle_recovery(durable_manifest_seq)?;
                             let old_pending = old_pool.pending_count();
-                            let empty_legacy_v2 = old_pending == 0
-                                && old_pool.uses_legacy_v2_layout()
-                                && old_pool.physical_is_empty();
-                            if old_pending == 0 && !empty_legacy_v2 {
+                            // All of it may have been applied before a crash (or, in a
+                            // legacy v2 layout, the probe cannot tell that it is empty).
+                            let empty = old_pending == 0 && old_pool.physical_is_empty();
+                            if old_pending == 0 && !empty {
                                 return Err(OnyxError::Config(format!(
                                     "buffer shard migration refused destructive reinitialization: \
                                      new-layout probe failed ({direct_error}), but the old layout \
@@ -734,10 +735,10 @@ impl OnyxEngine {
                                     count = old_pending,
                                     "draining unflushed entries before shard migration"
                                 );
-                            } else if empty_legacy_v2 {
+                            } else {
                                 tracing::info!(
                                     durable_manifest_seq,
-                                    "migrating an empty legacy v2 buffer under the MetaDB sequence floor"
+                                    "migrating an empty buffer under the MetaDB sequence floor"
                                 );
                             }
                             let mut temp_flusher = BufferFlusher::start_with_metrics(
@@ -770,8 +771,8 @@ impl OnyxEngine {
                             // The temporary pool has no durability-watermark
                             // thread. Complete the LV2 -> MetaDB handoff here
                             // before advertising its old layout as empty.
-                            let applied_frontier = old_pool.applied_frontier();
-                            meta.set_buffer_applied_watermark(applied_frontier);
+                            let applied_frontier =
+                                durability::cover_applied_writes(&meta, io_engine, &old_pool)?;
                             let durable_frontier = meta.sync_durable()?;
                             if durable_frontier < applied_frontier {
                                 return Err(OnyxError::Config(format!(
@@ -846,6 +847,7 @@ impl OnyxEngine {
                 "raised LV2 sequence floor from durable metadb manifest"
             );
         }
+        pool.settle_recovery(durable_manifest_seq)?;
         pool.attach_metrics(metrics.clone());
 
         // --- Fast recovery: zero per-block IO ---
@@ -1100,6 +1102,7 @@ impl OnyxEngine {
         superblock::write_superblock(device.as_ref(), &superblock)?;
 
         let io_engine = Self::build_io_engine(device.clone(), &config.storage, metrics.clone())?;
+        durability::flush_lv3_before_metadb(&meta, &io_engine);
 
         // 3. Space allocator
         // The allocator addresses PBAs through the IoEngine's `pba_offset`
@@ -1331,6 +1334,7 @@ impl OnyxEngine {
         // until then.
         let watermark = DurabilityWatermarkHandle::start(
             meta.clone(),
+            io_engine.clone(),
             buffer_pool.clone(),
             buffer_pool.durable_seq_handle(),
             config.meta.checkpoint_interval(),
@@ -2006,17 +2010,16 @@ impl OnyxEngine {
         // arrived between the watermark thread's final tick and now. Stamp
         // only the contiguous applied prefix, then use the frontier returned
         // from the committed manifest for ring release below.
-        let requested_frontier = self
-            .buffer_pool
-            .as_ref()
-            .map(|pool| pool.applied_frontier())
-            .unwrap_or(0);
-        self.meta.set_buffer_applied_watermark(requested_frontier);
-        let durable_buffer_seq = match self.meta.sync_durable() {
+        let covered = match (&self.io_engine, &self.buffer_pool) {
+            (Some(io), Some(pool)) => {
+                durability::cover_applied_writes(&self.meta, io, pool).map(|_| ())
+            }
+            _ => Ok(()),
+        };
+        let durable_buffer_seq = match covered.and_then(|()| self.meta.sync_durable()) {
             Ok(seq) => seq,
             Err(e) => {
                 tracing::error!(
-                    requested_frontier,
                     error = %e,
                     "failed to sync_durable at shutdown — forcing dirty recovery on next boot"
                 );
@@ -2216,6 +2219,7 @@ impl OnyxEngine {
         }
 
         let io_engine = Self::build_io_engine(device.clone(), &config.storage, metrics.clone())?;
+        durability::flush_lv3_before_metadb(&meta, &io_engine);
 
         // Space allocator
         // The allocator addresses PBAs through the IoEngine's `pba_offset`
@@ -2361,6 +2365,7 @@ impl OnyxEngine {
 
         let watermark = DurabilityWatermarkHandle::start(
             meta.clone(),
+            io_engine.clone(),
             buffer_pool.clone(),
             buffer_pool.durable_seq_handle(),
             config.meta.checkpoint_interval(),

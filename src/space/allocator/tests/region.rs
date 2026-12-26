@@ -525,6 +525,7 @@ fn the_serialization_gate_does_not_change_results() {
         );
         assert_block_ownership(&allocator, &[], &extents);
         let running = AtomicBool::new(true);
+        allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
         let (freed, count) = allocator
             .reclaim_retired_extents_batch(&extents, &running)
             .unwrap();
@@ -649,6 +650,7 @@ fn sharded_traffic_preserves_block_ownership(lane_affine: bool) {
             _ => {
                 if !retired.is_empty() {
                     let extent = retired.swap_remove(rng.gen_range(0..retired.len()));
+                    allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
                     assert!(
                         allocator.reclaim_retired_extent(extent).unwrap(),
                         "reclaim of {extent:?} found it not retired"
@@ -670,6 +672,7 @@ fn sharded_traffic_preserves_block_ownership(lane_affine: bool) {
     assert_block_ownership(&allocator, &live, &retired);
     // Unwind fully: everything must be reclaimable back to a whole free pool.
     let running = AtomicBool::new(true);
+    allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
     allocator
         .reclaim_retired_extents_batch(
             &{
@@ -815,6 +818,9 @@ fn retired_shards_equal_single_shard() {
             60..=89 => {
                 if !retired.is_empty() {
                     let extent = retired.swap_remove(rng.gen_range(0..retired.len()));
+                    for allocator in [&single, &many] {
+                        allocator.aged_candidates(usize::MAX, Duration::ZERO, Instant::now());
+                    }
                     assert_eq!(
                         single.reclaim_retired_extent(extent).unwrap(),
                         many.reclaim_retired_extent(extent).unwrap(),
