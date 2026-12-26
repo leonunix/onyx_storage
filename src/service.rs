@@ -963,6 +963,30 @@ impl ServiceController {
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
                 }
+                // Compression of writes on their way into the log.
+                "log-compress" => {
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let want = match parts.get(1).copied() {
+                        None => Ok(None),
+                        Some("on" | "true" | "1") => Ok(Some(true)),
+                        Some("off" | "false" | "0") => Ok(Some(false)),
+                        Some(_) => Err("usage: log-compress [on|off]"),
+                    };
+                    if let (Some(engine), Ok(Some(want))) = (opt.as_ref(), want) {
+                        engine.set_compress_log(want);
+                        tracing::info!(enabled = want, "compression of the write log");
+                    }
+                    let state = opt.as_ref().and_then(OnyxEngine::compress_log);
+                    let msg = match (want, state) {
+                        (Err(usage), _) => format!("error: {usage}\n"),
+                        (_, Some(true)) => "on\nok\n".to_string(),
+                        (_, Some(false)) => "off\nok\n".to_string(),
+                        (_, None) => "error: log-compress needs a started engine\n".to_string(),
+                    };
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
                 // Compressed units that fill a RAID stripe. The reply is what is in
                 // effect: `off` after `on` means it does not apply to this LV3.
                 "compress-fill" => {

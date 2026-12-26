@@ -554,7 +554,7 @@ impl WriteBufferPool {
         let pool = Self {
             root_device: device,
             shards,
-            next_seq: AtomicU64::new(max_seq + 1),
+            next_seq: AtomicU64::new(max_seq + 1 + LOST_SEQ_ROOM),
             frontier_gate: parking_lot::RwLock::new(()),
             append_order_stripes: (0..APPEND_ORDER_STRIPES)
                 .map(|_| AppendOrderStripe::default())
@@ -568,6 +568,7 @@ impl WriteBufferPool {
             disk_version,
             packed_checkpoint,
             lane_publish,
+            compress_log: AtomicBool::new(runtime_limits.compress_log),
             max_flushed_seq,
             durable_seq,
             throttle,
@@ -587,6 +588,13 @@ impl WriteBufferPool {
         if superblock.encode() != expected_sb.encode() {
             pool.persist_superblock(true)?;
         }
+        // Before the first append: a crash before the next checkpoint must not let
+        // the same seqs be given out again, nor hide what was appended to a new log
+        // (see `ShardCheckpoint::is_fresh_empty`).
+        for shard in &pool.shards {
+            shard.shard.ring.lock().head_seq = max_seq + LOST_SEQ_ROOM;
+        }
+        pool.persist_checkpoints()?;
 
         Ok(pool)
     }

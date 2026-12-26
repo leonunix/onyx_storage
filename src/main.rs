@@ -362,6 +362,12 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
+    /// Read or flip compressing writes on their way into the log
+    /// (`buffer.compress_log`).
+    LogCompress {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
     /// Read or flip compressed units that fill a RAID stripe
     /// (`flush.compress_fill_stripe`). Default `off`.
     CompressFill {
@@ -1958,6 +1964,23 @@ fn main() -> anyhow::Result<()> {
                 println!("{line}");
             }
         }
+        Command::LogCompress { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "log-compress talks to a running engine (socket {:?} not found) — \
+                     start it first, or set [buffer].compress_log in its config",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("log-compress {s}"),
+                None => "log-compress".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
         Command::CompressFill { state } => {
             let sock = &config.service.socket_path;
             if !sock.exists() {
@@ -2531,7 +2554,7 @@ fn main() -> anyhow::Result<()> {
             if !sock.exists() {
                 anyhow::bail!(
                     "uring-window talks to a running engine (socket {:?} not found) — \
-                     start it first",
+                     start it first, or set [chunklet].uring_write_window_sqes in its config",
                     sock
                 );
             }

@@ -54,6 +54,8 @@ impl DurabilityWatermarkHandle {
                 // fences the buffer pool once it reaches FENCE_FAILURE_THRESHOLD
                 // (or immediately on a fatal error) — see D6 in the Phase-3 plan.
                 let mut consecutive_failures = 0u32;
+                // Log space was released and the log's checkpoint does not say so yet.
+                let mut release_unrecorded = false;
                 while !stop_clone.load(Ordering::Relaxed) {
                     std::thread::sleep(TICK_INTERVAL);
 
@@ -78,6 +80,7 @@ impl DurabilityWatermarkHandle {
                                                 .physical_fill_percentage(),
                                             "durable checkpoint released LV2 ring prefix"
                                         );
+                                        release_unrecorded |= released_entries > 0;
                                     }
                                     Err(e) => {
                                         tracing::warn!(
@@ -130,6 +133,22 @@ impl DurabilityWatermarkHandle {
                         }
                     }
 
+                    // Without writes nothing else would tell the log on disk, and a
+                    // crash would bring back blocks that are discarded from now on.
+                    // A write lane that holds the page keeps it while its disk fails.
+                    if release_unrecorded {
+                        release_unrecorded = match buffer_pool_thread.try_persist_checkpoints() {
+                            Ok(written) => !written,
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "could not record the released LV2 ring prefix"
+                                );
+                                false
+                            }
+                        };
+                    }
+
                     let captured = buffer_pool_thread.applied_frontier();
 
                     // Threshold-triggered path: when in-memory dirty work
@@ -158,9 +177,15 @@ impl DurabilityWatermarkHandle {
                             buffer_pool_thread.physical_fill_percentage(),
                             ring_fill_trigger_pct,
                         );
+                    // Whatever the settings: a full ring stops the foreground until
+                    // the next checkpoint. After a crash it may be full from the start.
+                    let space_trigger = pending_checkpoint.is_none()
+                        && Self::checkpoint_needed(captured, last_checkpoint_request_seq)
+                        && buffer_pool_thread.needs_checkpoint_for_space();
 
                     if !early_trigger
                         && !ring_trigger
+                        && !space_trigger
                         && last_checkpoint.elapsed() < checkpoint_interval
                     {
                         continue;
@@ -176,6 +201,8 @@ impl DurabilityWatermarkHandle {
                         "dirty_pages"
                     } else if ring_trigger {
                         "ring_fill"
+                    } else if space_trigger {
+                        "ring_space"
                     } else {
                         "interval"
                     };

@@ -1774,6 +1774,14 @@ impl EngineStatusSnapshot {
         );
         let _ = writeln!(
             out,
+            "buffer_log: bytes={} payload_bytes={} compressed_entries={} entries={}",
+            self.metrics.buffer_log_bytes,
+            self.metrics.buffer_append_bytes,
+            self.metrics.buffer_log_compressed_entries,
+            self.metrics.buffer_appends,
+        );
+        let _ = writeln!(
+            out,
             "buffer_sync_batch: entries={} bytes={} entries_max={} bytes_max={}",
             self.metrics.buffer_sync_entries,
             self.metrics.buffer_sync_bytes,

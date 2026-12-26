@@ -653,6 +653,194 @@ fn deleting_snapshots_clones_and_volumes_returns_every_block() {
     assert_eq!(free(), empty);
 }
 
+/// Opens the files of a running engine in the state a crash would leave them in.
+fn crashed_copy(config: &OnyxConfig) -> (OnyxEngine, tempfile::TempDir) {
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let (from, to) = (entry.as_ref().unwrap().path(), to.join(entry.unwrap().file_name()));
+            if from.is_dir() {
+                copy_dir(&from, &to);
+            } else {
+                std::fs::copy(from, to).unwrap();
+            }
+        }
+    }
+    let dir = tempdir().unwrap();
+    let mut copy = config.clone();
+    copy.meta.path = Some(dir.path().join("meta"));
+    copy_dir(config.meta.path.as_ref().unwrap(), &dir.path().join("meta"));
+    copy.buffer.device = Some(dir.path().join("buffer"));
+    std::fs::copy(config.buffer.device.as_ref().unwrap(), dir.path().join("buffer")).unwrap();
+    copy.storage.data_device = Some(dir.path().join("data"));
+    std::fs::copy(config.storage.data_device.as_ref().unwrap(), dir.path().join("data")).unwrap();
+    (OnyxEngine::open(&copy).unwrap(), dir)
+}
+
+fn fill_blocks(engine: &OnyxEngine, volume: &str, blocks: u64, content: u8) {
+    let vol = engine.open_volume(volume).unwrap();
+    for i in 0..blocks {
+        vol.write(i * 4096, &[content; 4096]).unwrap();
+    }
+    assert!(wait_for_flush(&engine.buffer_pool().unwrap(), 5000));
+}
+
+fn first_bytes(engine: &OnyxEngine, volume: &str, blocks: u64) -> Vec<u8> {
+    let vol = engine.open_volume(volume).unwrap();
+    (0..blocks).map(|i| vol.read(i * 4096, 4096).unwrap()[0]).collect()
+}
+
+/// Only a checkpoint releases log space, and with these settings nothing but a full log
+/// asks for one.
+#[test]
+fn a_full_log_does_not_wait_for_the_checkpoint_interval() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    config.meta.checkpoint_interval_ms = 600_000;
+    config.meta.flush_dirty_pages_threshold = 0;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("v", 64 * 4096, CompressionAlgo::None).unwrap();
+    let vol = engine.open_volume("v").unwrap();
+    let started = Instant::now();
+    // 256 blocks of log, two for each of these: six times the log.
+    let mut random = 1u32;
+    let mut block = [0u8; 4096];
+    for i in 0..12 * 64 {
+        for byte in &mut block {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (random >> 24) as u8;
+        }
+        vol.write(i % 64 * 4096, &block).unwrap();
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(60), "{took:?}");
+    assert_eq!(vol.read(63 * 4096, 4096).unwrap(), block);
+}
+
+/// The write log still has what was written since the snapshot.
+#[test]
+fn a_crash_does_not_undo_a_restore() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    config.meta.checkpoint_interval_ms = 600_000;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("v", 64 * 4096, CompressionAlgo::None).unwrap();
+    fill_blocks(&engine, "v", 8, 0xAA);
+    engine.create_snapshot("v", "s").unwrap();
+    for content in 0..20 {
+        engine.open_volume("v").unwrap().write(0, &[content; 4096]).unwrap();
+        assert!(engine.restore_snapshot("v", "no such snapshot").is_err());
+        assert_eq!(first_bytes(&engine, "v", 1), [content], "the failed restore cost a write");
+    }
+    fill_blocks(&engine, "v", 12, 0xBB);
+    engine.restore_snapshot("v", "s").unwrap();
+    let restored = first_bytes(&engine, "v", 12);
+    assert_eq!(restored, [[0xAA; 8].as_slice(), &[0; 4]].concat());
+
+    // The restore asked for a checkpoint of its own.
+    thread::sleep(Duration::from_secs(1));
+    let (crashed, _dir) = crashed_copy(&config);
+    assert_eq!(first_bytes(&crashed, "v", 12), restored);
+    fill_blocks(&crashed, "v", 2, 0xCC);
+    assert_eq!(first_bytes(&crashed, "v", 3), [0xCC, 0xCC, 0xAA]);
+}
+
+/// A restore ends the volume's generation. A handle that still has it must not come out of
+/// opening the volume meanwhile: its writes would be thrown away.
+#[test]
+fn a_volume_opened_during_a_restore_keeps_its_writes() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("v", 64 * 4096, CompressionAlgo::None).unwrap();
+    fill_blocks(&engine, "v", 8, 0xAA);
+    engine.create_snapshot("v", "s").unwrap();
+    let pool = engine.buffer_pool().unwrap();
+    let (mut opened_first, mut refused) = (0, 0);
+    for round in 0..300u32 {
+        let content = round as u8 | 1;
+        let start = std::sync::Barrier::new(2);
+        let (opened, restored) = thread::scope(|scope| {
+            let opened = scope.spawn(|| {
+                start.wait();
+                for _ in 0..round * 20 {
+                    std::hint::spin_loop();
+                }
+                let volume = engine.open_volume("v")?;
+                volume.write(0, &[content; 4096]).map(|()| volume)
+            });
+            start.wait();
+            let restored = engine.restore_snapshot("v", "s");
+            (opened.join().unwrap(), restored)
+        });
+        let Ok(volume) = opened else {
+            restored.unwrap();
+            refused += 1;
+            continue;
+        };
+        opened_first += u32::from(restored.is_err());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.pending_count() > 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let first = volume.read(0, 4096).unwrap()[0];
+        assert_eq!(first, content, "round {round}, {restored:?}");
+    }
+    println!("opened before the restore: {opened_first}, refused during it: {refused}");
+    // Nothing is left behind that keeps the volume closed.
+    engine.restore_snapshot("v", "s").unwrap();
+    assert_eq!(first_bytes(&engine, "v", 1), [0xAA]);
+}
+
+/// Nothing is written after the writes have left the log, neither data nor, without it, a
+/// checkpoint of the log.
+#[test]
+fn a_crash_does_not_bring_back_discarded_blocks() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    config.meta.checkpoint_interval_ms = 200;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("v", 64 * 4096, CompressionAlgo::None).unwrap();
+    engine.create_volume("other", 64 * 4096, CompressionAlgo::None).unwrap();
+    fill_blocks(&engine, "v", 8, 0xAA);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !engine.buffer_pool().unwrap().physical_is_empty() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    engine.open_volume("v").unwrap().discard(0, 8 * 4096).unwrap();
+    // Makes metadb's checkpoint with the discard, and cannot go into the log's.
+    engine.create_snapshot("other", "s").unwrap();
+    thread::sleep(Duration::from_secs(1));
+    let (crashed, _dir) = crashed_copy(&config);
+    assert_eq!(first_bytes(&crashed, "v", 8), [0; 8]);
+}
+
+/// Deleting a volume with writes in the log makes room there. What metadb has not made
+/// durable yet must stay, also if it belongs to other volumes.
+#[test]
+fn a_crash_after_a_deletion_has_begun_costs_no_other_volume_a_write() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    config.meta.checkpoint_interval_ms = 600_000;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("kept", 64 * 4096, CompressionAlgo::None).unwrap();
+    engine.create_volume("deleted", 64 * 4096, CompressionAlgo::None).unwrap();
+    fill_blocks(&engine, "kept", 8, 0x11);
+    let pool = engine.buffer_pool().unwrap();
+    let deleted = engine.open_volume("deleted").unwrap();
+    let purged = (0..200).any(|i| {
+        deleted.write(i % 64 * 4096, &[0x22; 4096]).unwrap();
+        pool.purge_volume("deleted").unwrap() > 0
+    });
+    assert!(purged, "every write was flushed before the purge");
+    engine.open_volume("kept").unwrap().write(20 * 4096, &[0x33; 4096]).unwrap();
+    let (crashed, _dir) = crashed_copy(&config);
+    assert_eq!(first_bytes(&crashed, "kept", 8), [0x11; 8]);
+    assert_eq!(first_bytes(&crashed, "kept", 21)[20], 0x33);
+}
+
 /// A write that has returned is in every snapshot taken afterwards, also if it is
 /// still in the write buffer.
 #[test]

@@ -97,6 +97,8 @@ fn packed_test_checkpoints(shards: usize, seq_base: u64) -> Vec<ShardCheckpoint>
             tail_offset: idx as u64 * 2048,
             max_seq: seq_base + idx as u64,
             used_bytes: idx as u64 * 8192,
+            tail_seq: seq_base / 2 + idx as u64,
+            head_seq: 0,
         })
         .collect()
 }
@@ -677,7 +679,7 @@ fn global_packed_checkpoint_failure_does_not_advance_durability() {
     );
 
     backend.fail_packed_writes.store(false, Ordering::Release);
-    assert_eq!(ticket.wait().unwrap(), 1);
+    assert_eq!(ticket.wait().unwrap(), 1 + LOST_SEQ_ROOM);
     assert!(backend.flushes.load(Ordering::Relaxed) >= 1);
 }
 
@@ -757,10 +759,10 @@ fn packed_reopen_falls_back_once_then_fails_closed_if_both_corrupt() {
             .unwrap()
             .lock()
             .generation,
-        older_generation
+        older_generation + 1,
+        "the open goes on from the older page and repairs the damaged slot"
     );
-    reopened.persist_checkpoints().unwrap();
-    drop(reopened); // The explicit checkpoint repairs the damaged slot.
+    drop(reopened);
 
     for slot in 0..PACKED_CHECKPOINT_SLOT_COUNT {
         corrupt_packed_slot(tmp.path(), size, slot);
@@ -878,6 +880,8 @@ fn invalid_superblock_with_existing_checkpoint_never_reinitializes_as_fresh() {
         tail_offset: 0,
         max_seq: seq,
         used_bytes: 0,
+        tail_seq: 0,
+        head_seq: 0,
     }
     .encode();
 
@@ -964,7 +968,7 @@ fn clean_v3_shard_migration_ignores_stale_headers_and_preserves_seq_floor() {
     assert_eq!(migrated.shard_count(), 2);
     assert_eq!(migrated.pending_count(), 0);
     assert!(migrated.physical_is_empty());
-    assert_eq!(migrated.next_sequence(), seq + 1);
+    assert_eq!(migrated.next_sequence(), seq + 1 + LOST_SEQ_ROOM);
 }
 
 #[test]
@@ -1118,7 +1122,7 @@ fn drained_v2_layout_can_be_explicitly_reinitialized() {
     assert_eq!(migrated.shard_count(), 2);
     assert_eq!(migrated.pending_count(), 0);
     assert!(migrated.physical_is_empty());
-    assert_eq!(migrated.next_sequence(), seq + 1);
+    assert_eq!(migrated.next_sequence(), seq + 1 + LOST_SEQ_ROOM);
 }
 
 #[test]
@@ -1143,6 +1147,8 @@ fn interrupted_layout_migration_marker_preserves_sequence_floor() {
                 tail_offset: 0,
                 max_seq: seq,
                 used_bytes: 0,
+                tail_seq: 0,
+                head_seq: 0,
             })
         );
         assert_eq!(
@@ -1182,7 +1188,7 @@ fn interrupted_layout_migration_marker_preserves_sequence_floor() {
         assert!(reopened.physical_is_empty());
         assert_eq!(
             reopened.next_sequence(),
-            seq + 1,
+            seq + 1 + LOST_SEQ_ROOM,
             "sequence floor lost in migration state {state}"
         );
     }
@@ -1201,6 +1207,8 @@ fn torn_first_migration_backup_fails_closed_without_sequence_evidence() {
         tail_offset: 0,
         max_seq: seq,
         used_bytes: 0,
+        tail_seq: 0,
+        head_seq: 0,
     };
     dev.write_at(&old_checkpoint.encode(), COMMIT_LOG_SUPERBLOCK_SIZE)
         .unwrap();
@@ -1237,7 +1245,7 @@ fn torn_first_migration_backup_fails_closed_without_sequence_evidence() {
 }
 
 #[test]
-fn completed_superblock_uses_backup_as_checkpoint_until_normal_persist() {
+fn open_replaces_the_migration_backup_with_a_checkpoint_above_its_floor() {
     let tmp = NamedTempFile::new().unwrap();
     let size = 32 * 1024 * 1024;
     let seq = 76_031;
@@ -1249,6 +1257,8 @@ fn completed_superblock_uses_backup_as_checkpoint_until_normal_persist() {
         tail_offset: 0,
         max_seq: seq,
         used_bytes: 0,
+        tail_seq: 0,
+        head_seq: 0,
     };
     dev.write_at(
         &LayoutMigrationMarker::new(2, seq).encode_checkpoint(),
@@ -1273,15 +1283,7 @@ fn completed_superblock_uses_backup_as_checkpoint_until_normal_persist() {
         None,
     )
     .unwrap();
-    assert_eq!(reopened.next_sequence(), seq + 1);
-    let probe = RawDevice::open_or_create(tmp.path(), size).unwrap();
-    assert_eq!(
-        WriteBufferPool::read_layout_migration_backup(&probe).unwrap(),
-        Some(LayoutMigrationMarker::new(2, seq)),
-        "open should not rewrite the only durable migration floor"
-    );
-    drop(probe);
-    reopened.persist_checkpoints().unwrap();
+    assert_eq!(reopened.next_sequence(), seq + 1 + LOST_SEQ_ROOM);
     drop(reopened);
 
     let dev = RawDevice::open_or_create(tmp.path(), size).unwrap();
@@ -1291,8 +1293,11 @@ fn completed_superblock_uses_backup_as_checkpoint_until_normal_persist() {
     );
     assert_eq!(
         WriteBufferPool::read_shard_checkpoint(&dev, 0).unwrap(),
-        Some(empty),
-        "a normal checkpoint must replace the migration backup"
+        Some(ShardCheckpoint {
+            max_seq: seq + LOST_SEQ_ROOM,
+            head_seq: seq + LOST_SEQ_ROOM,
+            ..empty
+        }),
     );
 }
 
@@ -1322,7 +1327,7 @@ fn data_page_that_looks_like_migration_marker_is_never_control_metadata() {
     )
     .unwrap();
     assert_eq!(reopened.shard_count(), 2);
-    assert_eq!(reopened.next_sequence(), seq + 1);
+    assert_eq!(reopened.next_sequence(), seq + 1 + LOST_SEQ_ROOM);
     drop(reopened);
 
     let dev = RawDevice::open_or_create(tmp.path(), size).unwrap();
@@ -1373,7 +1378,7 @@ fn clean_packed_checkpoint_migration_preserves_seq_floor() {
     assert_eq!(migrated.shard_count(), 8);
     assert_eq!(migrated.pending_count(), 0);
     assert!(migrated.physical_is_empty());
-    assert_eq!(migrated.next_sequence(), seq + 1);
+    assert_eq!(migrated.next_sequence(), seq + 1 + LOST_SEQ_ROOM);
 }
 
 #[test]
@@ -2190,6 +2195,7 @@ fn uring_sync_batch_chunks_over_sq_depth() {
         entries.push(StagedEntry {
             pending,
             payload,
+            stored: None,
             staged_at: Instant::now(),
         });
     }
@@ -2366,6 +2372,7 @@ fn uring_sync_fast_path_single_linked_chain() {
         entries.push(StagedEntry {
             pending,
             payload,
+            stored: None,
             staged_at: Instant::now(),
         });
     }
@@ -2859,6 +2866,8 @@ fn guided_recovery_treats_zero_used_checkpoint_as_empty_even_if_offsets_differ()
         tail_offset: 0,
         max_seq: 42,
         used_bytes: 0,
+        tail_seq: 0,
+        head_seq: 0,
     };
 
     let scan = BufferShard::rebuild_indices_guided(
@@ -2915,6 +2924,8 @@ fn guided_recovery_crosses_one_wrap_gap_from_previous_packed_generation() {
         tail_offset: 6 * slot,
         max_seq: 3,
         used_bytes: 0,
+        tail_seq: 0,
+        head_seq: 0,
     };
 
     let scan = BufferShard::rebuild_indices_guided(
@@ -3096,6 +3107,7 @@ fn make_ring(capacity_slots: u32) -> RingState {
         flushed_seqs: HashSet::new(),
         pending_seqs: BTreeSet::new(),
         head_became_at: None,
+        head_seq: 0,
     }
 }
 
@@ -4300,6 +4312,8 @@ fn packed_checkpoint_fold_accumulates_across_epochs_and_survives_commit() {
         tail_offset: seq,
         max_seq: seq,
         used_bytes: seq,
+        tail_seq: 0,
+        head_seq: 0,
     };
     // Two epochs fold before a single write.
     state.fold_pending(0, bump(200));
@@ -4577,13 +4591,11 @@ fn lane_publish_acks_do_not_wait_for_a_trailing_checkpoint_page() {
     tmp.as_file().set_len(size).unwrap();
     let backend = Arc::new(NoUringCountingBackend::open(tmp.path(), size, 0));
     let pool = open_lane_publish_pool(backend.clone(), 8 * 1024 * 1024, true, 1);
-    let before = lv2_lane_publish_stats();
     for i in 0..64u64 {
         pool.append("vol", Lba(i), 1, &[i as u8; BLOCK_SIZE as usize], 1)
             .unwrap();
     }
     let warm = lv2_lane_publish_stats();
-    assert!(warm.ckpt_sync_pages > before.ckpt_sync_pages, "fresh shards must page synchronously");
     backend.fail_packed_writes.store(true, Ordering::Release);
     for i in 64..68u64 {
         let ticket = pool
@@ -4686,6 +4698,8 @@ fn packed_generation_reservation_never_hands_out_a_number_twice() {
         tail_offset: 0,
         max_seq: 1,
         used_bytes: 0,
+        tail_seq: 0,
+        head_seq: 0,
     };
     let mut state = PackedCheckpointState::new(5, vec![checkpoint; 4]).unwrap();
     // Lane-publish thread reserves 6 and writes it outside the mutex...
@@ -4712,3 +4726,499 @@ fn packed_generation_reservation_never_hands_out_a_number_twice() {
     assert_eq!(state.pending_checkpoints[0].max_seq, 9);
 }
 
+
+/// Compressed and raw entries next to each other: read back while running,
+/// after a deleted volume was marked in the log, and after a crash.
+#[test]
+fn compressed_entries_survive_eviction_deletion_and_a_crash() {
+    for path in [
+        ReorderConsumerPath::Serial,
+        ReorderConsumerPath::Global,
+        ReorderConsumerPath::UringPipeline,
+    ] {
+        let size = 64 << 20;
+        let tmp = NamedTempFile::new().unwrap();
+        tmp.as_file().set_len(size).unwrap();
+        let pool = open_reorder_test_pool(path, tmp.path(), size).unwrap();
+        let mut expected = Vec::new();
+        for i in 0..240u64 {
+            pool.set_compress_log(i % 5 != 4);
+            let lba_count = [1u32, 4, 7, 32][i as usize % 4];
+            let mut noise = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            // A third each: incompressible, a quarter zeros, one repeated byte.
+            let payload: Vec<u8> = (0..lba_count as usize * BLOCK_SIZE as usize)
+                .map(|at| {
+                    noise = noise.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    match i % 3 {
+                        0 => (noise >> 56) as u8,
+                        1 if at % 4096 >= 1024 => (noise >> 56) as u8,
+                        1 => 0,
+                        _ => i as u8,
+                    }
+                })
+                .collect();
+            let vol = if i % 7 == 3 { "deleted" } else { "kept" };
+            let seq = pool.append(vol, Lba(i * 64), lba_count, &payload, 5).unwrap();
+            expected.push((seq, vol, Lba(i * 64), lba_count, payload));
+        }
+        let log_blocks = |pool: &WriteBufferPool| -> u64 {
+            let pending = pool.shards.iter().flat_map(|s| s.shard.pending_entries_arc_snapshot());
+            pending.map(|entry| u64::from(entry.disk_len / BLOCK_SIZE)).sum()
+        };
+        let data_blocks: u64 = expected.iter().map(|entry| u64::from(entry.3)).sum();
+        assert!(log_blocks(&pool) < data_blocks, "{path:?}: {}", log_blocks(&pool));
+
+        let check = |pool: &WriteBufferPool, deleted: bool| {
+            for (_, vol, lba, lba_count, payload) in &expected {
+                let got = pool.lookup(vol, *lba).unwrap();
+                if deleted && *vol == "deleted" {
+                    assert!(got.is_none(), "{path:?}: {lba:?} came back");
+                    continue;
+                }
+                let got = got.unwrap_or_else(|| panic!("{path:?}: {lba:?} is lost"));
+                assert_eq!(got.lba_count, *lba_count);
+                assert!(got.payload.unwrap()[..] == payload[..], "{path:?}: {lba:?}");
+            }
+        };
+        let evict = |pool: &WriteBufferPool| {
+            let seqs: Vec<u64> = expected.iter().map(|entry| entry.0).collect();
+            pool.shards.iter().for_each(|s| s.shard.evict_hydrated_payloads(&seqs));
+            assert_eq!(pool.payload_memory_bytes(), 0);
+        };
+        evict(&pool);
+        check(&pool, false);
+        pool.purge_volume("deleted").unwrap();
+        evict(&pool);
+        check(&pool, true);
+
+        let image = NamedTempFile::new().unwrap();
+        std::fs::copy(tmp.path(), image.path()).unwrap();
+        let crashed = open_reorder_test_pool(path, image.path(), size).unwrap();
+        check(&crashed, true);
+        assert_eq!(crashed.pending_count(), pool.pending_count());
+    }
+}
+
+// ---- recovery of a ring that wraps ---------------------------------------
+
+/// Writes `entries` (first slot, seq, blocks of data) into a ring of `slots` slots, later
+/// ones over earlier ones, and recovers it. An entry takes one slot more than it has blocks.
+/// Checkpoint: (tail slot, head slot, used slots, max seq, (tail seq, head seq)); those of
+/// older versions have zeros there.
+fn recover_ring(
+    slots: u64,
+    entries: &[(u64, u64, u32)],
+    (tail, head, used, max_seq, (tail_seq, head_seq)): (u64, u64, u64, u64, (u64, u64)),
+) -> (Vec<u64>, ScanResult) {
+    let slot = BufferShard::slot_size();
+    let tmp = NamedTempFile::new().unwrap();
+    tmp.as_file().set_len(slots * slot).unwrap();
+    let dev = RawDevice::open_or_create(tmp.path(), slots * slot).unwrap();
+    for (at, seq, blocks) in entries {
+        let payload = vec![*seq as u8; (blocks * BLOCK_SIZE) as usize];
+        let crc = crc32fast::hash(&payload);
+        let encoded =
+            BufferEntry::encode(*seq, "ring", Lba(*seq), *blocks, crc, false, 1, &payload).unwrap();
+        assert_eq!(encoded.len() as u64, (u64::from(*blocks) + 1) * slot);
+        dev.write_at(&encoded, at * slot).unwrap();
+    }
+    let pending_entries = fast_dashmap(DASHMAP_SHARDS);
+    let scan = BufferShard::rebuild_indices_guided(
+        &dev,
+        slots * slot,
+        &ShardCheckpoint {
+            head_offset: head * slot,
+            tail_offset: tail * slot,
+            max_seq,
+            used_bytes: used * slot,
+            tail_seq,
+            head_seq,
+        },
+        &fast_dashmap(DASHMAP_SHARDS),
+        &fast_dashmap(DASHMAP_SHARDS),
+        &fast_dashmap(DASHMAP_SHARDS),
+        &pending_entries,
+        &AtomicU64::new(0),
+    )
+    .unwrap();
+    let mut seqs: Vec<u64> = pending_entries.iter().map(|entry| *entry.key()).collect();
+    seqs.sort_unstable();
+    (seqs, scan)
+}
+
+fn ring_slots(scan: &ScanResult) -> (u64, u64, u64) {
+    let slot = BufferShard::slot_size();
+    (scan.tail_offset / slot, scan.head_offset / slot, scan.used_bytes / slot)
+}
+
+#[test]
+fn recovery_reads_a_ring_that_is_exactly_full() {
+    let entries = [(4, 5, 1), (6, 6, 1), (0, 7, 1), (2, 8, 1)];
+    for seqs in [(5, 8), (0, 0)] {
+        let (seqs, scan) = recover_ring(8, &entries, (4, 4, 8, 8, seqs));
+        assert_eq!(seqs, [5, 6, 7, 8]);
+        assert_eq!(ring_slots(&scan), (4, 4, 8));
+    }
+}
+
+#[test]
+fn recovery_steps_over_an_old_entry_where_the_ring_ends() {
+    // Entry 7 did not fit into slots 8..10, where entry 2 of the lap before still is. The
+    // checkpoint is from before entry 7.
+    let entries = [(8, 2, 1), (4, 5, 1), (6, 6, 1), (0, 7, 2)];
+    for seqs in [(5, 6), (0, 0)] {
+        let (seqs, scan) = recover_ring(10, &entries, (4, 8, 4, 6, seqs));
+        assert_eq!(seqs, [5, 6, 7]);
+        assert_eq!(ring_slots(&scan), (4, 3, 9), "the gap is in use too");
+    }
+}
+
+#[test]
+fn recovery_does_not_bring_back_an_old_entry_from_the_gap() {
+    let entries = [(8, 2, 1), (4, 5, 1), (6, 6, 1), (0, 7, 2)];
+    for seqs in [(5, 7), (0, 0)] {
+        let (seqs, scan) = recover_ring(10, &entries, (4, 3, 9, 7, seqs));
+        assert_eq!(seqs, [5, 6, 7]);
+        assert_eq!(ring_slots(&scan), (4, 3, 9));
+    }
+    // The same with nothing left in front of the gap: the tail is past it by now, and entry 8
+    // took the place of 5 and 6.
+    let entries = [(8, 2, 1), (0, 7, 2), (3, 8, 4)];
+    let (seqs, scan) = recover_ring(10, &entries, (4, 3, 9, 7, (5, 7)));
+    assert_eq!(seqs, [7, 8]);
+    assert_eq!(ring_slots(&scan), (0, 8, 8));
+}
+
+#[test]
+fn recovery_keeps_older_entries_behind_newer_ones() {
+    // Since the checkpoint, entry 5 at the tail was reclaimed and entry 10 took its place.
+    let entries = [(0, 5, 1), (2, 6, 1), (4, 7, 1), (6, 8, 1), (8, 9, 1), (0, 10, 1)];
+    for seqs in [(5, 8), (0, 0)] {
+        let (seqs, scan) = recover_ring(10, &entries, (0, 8, 8, 8, seqs));
+        assert_eq!(seqs, [6, 7, 8, 9, 10]);
+        assert_eq!(ring_slots(&scan), (2, 2, 10));
+    }
+}
+
+#[test]
+fn recovery_drops_an_entry_the_ring_has_skipped_since_the_checkpoint() {
+    // Slot 8 held the tail, entry 5, and slot 0 entry 6. Both were reclaimed; entry 9 did not
+    // fit into the last two slots and overwrote 6.
+    let entries = [(8, 5, 1), (0, 6, 1), (3, 7, 1), (5, 8, 2), (0, 9, 2)];
+    let (seqs, scan) = recover_ring(10, &entries, (8, 5, 7, 7, (5, 7)));
+    assert_eq!(seqs, [7, 8, 9]);
+    assert_eq!(ring_slots(&scan), (3, 3, 10));
+}
+
+#[test]
+fn recovery_ignores_old_entries_in_reserved_space() {
+    // Space was reserved for entries 20 (slots 2..4) and 21, neither reached the disk.
+    let old = [(2, 3, 1), (4, 4, 1), (6, 5, 1)];
+    let (seqs, scan) = recover_ring(10, &old, (2, 6, 4, 20, (20, 21)));
+    assert!(seqs.is_empty(), "{seqs:?}");
+    assert_eq!(scan.used_bytes, 0);
+    // Entry 20 did.
+    let entries = [(2, 3, 1), (4, 4, 1), (6, 5, 1), (2, 20, 1)];
+    let (seqs, scan) = recover_ring(10, &entries, (2, 6, 4, 20, (20, 21)));
+    assert_eq!(seqs, [20]);
+    assert_eq!(ring_slots(&scan), (2, 4, 2));
+}
+
+#[test]
+fn recovery_knows_the_entry_at_zero_that_the_checkpoint_counts() {
+    // Entry 6 had its space, and was written after the checkpoint.
+    let entries = [(8, 5, 1), (0, 6, 5)];
+    let (seqs, scan) = recover_ring(10, &entries, (8, 6, 8, 5, (5, 6)));
+    assert_eq!(seqs, [5, 6]);
+    assert_eq!(ring_slots(&scan), (8, 6, 8));
+}
+
+/// Entries 5 and 6 at the tail were reclaimed, and 10 to 14 on their way, when the first run
+/// crashed. Only 11 and 14, in the place of 6, reached the disk. They must neither appear at
+/// a later recovery nor hide what is behind them.
+#[test]
+fn recovery_erases_what_it_leaves_out() {
+    let entries = [(2, 5, 1), (4, 6, 1), (6, 7, 1), (8, 8, 1), (12, 11, 1), (4, 14, 1)];
+    let (first, scan) = recover_ring(14, &entries, (2, 10, 8, 8, (5, 8)));
+    assert_eq!(first, [5, 7, 8]);
+    let slot = BufferShard::slot_size();
+    assert_eq!(scan.left_behind, [4 * slot, 12 * slot]);
+
+    let tmp = NamedTempFile::new().unwrap();
+    let dev = RawDevice::open_or_create(tmp.path(), 14 * slot).unwrap();
+    dev.write_at(&vec![0xAB; 14 * slot as usize], 0).unwrap();
+    BufferShard::erase_left_behind(&dev, &scan.left_behind).unwrap();
+    let mut ring = vec![0u8; 14 * slot as usize];
+    dev.read_at(&mut ring, 0).unwrap();
+    for (at, block) in ring.chunks(slot as usize).enumerate() {
+        let expected = if at == 4 || at == 12 { 0 } else { 0xAB };
+        assert!(block.iter().all(|byte| *byte == expected), "block {at}");
+    }
+
+    // The next run has written nothing.
+    let entries = [(2, 5, 1), (6, 7, 1), (8, 8, 1)];
+    let (tail, head, used) = ring_slots(&scan);
+    let max_seq = scan.max_seq + LOST_SEQ_ROOM;
+    let (second, scan) = recover_ring(14, &entries, (tail, head, used, max_seq, (5, max_seq)));
+    assert_eq!(first, second);
+    assert!(scan.left_behind.is_empty());
+}
+
+/// A block of user data that is an entry itself, at the start of the region that the
+/// checkpoint counts, inside of an entry written since.
+#[test]
+fn recovery_does_not_erase_data_that_looks_like_an_entry() {
+    let slot = BufferShard::slot_size() as usize;
+    let block = [7u8; BLOCK_SIZE as usize];
+    let crc = crc32fast::hash(&block);
+    let inner = BufferEntry::encode(99, "ring", Lba(9), 1, crc, false, 1, &block).unwrap();
+    assert!(BufferEntry::from_bytes(&inner).is_some());
+    let mut payload = vec![0u8; 3 * slot];
+    // The header and the name of the outer one take 52 bytes: this is slot 2 of the ring.
+    payload[2 * slot - 52..].copy_from_slice(&inner[..slot + 52]);
+    let tmp = NamedTempFile::new().unwrap();
+    let size = 12 * slot as u64;
+    tmp.as_file().set_len(size).unwrap();
+    let dev = RawDevice::open_or_create(tmp.path(), size).unwrap();
+    let put = |at: u64, seq: u64, payload: &[u8]| {
+        let blocks = (payload.len() / slot) as u32;
+        let crc = crc32fast::hash(payload);
+        let entry =
+            BufferEntry::encode(seq, "ring", Lba(seq * 8), blocks, crc, false, 1, payload).unwrap();
+        dev.write_at(&entry, at * slot as u64).unwrap();
+    };
+    put(4, 6, &[1; BLOCK_SIZE as usize]);
+    put(6, 7, &[2; BLOCK_SIZE as usize]);
+    put(8, 8, &vec![3; 3 * slot]);
+    put(0, 9, &payload);
+    let pending_entries = fast_dashmap(DASHMAP_SHARDS);
+    // Tail at slot 2, the inside of entry 9 by now, where entry 5 was.
+    let checkpoint = ShardCheckpoint {
+        head_offset: 8 * slot as u64,
+        tail_offset: 2 * slot as u64,
+        max_seq: 7,
+        used_bytes: 6 * slot as u64,
+        tail_seq: 5,
+        head_seq: 7,
+    };
+    let scan = BufferShard::rebuild_indices_guided(
+        &dev,
+        size,
+        &checkpoint,
+        &fast_dashmap(DASHMAP_SHARDS),
+        &fast_dashmap(DASHMAP_SHARDS),
+        &fast_dashmap(DASHMAP_SHARDS),
+        &pending_entries,
+        &AtomicU64::new(0),
+    )
+    .unwrap();
+    let mut seqs: Vec<u64> = pending_entries.iter().map(|entry| *entry.key()).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, [6, 7, 8, 9]);
+    assert!(scan.left_behind.is_empty(), "{:?}", scan.left_behind);
+}
+
+/// A write is lost in a crash although a later one, never acknowledged either, reached the
+/// disk. The next run writes the same block in the place of the lost one, and crashes too.
+#[test]
+fn a_write_that_was_never_acknowledged_does_not_hide_a_newer_one() {
+    for (shards, used_before) in [(1, true), (4, true), (1, false), (4, false)] {
+        let size = (1 + shards + 100 * shards) * u64::from(BLOCK_SIZE);
+        let open = |file: &NamedTempFile| {
+            WriteBufferPool::open_with_options_full_and_limits(
+                Arc::new(NoUringCountingBackend::open(file.path(), size, 0)),
+                Duration::ZERO,
+                shards as usize,
+                16,
+                Duration::from_secs(1),
+                0,
+                None,
+                BufferRuntimeLimits::default().with_checkpoint_epoch_interval(8),
+            )
+            .unwrap()
+        };
+        let copy = |file: &NamedTempFile| {
+            let image = NamedTempFile::new().unwrap();
+            std::fs::copy(file.path(), image.path()).unwrap();
+            image
+        };
+        let block = |content: u8| [content; BLOCK_SIZE as usize];
+        let file = NamedTempFile::new().unwrap();
+        file.as_file().set_len(size).unwrap();
+        if used_before {
+            open(&file).append("vol", Lba(64), 1, &block(1), 1).unwrap();
+        }
+
+        let pool = open(&file);
+        let crashed = copy(&file);
+        pool.append("vol", Lba(128), 1, &block(2), 1).unwrap();
+        let written = pool.append("vol", Lba(0), 1, &block(3), 1).unwrap();
+        let entry = pool.pending_entry_arc(written).unwrap();
+        let at = (1 + shards) * u64::from(BLOCK_SIZE) + entry.disk_offset;
+        let mut bytes = vec![0u8; entry.disk_len as usize];
+        pool.root_device.read_at(&mut bytes, at).unwrap();
+        RawDevice::open_or_create(crashed.path(), size).unwrap().write_at(&bytes, at).unwrap();
+
+        let pool = open(&crashed);
+        assert!(pool.lookup("vol", Lba(0)).unwrap().is_none());
+        pool.append("vol", Lba(0), 1, &block(4), 1).unwrap();
+        let pool = open(&copy(&crashed));
+        let found = pool.lookup("vol", Lba(0)).unwrap().unwrap().payload.unwrap();
+        assert_eq!(found[0], 4, "{shards} shards, used before: {used_before}");
+    }
+}
+
+/// What metadb has applied but not made durable is only in the log.
+#[test]
+fn deleting_a_volume_keeps_the_applied_writes_of_the_others() {
+    for path in [ReorderConsumerPath::Serial, ReorderConsumerPath::Global] {
+        let size = 4 << 20;
+        let file = NamedTempFile::new().unwrap();
+        file.as_file().set_len(size).unwrap();
+        let pool = open_reorder_test_pool(path, file.path(), size).unwrap();
+        let block = [7u8; BLOCK_SIZE as usize];
+        let seq = pool.append("kept", Lba(0), 1, &block, 1).unwrap();
+        pool.mark_applied(seq, Lba(0), 1).unwrap();
+        for lba in 0..64 {
+            pool.append("deleted", Lba(lba), 1, &block, 1).unwrap();
+        }
+        pool.purge_volume("deleted").unwrap();
+        pool.persist_checkpoints().unwrap();
+        let image = NamedTempFile::new().unwrap();
+        std::fs::copy(file.path(), image.path()).unwrap();
+        let crashed = open_reorder_test_pool(path, image.path(), size).unwrap();
+        assert!(crashed.lookup("kept", Lba(0)).unwrap().is_some(), "{path:?}");
+        assert!(crashed.lookup("deleted", Lba(0)).unwrap().is_none());
+        // Once metadb has it, the space is free again.
+        pool.durable_seq_handle().store(pool.applied_frontier(), Ordering::Release);
+        pool.release_below(pool.applied_frontier()).unwrap();
+        assert!(pool.physical_is_empty(), "{path:?}");
+    }
+}
+
+/// Entries that were written but never acknowledged stay on the disk behind the first hole. A
+/// later run must not number its own entries such that they look like the continuation.
+#[test]
+fn sequence_numbers_leave_room_for_entries_a_crash_lost() {
+    let (pool, tmp) = create_pool(1 << 20, Duration::ZERO);
+    let block = [7u8; BLOCK_SIZE as usize];
+    let seq = pool.append("vol", Lba(0), 1, &block, 1).unwrap();
+    drop(pool);
+    let dev = RawDevice::open_or_create(tmp.path(), 1 << 20).unwrap();
+    let pool = WriteBufferPool::open_with_group_commit_wait(dev, Duration::ZERO).unwrap();
+    assert!(pool.append("vol", Lba(1), 1, &block, 1).unwrap() > seq + 100_000);
+}
+
+/// Small rings that wrap and fill up all the time, crashed over and over. After each crash an
+/// address reads as its last acknowledged write, or, if that one had been flushed, as nothing.
+#[test]
+fn acknowledged_writes_survive_crashes_of_a_wrapping_ring() {
+    for (path, lane_publish, seed) in [
+        (ReorderConsumerPath::Serial, false, 1u64),
+        (ReorderConsumerPath::Global, false, 2),
+        (ReorderConsumerPath::Global, true, 3),
+        (ReorderConsumerPath::UringPipeline, false, 4),
+    ] {
+        // For more than a run in passing.
+        let seed = seed + std::env::var("CRASH_SEED").map_or(0, |n| n.parse::<u64>().unwrap() * 100);
+        let mut random = seed;
+        let mut next = move |below: u64| {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (random >> 33) % below
+        };
+        let shards = if matches!(path, ReorderConsumerPath::Global) { 4 } else { 1 };
+        // Superblock and checkpoints in front, 97 blocks per shard: more than the eight
+        // entries that may be written until the next checkpoint page.
+        let size = (1 + shards + 97 * shards) * u64::from(BLOCK_SIZE);
+        let open = |file: &std::path::Path| {
+            let backend: Arc<dyn BlockBackend> = if shards == 4 {
+                Arc::new(NoUringCountingBackend::open(file, size, 0))
+            } else {
+                Arc::new(RawDevice::open_or_create(file, size).unwrap())
+            };
+            let uring = matches!(path, ReorderConsumerPath::UringPipeline).then_some(64);
+            let limits = BufferRuntimeLimits::default()
+                .with_checkpoint_epoch_interval(8)
+                .with_lane_publish(lane_publish);
+            WriteBufferPool::open_with_options_full_and_limits(
+                backend,
+                Duration::ZERO,
+                shards as usize,
+                1,
+                Duration::from_millis(1),
+                1 << 20,
+                uring,
+                limits,
+            )
+            .unwrap()
+        };
+        let mut file = NamedTempFile::new().unwrap();
+        file.as_file().set_len(size).unwrap();
+        let mut pool = open(file.path());
+        // Per address: the last acknowledged seq and its content.
+        let mut newest: HashMap<u64, (u64, u8)> = HashMap::new();
+        let mut unflushed: std::collections::BTreeMap<u64, u64> = Default::default();
+        let mut full = 0;
+        for step in 0..1000u64 {
+            let lba = next(48);
+            pool.set_compress_log(next(2) == 0);
+            let blocks = 1 + next(6) as u32;
+            // Constant content compresses into one block, noise not at all.
+            let content = next(256) as u8;
+            let mut payload = vec![content; (blocks * BLOCK_SIZE) as usize];
+            if next(2) == 0 {
+                payload.iter_mut().skip(1).for_each(|byte| *byte = next(256) as u8);
+            }
+            let mut tries = 0;
+            let seq = loop {
+                tries += 1;
+                assert!(tries < 200, "{path:?} step {step}: no space with {unflushed:?}");
+                match pool.append("ring", Lba(lba * 16), blocks, &payload, 1) {
+                    Ok(seq) => break seq,
+                    Err(OnyxError::BufferPoolFull(_)) => full += 1,
+                    Err(error) => panic!("{path:?}: {error}"),
+                }
+                for _ in 0..1 + next(3) {
+                    let Some((seq, lba)) = unflushed.pop_first() else { break };
+                    if let Some(entry) = pool.pending_entry_arc(seq) {
+                        pool.mark_applied(seq, Lba(lba * 16), entry.lba_count).unwrap();
+                    }
+                }
+                let flushed = unflushed.first_key_value().map_or(u64::MAX, |(seq, _)| seq - 1);
+                pool.durable_seq_handle().store(flushed, Ordering::Release);
+                pool.release_below(flushed).unwrap();
+                if next(4) == 0 {
+                    pool.try_persist_checkpoints().unwrap();
+                }
+            };
+            newest.insert(lba, (seq, content));
+            unflushed.insert(seq, lba);
+            if next(20) != 0 {
+                continue;
+            }
+            let image = NamedTempFile::new().unwrap();
+            std::fs::copy(file.path(), image.path()).unwrap();
+            let crashed = open(image.path());
+            for (lba, (seq, content)) in &newest {
+                match crashed.lookup("ring", Lba(lba * 16)).unwrap() {
+                    Some(got) => {
+                        assert_eq!(got.seq, *seq, "{path:?} step {step}: old data at {lba}");
+                        assert_eq!(got.payload.unwrap()[0], *content);
+                    }
+                    None => assert!(
+                        !unflushed.contains_key(seq),
+                        "{path:?} step {step}: lost seq {seq} at {lba}"
+                    ),
+                }
+            }
+            // Go on from the crashed state, where flushed entries are to be flushed again.
+            drop(std::mem::replace(&mut pool, crashed));
+            file = image;
+            unflushed.clear();
+            for entry in pool.shards.iter().flat_map(|s| s.shard.pending_entries_arc_snapshot()) {
+                unflushed.insert(entry.seq, entry.start_lba.0 / 16);
+            }
+        }
+        assert!(full > 100, "{path:?}: the ring was full {full} times");
+    }
+}

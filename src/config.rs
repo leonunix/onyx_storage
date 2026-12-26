@@ -538,7 +538,8 @@ pub struct MetaConfig {
     /// reaches this percentage. The ring is the durable write journal in
     /// buffer mode, so this lets deployments use it as the cheap aggregation
     /// window while retaining headroom for a checkpoint to finish before
-    /// write throttling starts. Set to 0 to disable the ring trigger.
+    /// write throttling starts. Set to 0 to disable the ring trigger; a ring that
+    /// is nearly full of applied writes starts a checkpoint all the same.
     #[serde(default)]
     pub checkpoint_ring_fill_pct: u8,
     /// How long metadb's WAL writer waits for new sibling committers before
@@ -1590,6 +1591,10 @@ fn default_read_pool_workers() -> usize {
     4
 }
 
+/// See [`ChunkletConfig::uring_write_window_sqes`].
+fn default_uring_write_window_sqes() -> usize {
+    64
+}
 /// On since 2026-08-02 — see [`ChunkletConfig::uring_writev_coalesce`] for the
 /// box acceptance; `false` is the rollback.
 fn default_uring_writev_coalesce() -> bool {
@@ -1709,6 +1714,19 @@ pub struct ChunkletConfig {
     /// `0` keeps that legacy 64; the value is capped by chunklet's ring depth.
     #[serde(default)]
     pub uring_write_chunk_ops: usize,
+    /// Requests a batched chunklet write keeps on their way to the disks at once.
+    /// Each completion lets the next one go, so one slow disk no longer holds up
+    /// the others at the end of every wave. `0` brings the waves back (send
+    /// `uring_write_chunk_ops`, wait for all of them); the value is capped by
+    /// chunklet's ring depth.
+    ///
+    /// Default 64, measured on 2026-12-26 on a pool whose free space is in pieces
+    /// of 25 KiB on average, off/on/off/on in one process: sequential 128 KiB
+    /// writes 1770 -> 2510 MiB/s with p99 20.7 -> 9.6 ms, and a saturated 70/30 mix
+    /// reads 2020 -> 2210 MiB/s with p99 3.6 -> 3.3 ms.
+    /// Runtime switch `uring-window`.
+    #[serde(default = "default_uring_write_window_sqes")]
+    pub uring_write_window_sqes: usize,
     /// Submit an adjacency-merged strip group as one `IORING_OP_WRITEV` with an
     /// iovec per strip, instead of copying the strips into one bounce buffer.
     ///
@@ -1917,6 +1935,7 @@ impl Default for ChunkletConfig {
             discard_free_space: true,
             meta_exact_locks: true,
             uring_write_chunk_ops: 0,
+            uring_write_window_sqes: default_uring_write_window_sqes(),
             uring_writev_coalesce: default_uring_writev_coalesce(),
             pd_write_foreground_workers: 0,
             pd_write_background_workers: 0,
@@ -2195,6 +2214,14 @@ pub struct BufferConfig {
     /// epochs/s, N=4 widens the replay window by ~0.9 ms of appends.
     #[serde(default)]
     pub lv2_checkpoint_epoch_interval: usize,
+    /// LZ4-compress each write on its way into the log. Payloads are whole
+    /// blocks, so an entry otherwise takes one block more than its data for a
+    /// header of 50 bytes: a 16 KiB write is 20 KiB in the log, twice (mirror).
+    /// Data that does not compress is written as it is. Versions before
+    /// 2026-12-26 cannot read compressed entries: before going back to one, stop
+    /// the engine cleanly, which empties the log. Runtime switch: `log-compress`.
+    #[serde(default = "default_compress_log")]
+    pub compress_log: bool,
     /// Prepared-batch channel depth for each LV2 global root-write lane.
     /// Smaller values propagate a slow root write back to shard staging sooner,
     /// allowing later entries to coalesce before encoding. 0 preserves the
@@ -2289,6 +2316,7 @@ impl Default for BufferConfig {
             lv2_prepared_queue_depth_per_lane: 0,
             lv2_write_lanes: 0,
             lv2_checkpoint_epoch_interval: 0,
+            compress_log: default_compress_log(),
             prewait_ring_space_outside_order: false,
             throttle_min_pct: 0,
             throttle_max_pct: 0,
@@ -3028,6 +3056,9 @@ fn default_buffer_capacity_mb() -> usize {
 }
 fn default_flush_watermark_pct() -> u8 {
     80
+}
+fn default_compress_log() -> bool {
+    true
 }
 fn default_group_commit_wait_us() -> u64 {
     // Under load the next batch builds up while the lane writes; at low load a

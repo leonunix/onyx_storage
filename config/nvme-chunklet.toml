@@ -63,6 +63,11 @@ io_backend = "uring"
 # Any strip that is not itself block aligned (parity strips are plain Vec<u8>) falls
 # its whole group back to the bounce path, so correctness never depends on this.
 uring_writev_coalesce = true
+# Requests a batched write keeps on their way to the disks at once; 0 = send a wave,
+# wait for all of it. 64 is also the code default. 2026-12-26, free space in pieces
+# of 25 KiB: sequential 128 KiB writes 1770 -> 2510 MiB/s, p99 20.7 -> 9.6 ms; the
+# saturated 70/30 mix reads +9 %, p99 3.6 -> 3.3 ms. Runtime: `uring-window`.
+uring_write_window_sqes = 64
 spare_pct = 5
 # Phase 4d online-failover acceptance: watchdog probes every live PD's head
 # superblock (O_DIRECT), N consecutive misses -> mark_pd_failed -> (auto_failover)
@@ -126,7 +131,20 @@ block_cache_mb = 32768
 memtable_budget_mb = 8192
 index_pin_mb = 8192
 lsm_bloom_bits_per_entry = 20
-checkpoint_interval_ms = 5000
+# The next five settings belong together: they decide how often metadata pages are
+# written again. Each checkpoint writes a whole 4 KiB page per touched leaf, so
+# fewer and larger checkpoints write less. Measured on 2026-12-26 (70/30, 4-32 KiB,
+# QD256, 512 GiB working set), bytes on the disks per user byte: metadata 1.56 ->
+# 0.65, everything 5.37 -> 4.46, user writes 961 -> 1003 MB/s; at a fixed load the
+# write p99 went from 1.35 to 0.60 ms. Costs memory, which is why the code defaults
+# are smaller: up to 64 M refcount entries and two rounds of 16 M L2P entries.
+#
+# A checkpoint also starts when a shard of LV2 is nearly full of writes that are
+# applied already, so a longer interval cannot stop the foreground.
+checkpoint_interval_ms = 20000
+# Dirty pages that start a checkpoint at once. The code default (100000) started
+# 1952 of 2000 checkpoints on this box, one after the other.
+flush_dirty_pages_threshold = 4000000
 group_commit_timeout_us = 1
 dedup_shards = 8
 dedup_cuckoo_buckets = 64000000
@@ -139,9 +157,9 @@ page_write_workers = 8
 l2p_buffer_enabled = true
 # Global L2P-mutation budget per Open BFG. The historical 64k default rolled a
 # BFG (and forced a checkpoint) every 64k mutations, causing a checkpoint storm.
-# Pin the box-validated 4M value so this profile is also safe with older binaries;
-# the crossing batch bounds submitted work to limit + max_single_batch - 1.
-l2p_buffer_soft_entries = 4000000
+# 4M still ended a round every few seconds here; 16M lets the 20 s interval decide.
+# The crossing batch bounds submitted work to limit + max_single_batch - 1.
+l2p_buffer_soft_entries = 16000000
 rc_authoritative_reclaim = true
 commit_direct_apply_enabled = true
 bfg_threads_enabled = true
@@ -182,7 +200,10 @@ l2p_checkpoint_pipeline_enabled = true
 # onyx-integration Gate 2 (re-drive no-double-count + ckpt amortization).
 rc_delta_run_persist_enabled = true
 rc_condense_interval_cycles = 8
-rc_segment_overlay_max_entries = 4000000
+# Refcount entries kept in memory between two condenses. At 4M the shards reached
+# their share (250k each) after 3 rounds and rewrote their base pages then, so the
+# 8 above never came into play.
+rc_segment_overlay_max_entries = 64000000
 
 [storage]
 # LV3 write-batcher coalesce window. 0 = compiled default (2 ms).
@@ -348,6 +369,12 @@ stripe_refill_width_bias = false
 # held for the whole space wait, and the induced order_wait was 20.8 ms of a
 # 67 ms append. Flip to true only for an A/B arm until it is proven.
 prewait_ring_space_outside_order = false
+# LZ4-compress writes on their way into the log (code default). Without it an entry
+# is one 4 KiB block larger than its data, twice (mirror). 2026-12-26, data that
+# compresses by 25 %: log bytes per user byte 2.45 -> 1.78, all bytes 4.28 -> 3.58;
+# about 3 us more per 16 KiB write. ⚠ Older versions cannot read such entries: stop
+# the engine cleanly before going back to one. Runtime: `log-compress on|off`.
+compress_log = true
 # device omitted: LV2 comes from the chunklet pool. capacity_mb is ignored in
 # the chunklet path (the ring sizes from the LD capacity).
 capacity_mb = 32768

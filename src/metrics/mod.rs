@@ -311,6 +311,9 @@ pub struct EngineMetrics {
     pub zone_read_dispatches: AtomicU64,
     pub buffer_appends: AtomicU64,
     pub buffer_append_bytes: AtomicU64,
+    /// What the appends take in the log, headers and padding included.
+    pub buffer_log_bytes: AtomicU64,
+    pub buffer_log_compressed_entries: AtomicU64,
     pub buffer_write_ops: AtomicU64,
     pub buffer_write_bytes: AtomicU64,
     pub buffer_append_total_ns: AtomicU64,

@@ -49,6 +49,8 @@ impl Default for EngineMetrics {
             zone_read_dispatches: AtomicU64::new(0),
             buffer_appends: AtomicU64::new(0),
             buffer_append_bytes: AtomicU64::new(0),
+            buffer_log_bytes: AtomicU64::new(0),
+            buffer_log_compressed_entries: AtomicU64::new(0),
             buffer_write_ops: AtomicU64::new(0),
             buffer_write_bytes: AtomicU64::new(0),
             buffer_append_total_ns: AtomicU64::new(0),

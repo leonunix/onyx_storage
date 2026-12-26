@@ -428,6 +428,7 @@ mod tests {
             StagedEntry {
                 pending,
                 payload,
+                stored: None,
                 staged_at: Instant::now(),
             },
             permit,

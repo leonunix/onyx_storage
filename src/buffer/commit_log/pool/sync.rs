@@ -154,6 +154,27 @@ impl WriteBufferPool {
                     let pending = &entry.pending;
                     let payload = &entry.payload;
                     let disk_len = pending.disk_len as usize;
+                    let slot = &mut dst[cursor..cursor + disk_len];
+                    cursor += disk_len;
+                    if let Some(stored) = &entry.stored {
+                        debug_assert_eq!(
+                            disk_len,
+                            BufferEntry::compressed_disk_len(&pending.vol_id, stored.len()),
+                        );
+                        BufferEntry::encode_compressed_into_slice(
+                            pending.seq,
+                            &pending.vol_id,
+                            pending.start_lba,
+                            pending.lba_count,
+                            pending.payload_crc32,
+                            false,
+                            pending.vol_created_at,
+                            stored,
+                            pending.disk_len,
+                            slot,
+                        )?;
+                        continue;
+                    }
                     debug_assert_eq!(
                         disk_len,
                         crate::io::aligned::round_up(
@@ -172,9 +193,8 @@ impl WriteBufferPool {
                         pending.vol_created_at,
                         payload,
                         pending.disk_len,
-                        &mut dst[cursor..cursor + disk_len],
+                        slot,
                     )?;
-                    cursor += disk_len;
                 }
             }
             spans.push(CoalescedSpan {
@@ -1429,23 +1449,19 @@ impl WriteBufferPool {
             }
             let publish_started = Instant::now();
             if let Some(packed) = packed {
-                let fresh_shard = {
+                {
                     let mut state = packed.lock();
-                    let mut fresh_shard = false;
                     for batch in &written {
-                        fresh_shard |= state.checkpoints[batch.member_idx].is_fresh_empty();
                         state.fold_pending(batch.member_idx, batch.checkpoint);
                     }
-                    fresh_shard
-                };
+                }
                 // The checkpoint page normally trails off the ack path, but open
-                // can only use it as a start point: a fresh shard's page is
-                // authoritative (nothing behind it is scanned) and the forward
-                // scan crosses at most one ring wrap. So a fresh shard, or a
-                // checkpoint thread that fell `max_uncovered` epochs behind,
-                // gets its page written here, before anything is acknowledged.
+                // can only use it as a start point: the forward scan crosses at
+                // most one ring wrap. So when the checkpoint thread fell
+                // `max_uncovered` epochs behind, the page is written here, before
+                // anything is acknowledged.
                 let behind = uncovered.fetch_add(1, Ordering::AcqRel) + 1;
-                if fresh_shard || behind > max_uncovered {
+                if behind > max_uncovered {
                     let _page_io = packed.page_io.lock();
                     let mut state = packed.lock();
                     WriteBufferPool::write_lane_publish_page_locked(root_device, &mut state);
@@ -1982,16 +1998,7 @@ impl WriteBufferPool {
                 // shutdown still writes a complete table (`persist_checkpoints`
                 // re-snapshots every shard, so it never reads `pending`).
                 epochs_since_checkpoint = epochs_since_checkpoint.saturating_add(1);
-                // A shard whose durable page still holds the fresh checkpoint is
-                // NOT covered by any older page (open treats fresh as an empty
-                // shard and scans nothing), so its first epoch must write one.
-                let fresh_shard = packed_guard.as_ref().is_some_and(|state| {
-                    batches
-                        .iter()
-                        .any(|batch| state.checkpoints[batch.member_idx].is_fresh_empty())
-                });
-                let write_checkpoint =
-                    epochs_since_checkpoint >= checkpoint_epoch_interval || fresh_shard;
+                let write_checkpoint = epochs_since_checkpoint >= checkpoint_epoch_interval;
                 let pending_generation = if let Some(state) = packed_guard.as_mut() {
                     for batch in &batches {
                         state.fold_pending(batch.member_idx, batch.checkpoint);
@@ -2527,6 +2534,7 @@ mod span_encode_tests {
         StagedEntry {
             pending,
             payload,
+            stored: None,
             staged_at: Instant::now(),
         }
     }

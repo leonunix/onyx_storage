@@ -129,6 +129,8 @@ fn configure_pool_io_backend(pool: &Pool, cfg: &ChunkletConfig) -> OnyxResult<()
         )?,
         None => pool.set_io_backend_with_uring_pool_config(cfg.io_backend.to_kind(), uring),
     }
+    #[cfg(target_os = "linux")]
+    uring_submit::set_write_window_sqes(cfg.uring_write_window_sqes);
     Ok(())
 }
 

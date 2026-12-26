@@ -209,6 +209,7 @@ impl BufferShard {
         let was_empty = ring.log_order.is_empty();
         ring.head_offset = (offset + len_bytes) % ring.capacity_bytes;
         ring.used_bytes += len_bytes + gap;
+        ring.head_seq = seq;
         ring.log_order.push_back(LogRecord {
             seq,
             disk_offset: offset,
@@ -268,31 +269,22 @@ impl BufferShard {
             ring.log_order.pop_front();
             ring.flushed_seqs.remove(&front.seq);
 
-            let entry_bytes = Self::slot_bytes(front.slot_count);
-            let entry_end = front.disk_offset + entry_bytes;
-
-            // Detect wrap gap: if this entry ends before the ring boundary
-            // but the next entry (or head) is at a lower offset, there is a
-            // dead gap at [entry_end, capacity) that was added to used_bytes
-            // when the ring wrapped.  Free it together with the entry.
+            // Free everything up to the next entry (or the head): the entry, and the
+            // gap behind it where the ring wrapped, or where recovery found nothing.
             let next_offset = ring
                 .log_order
                 .front()
                 .map(|next| next.disk_offset)
                 .unwrap_or(ring.head_offset);
-            let gap = if entry_end < ring.capacity_bytes && next_offset < entry_end {
-                ring.capacity_bytes - entry_end
-            } else {
-                0
+            let freed = match (next_offset + ring.capacity_bytes - front.disk_offset)
+                % ring.capacity_bytes
+            {
+                0 => ring.capacity_bytes,
+                bytes => bytes,
             };
-
-            ring.used_bytes = ring.used_bytes.saturating_sub(entry_bytes + gap);
+            ring.used_bytes = ring.used_bytes.saturating_sub(freed);
             ring.reclaim_ready += 1;
-            ring.tail_offset = ring
-                .log_order
-                .front()
-                .map(|next| next.disk_offset)
-                .unwrap_or(ring.head_offset);
+            ring.tail_offset = next_offset;
             ring.head_became_at = ring.log_order.front().map(|_| Instant::now());
         }
     }
@@ -302,7 +294,24 @@ impl BufferShard {
         pending: &PendingEntry,
     ) -> OnyxResult<()> {
         let payload_len = pending.lba_count as usize * BLOCK_SIZE as usize;
-        if device.direct_io() {
+        let raw_len = BufferEntry::raw_size_for(&pending.vol_id, payload_len);
+        if (pending.disk_len as usize) < raw_len {
+            // The markers below take the length of the entry from its payload.
+            let mut block = AlignedBuf::new_zeroed(BLOCK_SIZE as usize, false)?;
+            BufferEntry::encode_compressed_into_slice(
+                pending.seq,
+                &pending.vol_id,
+                pending.start_lba,
+                pending.lba_count,
+                pending.payload_crc32,
+                true,
+                pending.vol_created_at,
+                &[],
+                pending.disk_len,
+                block.as_mut_slice(),
+            )?;
+            device.write_at(&block.as_slice()[..BLOCK_SIZE as usize], pending.disk_offset)?;
+        } else if device.direct_io() {
             let bytes = BufferEntry::encode_direct_compact_header(
                 pending.seq,
                 &pending.vol_id,
@@ -377,10 +386,12 @@ impl BufferShard {
                 &pending_entries,
                 &pending_count,
             )?;
+            Self::erase_left_behind(device.as_ref(), &r.left_behind)?;
             tracing::info!(
                 shard = shard_idx,
                 elapsed_us = recover_start.elapsed().as_micros() as u64,
                 pending = pending_entries.len(),
+                never_acknowledged = r.left_behind.len(),
                 head = ckpt.head_offset,
                 tail = ckpt.tail_offset,
                 "shard recovery (checkpoint-guided)"
@@ -452,6 +463,7 @@ impl BufferShard {
                     reclaim_ready: 0,
                     head_offset: scan.head_offset,
                     tail_offset: scan.tail_offset,
+                    head_seq: scan.max_seq,
                     log_order,
                     flushed_seqs: scan.flushed_seqs,
                     pending_seqs,
@@ -523,6 +535,11 @@ impl BufferShard {
             tail_offset,
             max_seq: 0, // updated by caller with global max_seq
             used_bytes: ring.used_bytes,
+            tail_seq: match ring.log_order.front() {
+                Some(oldest) if ring.used_bytes != 0 => oldest.seq,
+                _ => 0,
+            },
+            head_seq: ring.head_seq,
         }
     }
 
@@ -701,6 +718,7 @@ impl BufferShard {
         lba_count: u32,
         payload: AppendPayload<'_>,
         vol_created_at: u64,
+        compress: bool,
     ) -> OnyxResult<PreparedAppend> {
         if vol_id.is_empty() || vol_id.len() > MAX_VOLUME_ID_BYTES {
             return Err(OnyxError::Config(format!(
@@ -731,7 +749,6 @@ impl BufferShard {
 
         let raw_size = BufferEntry::raw_size_for(vol_id, payload.len());
         let disk_len = round_up(raw_size, BLOCK_SIZE as usize) as u32;
-        let slot_count = disk_len / BLOCK_SIZE;
         if disk_len > MAX_ENTRY_SIZE {
             return Err(OnyxError::Config(format!(
                 "entry too large: {} bytes (max {}). Reduce lba_count.",
@@ -741,6 +758,14 @@ impl BufferShard {
 
         let payload = payload.into_payload();
         let payload_crc32 = crc32fast::hash(&payload);
+        let stored = compress
+            .then(|| BufferEntry::compress_payload(vol_id, &payload))
+            .flatten();
+        let disk_len = match &stored {
+            Some(stored) => BufferEntry::compressed_disk_len(vol_id, stored.len()) as u32,
+            None => disk_len,
+        };
+        let slot_count = disk_len / BLOCK_SIZE;
         let payload_len = payload.len() as u64;
         let vid = self.intern_vol_id(vol_id);
         let mut keys = Vec::with_capacity(lba_count as usize);
@@ -758,6 +783,7 @@ impl BufferShard {
             lba_count,
             payload,
             payload_crc32,
+            stored,
             payload_len,
             vol_created_at,
             disk_len,
@@ -1030,12 +1056,21 @@ impl BufferShard {
             lba_count,
             payload,
             payload_crc32,
+            stored,
             payload_len,
             vol_created_at,
             disk_len,
             slot_count: _,
             keys,
         } = prepared;
+        if let Some(metrics) = self.metrics.get() {
+            metrics
+                .buffer_log_bytes
+                .fetch_add(disk_len as u64, Ordering::Relaxed);
+            metrics
+                .buffer_log_compressed_entries
+                .fetch_add(stored.is_some() as u64, Ordering::Relaxed);
+        }
         let mut superseded_ranges = Vec::new();
         let mut replaced_indices = Vec::with_capacity(keys.len());
         for key in &keys {
@@ -1118,6 +1153,7 @@ impl BufferShard {
             let staged = StagedEntry {
                 pending: pending.clone(),
                 payload,
+                stored,
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 staged_at: Instant::now(),
             };
@@ -1827,9 +1863,9 @@ impl BufferShard {
     /// which needs disk-durable state before returning.
     ///
     /// This path writes the entry's flushed flag directly to disk via
-    /// `mark_entry_flushed`, so the entry is durably "done" independent of
-    /// the `durable_seq` watermark. Reclaim is therefore unconditional
-    /// (`u64::MAX`).
+    /// `mark_entry_flushed`, so this entry is durably "done". Those before it
+    /// may be other volumes' writes that metadb has applied but not made durable:
+    /// they stay until `durable_seq` covers them, and this one with them.
     pub(super) fn free_seq_allocation_durable(
         &self,
         seq: u64,
@@ -1851,7 +1887,7 @@ impl BufferShard {
             // pending_entries on every path, not just mark_applied.
             ring.pending_seqs.remove(&seq);
             let before = ring.used_bytes;
-            Self::reclaim_log_prefix(&mut ring, u64::MAX);
+            Self::reclaim_log_prefix(&mut ring, self.durable_seq.load(Ordering::Acquire));
             if ring.used_bytes < before {
                 self.ring_space_cv.notify_all();
             }

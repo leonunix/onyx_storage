@@ -11,7 +11,9 @@ use crossbeam_channel::{
 use dashmap::DashMap;
 use parking_lot::RwLock;
 
-use crate::buffer::entry::{BufferEntry, BUFFER_ENTRY_MAGIC, MAX_ENTRY_SIZE, MIN_ENTRY_SIZE};
+use crate::buffer::entry::{
+    BufferEntry, StoredPayload, BUFFER_ENTRY_MAGIC, MAX_ENTRY_SIZE, MIN_ENTRY_SIZE,
+};
 use crate::error::{OnyxError, OnyxResult};
 use crate::io::aligned::{round_up, AlignedBuf};
 use crate::io::block_backend::{slice_backend, BlockBackend};
@@ -50,11 +52,23 @@ const APPEND_ORDER_STRIPES: usize = 16 * 1024;
 const SHARD_CHECKPOINT_MAGIC: u32 = 0x5348_434B; // "SHCK"
 const SHARD_CHECKPOINT_VERSION: u32 = 1;
 const SHARD_CHECKPOINT_SIZE: u64 = 4096;
+/// Sequence numbers left out when a log is opened. Entries written behind the first
+/// hole of a crash were never acknowledged and are not recovered, but they are still
+/// on the disk, with numbers above the recovered ones. A new entry that ended where
+/// such an entry starts would make it look like the next one. More than can be on
+/// their way at once.
+const LOST_SEQ_ROOM: u64 = 1 << 20;
 const PACKED_CHECKPOINT_MAGIC: u32 = 0x5043_4B54; // "PCKT"
 const PACKED_CHECKPOINT_VERSION: u32 = 1;
 const PACKED_CHECKPOINT_HEADER_SIZE: usize = 32;
 const PACKED_CHECKPOINT_RECORD_SIZE: usize = 32;
 const PACKED_CHECKPOINT_CRC_OFFSET: usize = 24;
+/// `tail_seq` and `head_seq` of all shards, behind their records. Zero in pages of
+/// older versions, which in turn do not look at them.
+const PACKED_CHECKPOINT_TAIL_SEQ_OFFSET: usize =
+    PACKED_CHECKPOINT_HEADER_SIZE + MAX_SHARDS_ON_DISK * PACKED_CHECKPOINT_RECORD_SIZE;
+const PACKED_CHECKPOINT_HEAD_SEQ_OFFSET: usize =
+    PACKED_CHECKPOINT_TAIL_SEQ_OFFSET + MAX_SHARDS_ON_DISK * 8;
 const PACKED_CHECKPOINT_SLOT_COUNT: usize = 2;
 const BACKPRESSURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Hard ceiling on how long a GC RELOCATION append will wait for ring space,
@@ -146,6 +160,8 @@ pub struct BufferRuntimeLimits {
     /// Durability epochs per packed-checkpoint page write (>= 1). `1` writes one
     /// page per epoch (the long-shipped behaviour).
     pub lv2_checkpoint_epoch_interval: usize,
+    /// Compress entries on their way into the log (`buffer.compress_log`).
+    pub compress_log: bool,
     /// Pin lane-publish on for this pool (tests); otherwise it follows
     /// [`set_lv2_lane_publish_enabled`].
     pub lv2_lane_publish: bool,
@@ -185,8 +201,8 @@ pub struct Lv2LanePublishStats {
     pub lane_publish_ns: u64,
     pub ckpt_pages: u64,
     pub ckpt_failures: u64,
-    /// Pages a lane had to write itself (fresh shard, or the thread too far
-    /// behind) before acknowledging.
+    /// Pages a lane had to write itself before acknowledging, the thread being
+    /// too far behind.
     pub ckpt_sync_pages: u64,
 }
 
@@ -340,6 +356,7 @@ impl BufferRuntimeLimits {
                 lv2_sync_pipeline_depth
             },
             lv2_checkpoint_epoch_interval: defaults.lv2_checkpoint_epoch_interval,
+            compress_log: defaults.compress_log,
             lv2_lane_publish: defaults.lv2_lane_publish,
         }
     }
@@ -376,6 +393,11 @@ impl BufferRuntimeLimits {
         self
     }
 
+    pub fn with_compress_log(mut self, enabled: bool) -> Self {
+        self.compress_log = enabled;
+        self
+    }
+
     pub fn with_lane_publish(mut self, enabled: bool) -> Self {
         self.lv2_lane_publish = enabled;
         self
@@ -397,6 +419,7 @@ impl Default for BufferRuntimeLimits {
             lv2_commit_timeout_pct: LV2_COMMIT_TIMEOUT_PCT,
             lv2_sync_pipeline_depth: LV2_SYNC_PIPELINE_DEPTH,
             lv2_checkpoint_epoch_interval: 1,
+            compress_log: false,
             lv2_lane_publish: false,
         }
     }
@@ -731,6 +754,8 @@ struct PreparedAppend {
     lba_count: u32,
     payload: Payload,
     payload_crc32: u32,
+    /// The payload as the log stores it, where that takes fewer blocks.
+    stored: Option<StoredPayload>,
     payload_len: u64,
     vol_created_at: u64,
     disk_len: u32,
@@ -872,6 +897,8 @@ impl LayoutMigrationMarker {
             tail_offset: 0,
             max_seq: self.max_seq,
             used_bytes: 0,
+            tail_seq: 0,
+            head_seq: 0,
         };
         let mut buf = checkpoint.encode();
         let offset = LAYOUT_MIGRATION_EXTENSION_OFFSET;
@@ -963,6 +990,14 @@ struct ShardCheckpoint {
     tail_offset: u64,
     max_seq: u64,
     used_bytes: u64,
+    /// Seq of the entry at the tail, the oldest one in the ring. Whatever recovery
+    /// reads below it was left there by an earlier lap: at the end of the ring, where
+    /// an entry did not fit, or where space was reserved and nothing written yet.
+    /// 0 = not known (empty ring, or written before 2026-12-26).
+    tail_seq: u64,
+    /// The last seq the shard had given out: what is in the ring has at most this
+    /// one, what is appended after this checkpoint a higher one. 0 = not known.
+    head_seq: u64,
 }
 
 /// One complete checkpoint image for every shard in a global durability
@@ -1029,6 +1064,10 @@ impl PackedCheckpointTable {
             buf[offset + 8..offset + 16].copy_from_slice(&checkpoint.tail_offset.to_le_bytes());
             buf[offset + 16..offset + 24].copy_from_slice(&checkpoint.max_seq.to_le_bytes());
             buf[offset + 24..offset + 32].copy_from_slice(&checkpoint.used_bytes.to_le_bytes());
+            let offset = PACKED_CHECKPOINT_TAIL_SEQ_OFFSET + idx * 8;
+            buf[offset..offset + 8].copy_from_slice(&checkpoint.tail_seq.to_le_bytes());
+            let offset = PACKED_CHECKPOINT_HEAD_SEQ_OFFSET + idx * 8;
+            buf[offset..offset + 8].copy_from_slice(&checkpoint.head_seq.to_le_bytes());
         }
         let crc = Self::crc(buf);
         buf[PACKED_CHECKPOINT_CRC_OFFSET..PACKED_CHECKPOINT_CRC_OFFSET + 4]
@@ -1063,11 +1102,15 @@ impl PackedCheckpointTable {
         let mut checkpoints = Vec::with_capacity(shard_count);
         for idx in 0..shard_count {
             let offset = PACKED_CHECKPOINT_HEADER_SIZE + idx * PACKED_CHECKPOINT_RECORD_SIZE;
+            let tail_seq = PACKED_CHECKPOINT_TAIL_SEQ_OFFSET + idx * 8;
+            let head_seq = PACKED_CHECKPOINT_HEAD_SEQ_OFFSET + idx * 8;
             checkpoints.push(ShardCheckpoint {
                 head_offset: u64::from_le_bytes(buf[offset..offset + 8].try_into().ok()?),
                 tail_offset: u64::from_le_bytes(buf[offset + 8..offset + 16].try_into().ok()?),
                 max_seq: u64::from_le_bytes(buf[offset + 16..offset + 24].try_into().ok()?),
                 used_bytes: u64::from_le_bytes(buf[offset + 24..offset + 32].try_into().ok()?),
+                tail_seq: u64::from_le_bytes(buf[tail_seq..tail_seq + 8].try_into().ok()?),
+                head_seq: u64::from_le_bytes(buf[head_seq..head_seq + 8].try_into().ok()?),
             });
         }
         Some(Self {
@@ -1223,9 +1266,8 @@ enum PackedCheckpointLoad {
 
 impl ShardCheckpoint {
     /// A freshly initialized v3 checkpoint. Open treats it as AUTHORITATIVE for
-    /// an empty shard and does not scan the ring behind it (stale bytes of a
-    /// prior format must not resurrect), so no entry of such a shard may be
-    /// acknowledged until a page with a real position for it is durable.
+    /// an empty shard and scans nothing behind it (stale bytes of a prior format
+    /// must not resurrect), and replaces it before anything is appended.
     fn is_fresh_empty(&self) -> bool {
         self.used_bytes == 0 && self.max_seq == 0 && self.head_offset == 0 && self.tail_offset == 0
     }
@@ -1240,7 +1282,20 @@ impl ShardCheckpoint {
         buf[32..40].copy_from_slice(&self.used_bytes.to_le_bytes());
         let crc = crc32fast::hash(&buf[0..40]);
         buf[40..44].copy_from_slice(&crc.to_le_bytes());
+        buf[48..56].copy_from_slice(&self.tail_seq.to_le_bytes());
+        buf[56..64].copy_from_slice(&self.head_seq.to_le_bytes());
+        let crc = Self::seqs_crc(&buf);
+        buf[44..48].copy_from_slice(&crc.to_le_bytes());
         buf
+    }
+
+    /// Over the checkpoint and its tail and head seq, which older versions do not
+    /// write and do not look at.
+    fn seqs_crc(buf: &[u8; SHARD_CHECKPOINT_SIZE as usize]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&buf[..44]);
+        hasher.update(&buf[48..64]);
+        hasher.finalize()
     }
 
     fn decode(buf: &[u8; SHARD_CHECKPOINT_SIZE as usize]) -> Option<Self> {
@@ -1257,11 +1312,22 @@ impl ShardCheckpoint {
         if expected_crc != actual_crc {
             return None;
         }
+        let (tail_seq, head_seq) =
+            if u32::from_le_bytes(buf[44..48].try_into().ok()?) == Self::seqs_crc(buf) {
+                (
+                    u64::from_le_bytes(buf[48..56].try_into().ok()?),
+                    u64::from_le_bytes(buf[56..64].try_into().ok()?),
+                )
+            } else {
+                (0, 0)
+            };
         Some(Self {
             head_offset: u64::from_le_bytes(buf[8..16].try_into().ok()?),
             tail_offset: u64::from_le_bytes(buf[16..24].try_into().ok()?),
             max_seq: u64::from_le_bytes(buf[24..32].try_into().ok()?),
             used_bytes: u64::from_le_bytes(buf[32..40].try_into().ok()?),
+            tail_seq,
+            head_seq,
         })
     }
 }
@@ -1274,6 +1340,8 @@ struct RingState {
     reclaim_ready: u64,
     head_offset: u64,
     tail_offset: u64,
+    /// See [`ShardCheckpoint::head_seq`]. Seqs are given out under this lock.
+    head_seq: u64,
     log_order: VecDeque<LogRecord>,
     flushed_seqs: HashSet<u64>,
     /// Sorted set of seqs that have been appended but not yet applied.
@@ -1487,6 +1555,8 @@ pub struct WriteBufferPool {
     /// This pool's own lane-publish pin (`BufferRuntimeLimits::lv2_lane_publish`,
     /// flippable in tests), OR-ed with the process switch per lane epoch.
     lane_publish: Arc<AtomicBool>,
+    /// See [`BufferRuntimeLimits::compress_log`].
+    compress_log: AtomicBool,
     /// Resolved hyperbolic throttle curve (`None` = disabled). Set once at
     /// pool open; each shard has an independent absolute-wakeup queue.
     throttle: Option<ThrottleSettings>,
@@ -1794,6 +1864,8 @@ struct ScanResult {
     tail_offset: u64,
     log_order: VecDeque<LogRecord>,
     flushed_seqs: HashSet<u64>,
+    /// Where entries are that were not recovered, see `erase_left_behind`.
+    left_behind: Vec<u64>,
 }
 
 struct BufferShardHandle {
@@ -1807,6 +1879,8 @@ struct BufferShardHandle {
 struct StagedEntry {
     pending: Arc<PendingEntry>,
     payload: Payload,
+    /// What the log stores instead of `payload` ([`PreparedAppend::stored`]).
+    stored: Option<StoredPayload>,
     #[cfg(any(test, feature = "diagnostic-metrics"))]
     staged_at: Instant,
 }
@@ -1815,5 +1889,7 @@ mod pool;
 mod shard;
 mod staging;
 
+#[cfg(test)]
+mod crash_model;
 #[cfg(test)]
 mod tests;

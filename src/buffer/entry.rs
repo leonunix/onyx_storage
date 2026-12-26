@@ -25,6 +25,16 @@ const COMPACT_HEADER_VERSION: u8 = 2;
 /// next 4KB slot, then a single 4KB header slot is written as the commit record.
 const DIRECT_COMPACT_HEADER_VERSION: u8 = 3;
 
+/// The payload is LZ4-compressed; its stored length follows the fixed header.
+/// Payloads are whole blocks, so a raw entry takes one block more than its data
+/// just for the header. Written where compression saves at least that block.
+const COMPRESSED_HEADER_VERSION: u8 = 4;
+const COMPRESSED_FIXED_SIZE: usize = FIXED_HEADER_SIZE + 4;
+
+thread_local! {
+    static COMPRESS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 // ──────────────────────────── Superblock ────────────────────────────
 
 /// Write buffer superblock (4096 bytes). Tracks byte offsets, not slot indices.
@@ -152,7 +162,8 @@ impl BufferSuperblock {
 ///  24..28: lba_count (u32 LE)
 ///  28..30: vol_id_len (u16 LE)
 ///  30    : flushed flag
-///  31    : header_version (1 = 48-byte full CRC, 2 = 48-byte header-only CRC)
+///  31    : header_version (1 = 48-byte full CRC, 2 = 48-byte header-only CRC,
+///          3 = header block of its own, 4 = compressed payload)
 ///  32..36: payload_crc32
 ///  36..40: entry_crc32
 ///  40..48: vol_created_at (u64 LE) — volume generation epoch
@@ -163,6 +174,10 @@ impl BufferSuperblock {
 /// Header version 2 entries are used by the buffered fast path. Their entry CRC
 /// covers only header bytes (including vol_id); payload integrity relies on the
 /// write ordering: payload first, header last.
+///
+/// Header version 4 has `stored_len` (u32 LE) at 48 and vol_id at 52, followed
+/// by the LZ4 block of the payload. The entry CRC covers the header; the payload
+/// is checked against `payload_crc32` after decompression.
 #[derive(Debug, Clone)]
 pub struct BufferEntry {
     pub seq: u64,
@@ -174,6 +189,21 @@ pub struct BufferEntry {
     /// Volume generation epoch (VolumeConfig.created_at at write time).
     pub vol_created_at: u64,
     pub payload: Payload,
+}
+
+/// A compressed payload on its way to the log.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredPayload {
+    blocks: Payload,
+    len: usize,
+}
+
+impl std::ops::Deref for StoredPayload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.blocks[..self.len]
+    }
 }
 
 impl BufferEntry {
@@ -420,6 +450,128 @@ impl BufferEntry {
         Ok(total_len)
     }
 
+    /// The payload as a version 4 entry stores it; `None` where that would not
+    /// take fewer blocks than the raw entry.
+    pub(crate) fn compress_payload(vol_id: &str, payload: &[u8]) -> Option<StoredPayload> {
+        COMPRESS_SCRATCH.with_borrow_mut(|scratch| {
+            let bound = lz4_flex::block::get_maximum_output_size(payload.len());
+            let bound = round_up(bound, BLOCK_SIZE as usize);
+            if scratch.len() < bound {
+                scratch.resize(bound, 0);
+            }
+            let stored = lz4_flex::block::compress_into(payload, scratch).ok()?;
+            let raw = round_up(Self::raw_size_for(vol_id, payload.len()), BLOCK_SIZE as usize);
+            if Self::compressed_disk_len(vol_id, stored) >= raw {
+                return None;
+            }
+            // Whole blocks, because those buffers are recycled.
+            let blocks = round_up(stored, BLOCK_SIZE as usize);
+            scratch[stored..blocks].fill(0);
+            Some(StoredPayload {
+                blocks: Payload::copy_from(&scratch[..blocks]),
+                len: stored,
+            })
+        })
+    }
+
+    pub(crate) fn compressed_disk_len(vol_id: &str, stored_len: usize) -> usize {
+        round_up(COMPRESSED_FIXED_SIZE + vol_id.len() + stored_len, BLOCK_SIZE as usize)
+    }
+
+    /// Fill `buf`, the whole slot of a version 4 entry. An entry that is `flushed`
+    /// needs no payload; one written over the first block of an older entry of
+    /// this version marks that one as flushed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_compressed_into_slice(
+        seq: u64,
+        vol_id: &str,
+        start_lba: Lba,
+        lba_count: u32,
+        payload_crc32: u32,
+        flushed: bool,
+        vol_created_at: u64,
+        stored: &[u8],
+        total_len: u32,
+        buf: &mut [u8],
+    ) -> OnyxResult<()> {
+        let id_bytes = vol_id.as_bytes();
+        let header_end = COMPRESSED_FIXED_SIZE + id_bytes.len();
+        let data_end = header_end + stored.len();
+        if id_bytes.len() > MAX_VOLUME_ID_BYTES || buf.len() < data_end {
+            return Err(OnyxError::Config(format!(
+                "compressed buffer entry of {data_end} bytes (vol_id {}) does not fit {}",
+                id_bytes.len(),
+                buf.len()
+            )));
+        }
+        buf[0..4].copy_from_slice(&total_len.to_le_bytes());
+        buf[4..8].copy_from_slice(&BUFFER_ENTRY_MAGIC.to_le_bytes());
+        buf[8..16].copy_from_slice(&seq.to_le_bytes());
+        buf[16..24].copy_from_slice(&start_lba.0.to_le_bytes());
+        buf[24..28].copy_from_slice(&lba_count.to_le_bytes());
+        buf[28..30].copy_from_slice(&(id_bytes.len() as u16).to_le_bytes());
+        buf[30] = u8::from(flushed);
+        buf[31] = COMPRESSED_HEADER_VERSION;
+        buf[32..36].copy_from_slice(&payload_crc32.to_le_bytes());
+        buf[40..48].copy_from_slice(&vol_created_at.to_le_bytes());
+        buf[FIXED_HEADER_SIZE..COMPRESSED_FIXED_SIZE]
+            .copy_from_slice(&(stored.len() as u32).to_le_bytes());
+        buf[COMPRESSED_FIXED_SIZE..header_end].copy_from_slice(id_bytes);
+        buf[header_end..data_end].copy_from_slice(stored);
+        buf[data_end..].fill(0);
+
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&buf[0..36]);
+        hasher.update(&buf[40..header_end]);
+        buf[36..40].copy_from_slice(&hasher.finalize().to_le_bytes());
+        Ok(())
+    }
+
+    /// [`Self::from_bytes`] of a version 4 entry whose length, magic and version
+    /// have been checked.
+    fn from_compressed_bytes(buf: &[u8], total_len: usize) -> Option<Self> {
+        let vol_id_len = u16::from_le_bytes(buf[28..30].try_into().unwrap()) as usize;
+        let header_end = COMPRESSED_FIXED_SIZE + vol_id_len;
+        if vol_id_len > MAX_VOLUME_ID_BYTES || header_end > total_len {
+            return None;
+        }
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&buf[0..36]);
+        hasher.update(&buf[40..header_end]);
+        if hasher.finalize() != u32::from_le_bytes(buf[36..40].try_into().unwrap()) {
+            return None;
+        }
+        let stored_len =
+            u32::from_le_bytes(buf[FIXED_HEADER_SIZE..COMPRESSED_FIXED_SIZE].try_into().unwrap());
+        let stored = buf[header_end..total_len].get(..stored_len as usize)?;
+        let lba_count = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+        let payload_crc32 = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+        let flushed = buf[30] != 0;
+        let payload = if flushed {
+            Payload::from(Vec::new())
+        } else {
+            let mut raw = AlignedBuf::new(lba_count as usize * BLOCK_SIZE as usize, false).ok()?;
+            let len = lba_count as usize * BLOCK_SIZE as usize;
+            let raw = &mut raw.as_mut_slice()[..len];
+            if lz4_flex::block::decompress_into(stored, raw).ok()? != len
+                || crc32fast::hash(raw) != payload_crc32
+            {
+                return None;
+            }
+            Payload::copy_from(raw)
+        };
+        Some(Self {
+            seq: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            vol_id: std::str::from_utf8(&buf[COMPRESSED_FIXED_SIZE..header_end]).ok()?.to_string(),
+            start_lba: Lba(u64::from_le_bytes(buf[16..24].try_into().unwrap())),
+            lba_count,
+            payload_crc32,
+            flushed,
+            vol_created_at: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
+            payload,
+        })
+    }
+
     pub fn direct_compact_total_len(payload_len: usize) -> u32 {
         (BLOCK_SIZE as usize + payload_len) as u32
     }
@@ -561,9 +713,9 @@ impl BufferEntry {
 
     /// Deserialize from a byte slice. The slice must be at least `total_len` bytes.
     /// Returns None if magic, CRC, or UTF-8 checks fail.
-    /// Supports only the current 48-byte entry formats:
-    /// version 1 (full CRC), version 2 (header-only CRC), and
-    /// version 3 (direct compact header slot).
+    /// Supports the current entry formats: version 1 (full CRC), version 2
+    /// (header-only CRC), version 3 (direct compact header slot) and version 4
+    /// (compressed payload).
     pub fn from_bytes(buf: &[u8]) -> Option<Self> {
         if buf.len() < FIXED_HEADER_SIZE {
             return None;
@@ -583,6 +735,9 @@ impl BufferEntry {
         }
 
         let header_version = buf[31];
+        if header_version == COMPRESSED_HEADER_VERSION {
+            return Self::from_compressed_bytes(buf, total_len as usize);
+        }
         if header_version != FULL_CRC_HEADER_VERSION
             && header_version != COMPACT_HEADER_VERSION
             && header_version != DIRECT_COMPACT_HEADER_VERSION
@@ -785,5 +940,81 @@ mod tests {
         .unwrap();
 
         assert!(BufferEntry::from_bytes(&encoded).is_none());
+    }
+
+    /// Pseudo-random blocks of which `zeros` bytes are zero.
+    fn blocks(count: usize, zeros: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        (0..count * BLOCK_SIZE as usize)
+            .map(|at| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let keep = at % BLOCK_SIZE as usize >= zeros;
+                if keep { (state >> 56) as u8 } else { 0 }
+            })
+            .collect()
+    }
+
+    fn compressed_entry(vol_id: &str, payload: &[u8]) -> Option<Vec<u8>> {
+        let stored = BufferEntry::compress_payload(vol_id, payload)?;
+        let len = BufferEntry::compressed_disk_len(vol_id, stored.len());
+        let mut slot = vec![0xEE; len];
+        BufferEntry::encode_compressed_into_slice(
+            7,
+            vol_id,
+            Lba(90),
+            (payload.len() / BLOCK_SIZE as usize) as u32,
+            crc32fast::hash(payload),
+            false,
+            11,
+            &stored,
+            len as u32,
+            &mut slot,
+        )
+        .unwrap();
+        Some(slot)
+    }
+
+    #[test]
+    fn compressed_entries_round_trip_and_take_fewer_blocks() {
+        for vol_id in ["v".to_string(), "v".repeat(MAX_VOLUME_ID_BYTES)] {
+            for count in [1, 4, 32, 256] {
+                // Barely enough for the header, a quarter, and nothing but zeros.
+                for zeros in [512, 1024, BLOCK_SIZE as usize] {
+                    let payload = blocks(count, zeros);
+                    let slot = compressed_entry(&vol_id, &payload).unwrap();
+                    assert!(slot.len() <= payload.len(), "{count} blocks, {zeros} zeros");
+                    let entry = BufferEntry::from_bytes(&slot).unwrap();
+                    assert!(entry.payload.as_ref() == payload.as_slice());
+                    assert_eq!(
+                        (entry.seq, entry.start_lba, entry.lba_count, entry.vol_created_at),
+                        (7, Lba(90), count as u32, 11)
+                    );
+                    assert_eq!((entry.vol_id.as_str(), entry.flushed), (vol_id.as_str(), false));
+                }
+            }
+        }
+        assert!(BufferEntry::compress_payload("v", &blocks(8, 0)).is_none());
+        // Shrinks, but by less than the header takes.
+        assert!(BufferEntry::compress_payload("v", &blocks(1, 40)).is_none());
+    }
+
+    #[test]
+    fn a_damaged_compressed_entry_is_not_an_entry() {
+        let slot = compressed_entry("vol", &blocks(4, 1024)).unwrap();
+        let stored = u32::from_le_bytes(slot[48..52].try_into().unwrap()) as usize;
+        let used = COMPRESSED_FIXED_SIZE + 3 + stored;
+        for at in (0..COMPRESSED_FIXED_SIZE + 3).chain((60..used).step_by(97)) {
+            for bit in [0x01, 0x80] {
+                let mut damaged = slot.clone();
+                damaged[at] ^= bit;
+                let decoded = BufferEntry::from_bytes(&damaged);
+                assert!(decoded.is_none(), "byte {at} bit {bit:#x} went unnoticed");
+            }
+        }
+        // Its later blocks did not make it to the disk.
+        let mut torn = slot.clone();
+        torn[BLOCK_SIZE as usize..].fill(0);
+        assert!(BufferEntry::from_bytes(&torn).is_none());
+        assert!(BufferEntry::from_bytes(&slot[..slot.len() - 1]).is_none());
     }
 }

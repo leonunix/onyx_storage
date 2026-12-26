@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -52,6 +53,27 @@ const SHARD_MIGRATION_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::
 pub type VolumeAliveFlag = Arc<AtomicBool>;
 
 type LiveHandleRegistry = Vec<(String, Weak<AtomicBool>)>;
+
+/// Keeps a volume in [`OnyxEngine::restoring`].
+struct RestoringVolume<'a> {
+    volumes: &'a Mutex<HashSet<String>>,
+    name: String,
+}
+
+impl<'a> RestoringVolume<'a> {
+    fn begin(volumes: &'a Mutex<HashSet<String>>, name: &str) -> OnyxResult<Self> {
+        if !volumes.lock().unwrap().insert(name.to_string()) {
+            return Err(OnyxError::Config(format!("volume '{name}' is already being restored")));
+        }
+        Ok(Self { volumes, name: name.to_string() })
+    }
+}
+
+impl Drop for RestoringVolume<'_> {
+    fn drop(&mut self) {
+        self.volumes.lock().unwrap().remove(&self.name);
+    }
+}
 
 fn register_live_handle(handles: &mut LiveHandleRegistry, name: &str, alive: &VolumeAliveFlag) {
     handles.retain(|(_, flag)| flag.strong_count() > 0);
@@ -122,6 +144,8 @@ pub struct OnyxEngine {
     /// Entries with dropped handles are cleaned up lazily on subsequent
     /// open_volume/delete_volume calls.
     live_handles: Mutex<LiveHandleRegistry>,
+    /// Volumes that a restore is working on; they cannot be opened.
+    restoring: Mutex<HashSet<String>>,
     lifecycle: Arc<VolumeLifecycleManager>,
     metrics: Arc<EngineMetrics>,
     /// Cold-data cache of per-volume capacity usage, keyed by volume name.
@@ -620,7 +644,8 @@ impl OnyxEngine {
         .with_prewait_ring_space(config.buffer.prewait_ring_space_outside_order)
         .with_stage_reorder(config.buffer.stage_reorder_enabled)
         .with_write_lanes(config.buffer.lv2_write_lanes)
-        .with_checkpoint_epoch_interval(config.buffer.lv2_checkpoint_epoch_interval);
+        .with_checkpoint_epoch_interval(config.buffer.lv2_checkpoint_epoch_interval)
+        .with_compress_log(config.buffer.compress_log);
 
         // Resolve the LV2 backend + whether onyx drives its own device-level
         // io_uring. A chunklet LD owns its cross-PD io_uring internally, so the
@@ -854,7 +879,6 @@ impl OnyxEngine {
         if config.chunklet.enabled {
             return Ok(());
         }
-        use std::collections::HashSet;
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         use std::path::{Path, PathBuf};
 
@@ -1349,6 +1373,7 @@ impl OnyxEngine {
             read_pool,
             zone_manager: Some(zone_manager),
             live_handles: Mutex::new(Vec::new()),
+            restoring: Mutex::new(HashSet::new()),
             lifecycle,
             metrics,
             heat,
@@ -1408,6 +1433,7 @@ impl OnyxEngine {
             read_pool: None,
             zone_manager: None,
             live_handles: Mutex::new(Vec::new()),
+            restoring: Mutex::new(HashSet::new()),
             lifecycle,
             metrics,
             heat: None,
@@ -1709,35 +1735,53 @@ impl OnyxEngine {
     /// L2P out from under any reader. The engine quiesces residual buffered
     /// writes and folds the metadb L2P buffer before diffing.
     pub fn restore_snapshot(&self, volume: &str, snap_name: &str) -> OnyxResult<()> {
-        if self.has_active_handle(volume) {
-            return Err(OnyxError::Config(format!(
-                "cannot restore volume '{}' while it is open/served — stop it first",
-                volume
-            )));
-        }
-
+        let vol_id = VolumeId(volume.to_string());
         // Quiesce so the snapshot→current diff sees fully-settled state: drop any
         // residual pending buffer entries and drain in-flight flush work for this
         // volume. metadb's `restore_volume_to_snapshot` does a forced BFG sync
         // itself (to fold staged commits + the L2P buffer for the diff), so no
         // onyx-side `sync_durable` is needed here.
-        if let Some(pool) = &self.buffer_pool {
-            pool.purge_volume(volume)?;
-        }
-        let vol_id = VolumeId(volume.to_string());
-        if let Some(cfg) = self.meta.get_volume(&vol_id)? {
+        let (_restoring, generation) = self.lifecycle.with_write_lock(volume, || {
+            // Before the purge: a refused restore must not cost a write.
+            if self.has_active_handle(volume) {
+                return Err(OnyxError::Config(format!(
+                    "cannot restore volume '{volume}' while it is open/served — stop it first"
+                )));
+            }
+            let snapshots = self.meta.list_snapshots(Some(volume))?;
+            if !snapshots.iter().any(|snap| snap.name == snap_name) {
+                return Err(OnyxError::Config(format!(
+                    "snapshot '{snap_name}' not found for volume '{volume}'"
+                )));
+            }
+            let generation = self.meta.get_volume(&vol_id)?.map(|volume| volume.created_at);
+            let restoring = RestoringVolume::begin(&self.restoring, volume)?;
+            if let Some(pool) = &self.buffer_pool {
+                pool.purge_volume(volume)?;
+            }
+            Ok((restoring, generation))
+        })?;
+        if let Some(generation) = generation {
             if let Some(flusher) = self.flusher.lock().unwrap().as_ref() {
                 flusher.wait_volume_generation_idle(
                     volume,
-                    cfg.created_at,
+                    generation,
                     std::time::Duration::from_secs(60),
                 );
             }
         }
 
-        let stats = self
-            .lifecycle
-            .with_write_lock(volume, || self.meta.restore_snapshot(&vol_id, snap_name))?;
+        let stats = self.lifecycle.with_write_lock(volume, || {
+            // The write log may still hold writes made since the snapshot, although
+            // metadb has them, and a crash would bring them back: the restored
+            // mappings have no seq that they lose against. They belong to the old
+            // generation.
+            if let Some(mut volume) = self.meta.get_volume(&vol_id)? {
+                volume.created_at = self.next_volume_generation();
+                self.meta.put_volume(&volume)?;
+            }
+            self.meta.restore_snapshot(&vol_id, snap_name)
+        })?;
 
         // Restore rewrote the L2P wholesale; drop any cached usage so a read
         // within the TTL recomputes against the rolled-back state.
@@ -1773,6 +1817,12 @@ impl OnyxEngine {
     /// Open a volume for IO. Requires full engine mode.
     pub fn open_volume(&self, name: &str) -> OnyxResult<OnyxVolume> {
         self.lifecycle.with_read_lock(name, || {
+            // The restore ends the generation that the handle would write with.
+            if self.restoring.lock().unwrap().contains(name) {
+                return Err(OnyxError::Config(format!(
+                    "volume '{name}' is being restored to a snapshot, try again when that is done"
+                )));
+            }
             let zm = self
                 .zone_manager
                 .as_ref()
@@ -2353,6 +2403,7 @@ impl OnyxEngine {
             read_pool,
             zone_manager: Some(zone_manager),
             live_handles: Mutex::new(Vec::new()),
+            restoring: Mutex::new(HashSet::new()),
             lifecycle,
             metrics,
             heat,
@@ -2484,6 +2535,18 @@ impl OnyxEngine {
             OnyxError::Config("[chunklet] meta_ld_id is not configured".into())
         })?;
         Ok((pool, onyx_chunklet::ops::parse_ld_id(id)?))
+    }
+
+    /// Whether writes are compressed on their way into the log
+    /// (`buffer.compress_log`); `None` without a write buffer.
+    pub fn compress_log(&self) -> Option<bool> {
+        self.buffer_pool.as_ref().map(|pool| pool.compress_log())
+    }
+
+    pub fn set_compress_log(&self, enabled: bool) {
+        if let Some(pool) = &self.buffer_pool {
+            pool.set_compress_log(enabled);
+        }
     }
 
     /// Whether compressed units are made to fill a stripe

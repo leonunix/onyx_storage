@@ -515,7 +515,14 @@ impl WriteBufferPool {
         let prepared =
             shard
                 .shard
-                .prepare_append(vol_id, start_lba, lba_count, payload, vol_created_at)?;
+                .prepare_append(
+                    vol_id,
+                    start_lba,
+                    lba_count,
+                    payload,
+                    vol_created_at,
+                    self.compress_log(),
+                )?;
         // Ring backpressure is not an ordering constraint: `reserve_append`
         // below allocates the seq under the stripe locks, which is what keeps
         // same-LBA appends ordered, and space availability has nothing to do
@@ -1032,12 +1039,16 @@ impl WriteBufferPool {
         Ok(advanced)
     }
 
-    /// Persist the current reclaim position for every shard and flush LV2.
-    /// Clean shutdown must call this explicitly after its final tail advance;
-    /// relying on `Drop` is insufficient while other `Arc` owners still exist.
-    /// Callers must quiesce foreground appends first: the global seq floor is
-    /// intentionally stamped into every shard and is not an online checkpoint
-    /// protocol racing with partially prepared sync batches.
+    /// Whether entries are compressed on their way into the log.
+    pub fn compress_log(&self) -> bool {
+        self.compress_log.load(Ordering::Relaxed)
+    }
+
+    /// Takes effect with the next append; both kinds of entries can be read.
+    pub fn set_compress_log(&self, enabled: bool) {
+        self.compress_log.store(enabled, Ordering::Relaxed);
+    }
+
     /// Pin lane-publish on / off for this pool on a running loop (tests; the
     /// process switch still applies on top).
     #[cfg(test)]
@@ -1045,10 +1056,37 @@ impl WriteBufferPool {
         self.lane_publish.store(enabled, Ordering::Relaxed);
     }
 
+    /// Persist the current reclaim position for every shard and flush LV2.
+    /// Clean shutdown must call this explicitly after its final tail advance;
+    /// relying on `Drop` is insufficient while other `Arc` owners still exist.
+    ///
+    /// Appends may go on meanwhile. Seqs are given out under the ring lock, so
+    /// what is appended to a shard after its snapshot has a seq above both the
+    /// shard's `head_seq` and the global one read before, and is found by the
+    /// forward scan.
     pub fn persist_checkpoints(&self) -> OnyxResult<()> {
+        let page_io = self.packed_checkpoint.as_ref().map(|packed| packed.page_io.lock());
+        self.persist_checkpoints_locked(page_io)
+    }
+
+    /// [`Self::persist_checkpoints`], unless a page is being written: `false`.
+    pub(crate) fn try_persist_checkpoints(&self) -> OnyxResult<bool> {
+        let page_io = match self.packed_checkpoint.as_ref() {
+            Some(packed) => match packed.page_io.try_lock() {
+                Some(page_io) => Some(page_io),
+                None => return Ok(false),
+            },
+            None => None,
+        };
+        self.persist_checkpoints_locked(page_io).map(|()| true)
+    }
+
+    fn persist_checkpoints_locked(
+        &self,
+        _page_io: Option<parking_lot::MutexGuard<'_, ()>>,
+    ) -> OnyxResult<()> {
         let global_max_seq = self.next_seq.load(Ordering::Acquire).saturating_sub(1);
         if let Some(packed) = self.packed_checkpoint.as_ref() {
-            let _page_io = packed.page_io.lock();
             let mut state = packed.lock();
             let generation = state.begin_next()?;
             for (idx, shard) in self.shards.iter().enumerate() {
@@ -1062,14 +1100,14 @@ impl WriteBufferPool {
                 generation,
                 state.scratch.as_slice(),
             )?;
-            Self::sync_device_impl(self.root_device.as_ref())?;
+            self.root_device.flush()?;
             state.commit_pending(generation);
             return Ok(());
         }
         for shard in &self.shards {
             shard.shard.persist_checkpoint(global_max_seq)?;
         }
-        Self::sync_device_impl(self.root_device.as_ref())
+        self.root_device.flush()
     }
 
     /// Buffer-as-sole-journal Phase A: routes to the seq's owning shard
@@ -1263,6 +1301,18 @@ impl WriteBufferPool {
             .map(|idx| self.physical_fill_percentage_for_shard(idx))
             .max()
             .unwrap_or(0)
+    }
+
+    /// Whether appends to some shard are about to wait for space that only a metadb
+    /// checkpoint can release: the ring is nearly full, and a good part of it is
+    /// applied. (Without that part a checkpoint would not help.)
+    pub(crate) fn needs_checkpoint_for_space(&self) -> bool {
+        self.shards.iter().any(|shard| {
+            let capacity = shard.shard.capacity();
+            let used = shard.shard.used_bytes();
+            let applied = used.saturating_sub(shard.shard.pending_bytes());
+            used >= capacity / 10 * 9 && applied >= capacity / 4
+        })
     }
 
     /// Exact physical-ring emptiness. Unlike [`Self::physical_fill_percentage`],

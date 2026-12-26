@@ -154,6 +154,8 @@ impl WriteBufferPool {
             tail_offset: 0,
             max_seq,
             used_bytes: 0,
+            tail_seq: 0,
+            head_seq: 0,
         };
         let encoded = empty.encode();
         for i in 0..shard_count {
@@ -216,6 +218,8 @@ impl WriteBufferPool {
             tail_offset: 0,
             max_seq,
             used_bytes: 0,
+            tail_seq: 0,
+            head_seq: 0,
         }
         .encode();
         for i in 1..shard_count {
