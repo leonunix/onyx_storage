@@ -2,13 +2,15 @@
 //! dedup workers never wait on them (`dedup-async-hit`), and can merge many
 //! workers' hits into one metadb transaction (`dedup-hit-batch`).
 //!
-//! Concurrency: one thread. Dedup workers send it [`HitHandoff`]s after they
-//! have already sent every unit's misses on; it alone touches a handed-off
-//! unit afterwards. It waits on the hand-off channel and on every in-flight
-//! commit response at once (`crossbeam_channel::Select`), so neither blocks
-//! the other.
+//! Concurrency: one thread per [`WORKERS_PER_COMPLETER`] dedup workers, which
+//! share nothing. Its workers send it [`HitHandoff`]s after they have already
+//! sent every unit's misses on; it alone touches a handed-off unit afterwards.
+//! Two completers can commit hits on one LBA in any order, as two workers can:
+//! the seq guard of the remap decides. It waits on the hand-off channel and on
+//! every in-flight commit response at once (`crossbeam_channel::Select`), so
+//! neither blocks the other.
 //!
-//! Lifecycle: exits once every dedup worker has dropped its sender AND every
+//! Lifecycle: exits once all of its workers have dropped their sender AND every
 //! commit it issued has been answered. It holds `MissRoute` / `DoneRoute`
 //! clones, so the compress stage cannot drain before it has sent its late
 //! misses; the commit executors are joined after compress, so every response
@@ -46,9 +48,19 @@ pub(in crate::buffer::flush) struct HitRemainder {
 
 pub(in crate::buffer::flush) type HitHandoff = Vec<HitRemainder>;
 
+/// A completer needs 3.4 us per hit. With one for all eight workers, writes that
+/// were nothing but repeats stopped at 1.1 GiB/s (nvme-box, 2026-12-27).
+pub(in crate::buffer::flush) const WORKERS_PER_COMPLETER: usize = 2;
+
 /// Runtime switch `dedup-async-hit`. Off = each worker commits its own hits
-/// and blocks on the response, as before.
-static ASYNC_HIT: AtomicBool = AtomicBool::new(false);
+/// and blocks on the response.
+///
+/// On by default since 2026-12-27 (nvme-box, four volumes at once): off, about
+/// 4 of the 8 workers were waiting for such a response at any time, half of the
+/// log was data not flushed yet and half of it was read back from the log; on,
+/// there was no backlog and nothing was read back.
+pub(in crate::buffer::flush) const ASYNC_HIT_DEFAULT: bool = true;
+static ASYNC_HIT: AtomicBool = AtomicBool::new(ASYNC_HIT_DEFAULT);
 /// `dedup-hit-batch <max_hits> <max_wait_us>`. 0 / 0 = never wait: issue
 /// whatever hits have arrived as soon as the completer runs (hand-offs that
 /// land together still share a transaction), `DEDUP_HIT_COMMIT_BATCH_SIZE`

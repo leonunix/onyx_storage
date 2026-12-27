@@ -66,8 +66,9 @@ pub struct DedupConfig {
     #[serde(default)]
     pub candidate_shards: Option<usize>,
     /// Per-shard capacity of the candidate cache. Defaults to
-    /// `CandidateCache::DEFAULT_PER_SHARD_CAPACITY` (1 M / shard) when unset.
-    /// Total memory ≈ shards × per_shard × ~32 B.
+    /// `candidate::DEFAULT_PER_SHARD_CAPACITY` (1 M / shard) when unset.
+    /// Takes 135 bytes per entry; each entry is one 4 KiB block that a later
+    /// write can be recognised as a repeat of.
     #[serde(default)]
     pub candidate_per_shard_capacity: Option<usize>,
     /// Cold-tail rescan: walk live blockmap entries that are not in the

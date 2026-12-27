@@ -1215,9 +1215,7 @@ impl BufferShard {
         self.ring.lock().pending_seqs.insert(reservation.seq);
         detail_lap!(buffer_append_ring_publish_ns);
 
-        // Account payload bytes toward the in-memory cache budget. LRU
-        // eviction (`evict_payload_cache_to_budget`) will strip oldest
-        // entries' payload field if we exceed `max_payload_memory`.
+        // Counts toward the memory for payloads, see `evict_payload_cache_to_budget`.
         self.payload_bytes_in_memory
             .fetch_add(payload_len, Ordering::Relaxed);
         self.cached_payload_order.lock().push_back(reservation.seq);

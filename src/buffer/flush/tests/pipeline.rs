@@ -629,7 +629,9 @@ fn async_dedup_hits_flush_through_a_real_flusher_and_stop_cleanly() {
     flusher.stop();
     let (handed_after, _, txs_after, _) = crate::buffer::flush::dedup_async_hit_stats();
     crate::buffer::flush::set_dedup_hit_batch(0, 0);
-    crate::buffer::flush::set_dedup_async_hit_enabled(false);
+    crate::buffer::flush::set_dedup_async_hit_enabled(
+        crate::buffer::flush::stages::hit_completer::ASYNC_HIT_DEFAULT,
+    );
 
     assert_eq!(left, 0, "every entry flushed");
     let vol = VolumeId("flush-race".into());

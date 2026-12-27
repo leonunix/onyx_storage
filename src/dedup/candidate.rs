@@ -65,13 +65,14 @@ use parking_lot::Mutex;
 use crate::meta::schema::{BlockmapValue, ContentHash};
 use crate::types::{FastHasher, Pba};
 
-/// Default cache capacity per shard. With 8 shards × 1 M entries =
-/// 8 M candidate fingerprints in flight, costing ~400 MiB at the
-/// ~50 B per-entry overhead (8 B hash + 28 B BlockmapValue + LRU
-/// linkage). Production callers should pick a value matching the
-/// dedup-window they want to cover at the target write rate
-/// (≈ window_seconds × IOPS / num_shards).
+/// Default cache capacity per shard: with 8 shards, the last 32 GiB of blocks
+/// that were not known. A repeat that comes later than that is stored in full,
+/// so with memory to spare set `dedup.candidate_per_shard_capacity` higher.
 pub const DEFAULT_PER_SHARD_CAPACITY: usize = 1 << 20; // 1 M / shard
+
+/// Memory per entry with both maps, measured full and turning over (2026-12-27;
+/// the same for 8 M and 64 M entries).
+pub(crate) const BYTES_PER_ENTRY: u64 = 135;
 
 /// Shared handle to the candidate cache; cheap to clone.
 #[derive(Clone)]

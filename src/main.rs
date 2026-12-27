@@ -395,7 +395,7 @@ enum Command {
     /// Read or flip who commits a dedup worker's verified hits: `on` = the hit
     /// completer, so the worker and the batch's misses never wait on the
     /// answer; `off` = the worker commits and blocks (the old behaviour).
-    /// Default `off`.
+    /// Default `on`.
     DedupAsyncHit {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,

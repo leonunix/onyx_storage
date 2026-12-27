@@ -36,15 +36,15 @@ impl BufferShard {
             return;
         }
         while self.payload_bytes_in_memory.load(Ordering::Relaxed) > budget {
-            // Not before the entry is on LV2: until then nobody could read it
-            // back. The budget is shared by all shards, so this shard's oldest
-            // payload can be the one that was appended just now.
+            // The newest one: the flusher takes the oldest first, and would have to read
+            // it back. With more waiting than fits, dropping the oldest meant that every
+            // payload was dropped just before its turn.
+            //
+            // But not before the entry is on LV2: until then nobody could read it back.
             let seq = {
                 let mut order = self.cached_payload_order.lock();
-                match order.front() {
-                    Some(&seq) if self.is_seq_ready_for_flush(seq) => order.pop_front(),
-                    _ => None,
-                }
+                let newest = order.iter().rposition(|&seq| self.is_seq_ready_for_flush(seq));
+                newest.and_then(|at| order.remove(at))
             };
             let Some(seq) = seq else {
                 return;

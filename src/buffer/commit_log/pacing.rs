@@ -15,6 +15,9 @@ const FIRST_TURN: Duration = Duration::from_secs(10);
 const LONGEST_TURN: Duration = Duration::from_secs(60);
 /// Too short to sleep; the next write waits for it as well.
 const SHORTEST_WAIT: Duration = Duration::from_micros(100);
+/// With room in the log, a write of this size takes twice as long as a very small one
+/// (ten NVMe disks, 256 writes and reads at a time). See [`SpacePacing::turn_of`].
+const TWICE_AS_LONG: f64 = 384.0 * 1024.0;
 
 pub(super) struct SpacePacing {
     /// Since when the ring is nearly full, or since space last came back to one that stayed so.
@@ -25,6 +28,8 @@ pub(super) struct SpacePacing {
     next: Instant,
     /// Portions that came back. A write that waits goes on when there is another one.
     portions: u64,
+    /// Average of [`Self::weight`] over the last writes.
+    usual_weight: f64,
 }
 
 impl SpacePacing {
@@ -34,7 +39,13 @@ impl SpacePacing {
             turn: FIRST_TURN,
             next: now,
             portions: 0,
+            usual_weight: Self::weight(0),
         }
+    }
+
+    /// How long a write of `bytes` takes with room in the log, but for a constant factor.
+    fn weight(bytes: u64) -> f64 {
+        TWICE_AS_LONG + bytes as f64
     }
 
     pub(super) fn portions(&self) -> u64 {
@@ -46,6 +57,10 @@ impl SpacePacing {
     }
 
     /// When a write of `bytes` may go on, if it has to wait. It counts as let in.
+    ///
+    /// All writes get slower by the same factor, so each volume keeps its share. If they
+    /// all waited equally long, small ones would lose most of theirs: they are done
+    /// sooner otherwise, and a client that has a few at a time gets that much less through.
     pub(super) fn turn_of(
         &mut self,
         now: Instant,
@@ -62,9 +77,12 @@ impl SpacePacing {
         // what is left go out, so writes get slower but do not stop.
         let due = since + self.turn + self.turn / 4;
         let left = due.saturating_duration_since(now).max(self.turn / 4);
-        let start = self.next.max(now);
-        self.next = start + left.mul_f64((bytes as f64 / free.max(1) as f64).min(1.0));
-        (start >= now + SHORTEST_WAIT).then_some(start)
+        let weight = Self::weight(bytes);
+        self.usual_weight += (weight - self.usual_weight) / 64.0;
+        let ahead = self.next.saturating_duration_since(now);
+        self.next = now + ahead + left.mul_f64((bytes as f64 / free.max(1) as f64).min(1.0));
+        let wait = ahead.mul_f64(weight / self.usual_weight);
+        (wait >= SHORTEST_WAIT).then(|| now + wait)
     }
 
     /// `released` came back, and `free` is free now.
@@ -151,6 +169,47 @@ mod tests {
         assert!(before.longest_gap > Duration::from_secs(5), "{:?}", before.longest_gap);
         assert!(after.longest_gap < Duration::from_millis(20), "{:?}", after.longest_gap);
         assert_eq!(after.released, before.released);
+    }
+
+    /// Clients with 16 KiB, 256 KiB and 1 MiB writes, 8 of each at a time. Each write takes
+    /// what it takes on an empty log, plus its turn.
+    #[test]
+    fn every_size_gets_slower_by_the_same_factor() {
+        const SIZES: [u64; 3] = [16 << 10, 256 << 10, 1 << 20];
+        let alone = |bytes| Duration::from_secs_f64(SpacePacing::weight(bytes) / 128e6);
+        let start = Instant::now();
+        let mut pacing = SpacePacing::new(start);
+        // Ready at, size.
+        let mut clients: Vec<(Instant, u64)> =
+            (0..24).map(|i| (start, SIZES[i % SIZES.len()])).collect();
+        let (mut free, turn) = (400 * MIB, Duration::from_secs(10));
+        let mut took = [(Duration::ZERO, 0u32); 3];
+        for nr in 1..=8 {
+            let end = start + turn * nr;
+            while let Some((at, bytes)) = clients.iter_mut().filter(|c| c.0 < end).min_by_key(|c| c.0) {
+                let now = *at;
+                let go = pacing.turn_of(now, *bytes, free, CAPACITY).unwrap_or(now);
+                *at = go + alone(*bytes);
+                if go < end {
+                    free = free.checked_sub(*bytes).expect("nobody finds the log full");
+                    let class = SIZES.iter().position(|size| size == bytes).unwrap();
+                    if nr > 3 {
+                        took[class] = (took[class].0 + (*at - now), took[class].1 + 1);
+                    }
+                }
+            }
+            let used = 400 * MIB - free;
+            assert!(used > 280 * MIB, "only {} MiB of turn {nr} used", used / MIB);
+            free = 400 * MIB;
+            pacing.space_came_back(end, used, free, CAPACITY);
+        }
+        let slower: Vec<f64> = (0..SIZES.len())
+            .map(|i| took[i].0.as_secs_f64() / f64::from(took[i].1) / alone(SIZES[i]).as_secs_f64())
+            .collect();
+        assert!(slower[0] > 2.0, "{slower:?}");
+        for factor in &slower {
+            assert!((factor / slower[0] - 1.0).abs() < 0.15, "{slower:?}");
+        }
     }
 
     #[test]

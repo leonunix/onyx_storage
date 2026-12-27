@@ -846,23 +846,29 @@ impl BufferFlusher {
             let done_route = DoneRoute::Shared(Arc::<[Sender<Vec<u64>>]>::from(
                 lane_done_txs.clone(),
             ));
-            // Hit completer (`dedup-async-hit`). Spawned whatever the switch
-            // says so it can flip on a live engine; idle it only blocks in recv.
-            // Bounded like the workers' own pipelines: workers x depth batches.
-            let (hit_tx, hit_rx) = bounded::<super::stages::hit_completer::HitHandoff>(
-                dedup_pool_workers * commit_worker_pipeline_depth.max(8),
-            );
-            let completer_handle = {
+            // Hit completers (`dedup-async-hit`), one per `WORKERS_PER_COMPLETER`
+            // workers. Spawned whatever the switch says so it can flip on a live
+            // engine; idle they only block in recv. Bounded like the workers' own
+            // pipelines: workers x depth batches.
+            let workers_each = super::stages::hit_completer::WORKERS_PER_COMPLETER;
+            let mut hit_txs = Vec::new();
+            let mut completer_handles = Vec::new();
+            for i in 0..dedup_pool_workers.div_ceil(workers_each) {
+                let (hit_tx, hit_rx) = bounded::<super::stages::hit_completer::HitHandoff>(
+                    workers_each * commit_worker_pipeline_depth.max(8),
+                );
+                hit_txs.push(hit_tx);
                 let miss_route = miss_route.clone();
                 let done_route = done_route.clone();
                 let pool_h = pool.clone();
                 let meta_h = meta.clone();
                 let metrics_h = metrics.clone();
-                let cleanup_tx_h = lane_cleanup_txs[0].clone();
+                let cleanup_tx_h = lane_cleanup_txs[i % lane_count].clone();
                 let candidate_h = candidate.clone();
                 let commit_worker_txs_h = commit_worker_txs.clone();
-                Self::spawn_stage("flusher-dedup-hitcomp".to_string(), &pool, move || {
-                    affinity::bind_current(ThreadRole::FlusherDedup, dedup_pool_workers);
+                let name = format!("flusher-dedup-hitcomp-{i}");
+                completer_handles.push(Self::spawn_stage(name, &pool, move || {
+                    affinity::bind_current(ThreadRole::FlusherDedup, dedup_pool_workers + i);
                     Self::hit_completer_loop(
                         &hit_rx,
                         &miss_route,
@@ -875,8 +881,8 @@ impl BufferFlusher {
                         &commit_worker_txs_h,
                         commit_workers_per_volume,
                     );
-                })
-            };
+                }));
+            }
             let mut handles: Vec<JoinHandle<()>> = (0..dedup_pool_workers)
                 .map(|worker_idx| {
                     let rx = dedup_rx.clone();
@@ -898,7 +904,7 @@ impl BufferFlusher {
                     let candidate_d = candidate.clone();
                     let read_pool_d = read_pool.clone();
                     let commit_worker_txs_d = commit_worker_txs.clone();
-                    let hit_tx_d = hit_tx.clone();
+                    let hit_tx_d = hit_txs[worker_idx / workers_each].clone();
                     Self::spawn_stage(format!("flusher-dedup-shared-{worker_idx}"), &pool, move || {
                         affinity::bind_current(ThreadRole::FlusherDedup, worker_idx);
                         Self::dedup_loop(
@@ -925,11 +931,11 @@ impl BufferFlusher {
                     })
                 })
                 .collect();
-            // The workers hold the only senders now: the completer's intake
-            // closes when the last worker exits.
-            drop(hit_tx);
+            // The workers hold the only senders now: a completer's intake
+            // closes when the last of its workers exits.
+            drop(hit_txs);
             // After every worker in the join order (see `join_lanes`).
-            handles.push(completer_handle);
+            handles.extend(completer_handles);
             handles
         } else {
             Vec::new()

@@ -1306,7 +1306,9 @@ fn async_hits_forward_misses_and_complete_each_unit_once() {
     let (misses, done, job_sizes) = run_dedup_worker_with_completer(
         vec![rx], &meta, &pool, &lifecycle, &allocator, &metrics, accept_all,
     );
-    crate::buffer::flush::set_dedup_async_hit_enabled(false);
+    crate::buffer::flush::set_dedup_async_hit_enabled(
+        crate::buffer::flush::stages::hit_completer::ASYNC_HIT_DEFAULT,
+    );
     let (_, late_after, txs_after, _) = crate::buffer::flush::dedup_async_hit_stats();
 
     // One miss sub-unit per unit (LBA 1), each carrying the unit's completion.
@@ -1336,7 +1338,9 @@ fn async_hits_refused_by_the_commit_become_late_misses() {
         let (misses, done, _) = run_dedup_worker_with_completer(
             vec![rx], &meta, &pool, &lifecycle, &allocator, &metrics, answer,
         );
-        crate::buffer::flush::set_dedup_async_hit_enabled(false);
+        crate::buffer::flush::set_dedup_async_hit_enabled(
+            crate::buffer::flush::stages::hit_completer::ASYNC_HIT_DEFAULT,
+        );
         let (_, late_after, _, _) = crate::buffer::flush::dedup_async_hit_stats();
 
         // Each unit: its unique LBA up front, its refused hit later.
@@ -1376,7 +1380,9 @@ fn hit_batching_merges_hand_offs_into_one_transaction() {
         vec![rx_a, rx_b], &meta, &pool, &lifecycle, &allocator, &metrics, accept_all,
     );
     crate::buffer::flush::set_dedup_hit_batch(0, 0);
-    crate::buffer::flush::set_dedup_async_hit_enabled(false);
+    crate::buffer::flush::set_dedup_async_hit_enabled(
+        crate::buffer::flush::stages::hit_completer::ASYNC_HIT_DEFAULT,
+    );
     assert_eq!(job_sizes, vec![4], "the completer merged both hand-offs");
     assert_eq!(done, vec![400, 401, 410, 411]);
 }

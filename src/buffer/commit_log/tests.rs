@@ -2737,6 +2737,43 @@ fn a_payload_stays_in_memory_until_it_is_on_lv2() {
     assert!(!in_memory(first + 1));
 }
 
+/// What the flusher takes next stays in memory; what came last has to be read back.
+#[test]
+fn a_full_memory_keeps_the_oldest_payloads() {
+    let block = BLOCK_SIZE as usize;
+    let tmp = NamedTempFile::new().unwrap();
+    tmp.as_file().set_len(16 << 20).unwrap();
+    let pool = WriteBufferPool::open_with_options_full(
+        RawDevice::open_or_create(tmp.path(), 16 << 20).unwrap(),
+        Duration::from_millis(1),
+        1,
+        256,
+        Duration::from_secs(1),
+        4 * block as u64,
+        None,
+    )
+    .unwrap();
+    let shard = &pool.shards[0].shard;
+    let append = |lba: u64| pool.append("test-vol", Lba(lba), 1, &vec![lba as u8; block], 0).unwrap();
+    let in_memory = |seqs: &[u64]| -> Vec<bool> {
+        seqs.iter().map(|&seq| shard.pending_entry_arc(seq).unwrap().payload.is_some()).collect()
+    };
+    // An append cannot drop its own payload, which is not on LV2 yet, but the one before.
+    let seqs: Vec<u64> = (0..8).map(append).collect();
+    assert_eq!(in_memory(&seqs), [true, true, true, false, false, false, false, true]);
+
+    // Room again: the next ones stay.
+    pool.mark_flushed(seqs[0], Lba(0), 1).unwrap();
+    pool.mark_flushed(seqs[1], Lba(1), 1).unwrap();
+    let later: Vec<u64> = (8..12).map(append).collect();
+    assert_eq!(in_memory(&seqs[2..]), [true, false, false, false, false, true]);
+    assert_eq!(in_memory(&later), [true, false, false, true]);
+    for lba in 2..12 {
+        let read = pool.lookup("test-vol", Lba(lba)).unwrap().unwrap();
+        assert!(read.payload.unwrap().iter().all(|&byte| byte == lba as u8), "lba {lba}");
+    }
+}
+
 #[test]
 fn hydrated_payload_is_not_reinstalled_after_flush_race() {
     // Under the ack-after-LV2-fdatasync design, append stores payload eagerly

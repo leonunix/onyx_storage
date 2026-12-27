@@ -12,8 +12,17 @@
 #   target/release/onyx-storage -c config/nvme-chunklet.toml create-volume -n fio-volume -s 274877906944 --compression lz4
 #   RUST_LOG=info target/release/onyx-storage -c config/nvme-chunklet.toml start -v fio-volume
 
+# Threads and memory on both sockets. Measured 2026-12-27, restarted in turn, against
+# "confine" (everything on socket 0):
+#   four volumes at once     writes 2057 / 2046 vs 1952 / 1976 MiB/s, reads 3131 / 3144 vs 3017 / 3014
+#   one volume, 70/30        writes  884 /  913 vs  897 /  902
+#   one volume, writes only         1636 / 1681 vs 1653 / 1692
+#   one write of 4 KiB at a time    92 / 101 vs 105 / 103 us, one read 113 / 112 vs 114 / 116 us
+# The older tests in which "confine" was better were made while a power limit held the
+# CPUs at 1.07 GHz. It also leaves half of the memory unused. The next three values only
+# apply to it.
 [numa]
-mode = "confine"
+mode = "off"
 home_node = 0
 reserve_cores_per_node = 2
 cold_cache_policy = "auto"
@@ -610,6 +619,11 @@ buffer_usage_resume_pct = 50
 max_rewrite_per_cycle = 1024
 
 [dedup]
+# A block that was not known is remembered in memory only, 135 bytes each, and a repeat is
+# recognised as long as it is still there. 8 M in each of 8 shards = the last 256 GiB of new
+# data for 8.5 GiB of memory. The default (1 M) holds 32 GiB, 16 seconds at 2 GiB/s: the same
+# data written again after 48 or 96 GiB was recognised to 0 % with it, to 100 % with this.
+candidate_per_shard_capacity = 8388608
 # Shared dedup stage pool: 16 x 2 = 32 threads -> 8. See the pool note under
 # [flush]. The dedup loop reads the UNIT's shard_idx (not the worker's) for its
 # backpressure gate, done-route and miss-route, which is what makes sharing it

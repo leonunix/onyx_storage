@@ -1590,9 +1590,9 @@ struct BufferShard {
     stage_pause: parking_lot::Mutex<Option<TestStagePause>>,
     sync_batch_max_entries: usize,
     sync_batch_max_bytes: usize,
-    /// FIFO tracking eviction order for the in-memory payload cache. Payloads
-    /// live in `PendingEntry::payload` (Some) and are evicted from oldest to
-    /// newest when `payload_bytes_in_memory` exceeds `max_payload_memory`.
+    /// The entries whose payload is in memory (`PendingEntry::payload`), in the order
+    /// they came. When `payload_bytes_in_memory` exceeds `max_payload_memory`, the
+    /// newest are dropped, see `evict_payload_cache_to_budget`.
     cached_payload_order: parking_lot::Mutex<VecDeque<u64>>,
     /// `cached_payload_order` length past which the live-entry count is taken
     /// again; read and written under that mutex. See

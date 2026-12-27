@@ -1213,8 +1213,7 @@ fn budget_from_config(config: &crate::config::OnyxConfig) -> MemoryBudget {
             .candidate_per_shard_capacity
             .unwrap_or(crate::dedup::candidate::DEFAULT_PER_SHARD_CAPACITY)
             as u64;
-        // ~50 B/entry (see CandidateCache docs).
-        shards * per_shard * 50
+        shards * per_shard * crate::dedup::candidate::BYTES_PER_ENTRY
     } else {
         0
     };
