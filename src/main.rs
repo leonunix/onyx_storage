@@ -167,16 +167,6 @@ enum Command {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
-    /// Read or flip metadb's in-place unit reuse on L2P leaf overwrites.
-    ///
-    /// `off` makes every overwrite of a full unit dict compact the whole leaf
-    /// page again — the baseline arm. The self-proof is `in_place` on the
-    /// reply / the `metadb_leaf_units` status line; the judge is engine CPU
-    /// per GiB (the checkpoint pool's `compact_in_place_full`).
-    MetadbLeafReuse {
-        /// `on` / `off`; omit to just read the current state.
-        state: Option<String>,
-    },
     /// Read or flip metadb's batched L2P buffer probe in `multi_get`.
     ///
     /// `off` probes the L2P buffer LBA by LBA again (up to three slot mutexes
@@ -365,6 +355,12 @@ enum Command {
     /// Read or flip compressing writes on their way into the log
     /// (`buffer.compress_log`).
     LogCompress {
+        /// `on` / `off`; omit to just read the current state.
+        state: Option<String>,
+    },
+    /// Read or flip letting writes into a nearly full log at the speed at which space
+    /// comes back (`buffer.pace_log_space`).
+    LogPacing {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
@@ -559,17 +555,6 @@ enum Command {
     /// hands every lane epoch to the single durability coordinator. Self-proof
     /// is `lane_epochs=`; the judge is LV2 staged->durable, then IOPS.
     Lv2LanePublish {
-        /// `on` / `off`; omit to just read the current state.
-        state: Option<String>,
-    },
-    /// Read or flip where a metadb refcount condense builds its pages.
-    ///
-    /// `on` builds them before taking the shard's fold lock, which then covers
-    /// only the publish + clears; `off` (shipped) holds the lock across the
-    /// whole-table rewrite (~2 s per shard every 8th checkpoint on the box),
-    /// parking every commit's RC stage on that shard. Self-proof is `runs=`;
-    /// the judge is metadb commit max_us / rc_wait_max, then IOPS.
-    MetadbCondenseOutside {
         /// `on` / `off`; omit to just read the current state.
         state: Option<String>,
     },
@@ -1789,23 +1774,6 @@ fn main() -> anyhow::Result<()> {
                 println!("{line}");
             }
         }
-        Command::MetadbLeafReuse { state } => {
-            let sock = &config.service.socket_path;
-            if !sock.exists() {
-                anyhow::bail!(
-                    "metadb-leaf-reuse talks to a running engine (socket {:?} not found) — \
-                     start it first",
-                    sock
-                );
-            }
-            let cmd = match state {
-                Some(s) => format!("metadb-leaf-reuse {s}"),
-                None => "metadb-leaf-reuse".to_string(),
-            };
-            for line in service::send_chunklet_command(sock, &cmd)? {
-                println!("{line}");
-            }
-        }
         Command::HazardBatch { state } => {
             let sock = &config.service.socket_path;
             if !sock.exists() {
@@ -1989,6 +1957,23 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("log-compress {s}"),
                 None => "log-compress".to_string(),
+            };
+            for line in service::send_chunklet_command(sock, &cmd)? {
+                println!("{line}");
+            }
+        }
+        Command::LogPacing { state } => {
+            let sock = &config.service.socket_path;
+            if !sock.exists() {
+                anyhow::bail!(
+                    "log-pacing talks to a running engine (socket {:?} not found) — \
+                     start it first, or set [buffer].pace_log_space in its config",
+                    sock
+                );
+            }
+            let cmd = match state {
+                Some(s) => format!("log-pacing {s}"),
+                None => "log-pacing".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");
@@ -2470,23 +2455,6 @@ fn main() -> anyhow::Result<()> {
             let cmd = match state {
                 Some(s) => format!("metadb-parallel-seal {s}"),
                 None => "metadb-parallel-seal".to_string(),
-            };
-            for line in service::send_chunklet_command(sock, &cmd)? {
-                println!("{line}");
-            }
-        }
-        Command::MetadbCondenseOutside { state } => {
-            let sock = &config.service.socket_path;
-            if !sock.exists() {
-                anyhow::bail!(
-                    "metadb-condense-outside talks to a running engine (socket {:?} not found) — \
-                     start it first",
-                    sock
-                );
-            }
-            let cmd = match state {
-                Some(s) => format!("metadb-condense-outside {s}"),
-                None => "metadb-condense-outside".to_string(),
             };
             for line in service::send_chunklet_command(sock, &cmd)? {
                 println!("{line}");

@@ -281,6 +281,7 @@ impl WriteBufferPool {
         // ── Parallel shard recovery ──────────────────────────────────
         let metrics = Arc::new(OnceLock::new());
         let persistence_fence = Arc::new(OnceLock::new());
+        let write_holds = Arc::new(WriteHolds::default());
         let payload_bytes_in_memory = Arc::new(AtomicU64::new(0));
         // Durability-watermark atomics shared with every shard. `max_flushed_seq`
         // is bumped in free_seq_allocation; `durable_seq` is advanced by the
@@ -322,6 +323,7 @@ impl WriteBufferPool {
                         let ds = durable_seq.clone();
                         let lv2 = lv2_durability_per_shard[idx].clone();
                         let fence = persistence_fence.clone();
+                        let holds = write_holds.clone();
                         let rtx = ready_tx.clone();
                         let srtx = shard_ready_txs_for_open[idx].clone();
                         s.spawn(move || {
@@ -340,6 +342,7 @@ impl WriteBufferPool {
                                 ds,
                                 lv2,
                                 fence,
+                                holds,
                                 rtx,
                                 srtx,
                             )
@@ -372,6 +375,7 @@ impl WriteBufferPool {
                         durable_seq.clone(),
                         lv2_durability_per_shard[idx].clone(),
                         persistence_fence.clone(),
+                        write_holds.clone(),
                         ready_tx.clone(),
                         shard_ready_txs_for_open[idx].clone(),
                     )
@@ -560,6 +564,7 @@ impl WriteBufferPool {
             shards,
             next_seq: AtomicU64::new(max_seq + 1 + LOST_SEQ_ROOM),
             frontier_gate: parking_lot::RwLock::new(()),
+            write_holds,
             append_order_stripes: (0..APPEND_ORDER_STRIPES)
                 .map(|_| AppendOrderStripe::default())
                 .collect(),
@@ -573,6 +578,7 @@ impl WriteBufferPool {
             packed_checkpoint,
             lane_publish,
             compress_log: AtomicBool::new(runtime_limits.compress_log),
+            pace_log_space: AtomicBool::new(runtime_limits.pace_log_space),
             max_flushed_seq,
             durable_seq,
             throttle,

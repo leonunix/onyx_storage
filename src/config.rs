@@ -7,7 +7,10 @@ use crate::buffer::flush::{DEFAULT_PACKED_META_BATCH_LBA_LIMIT, TARGET_OPS_PER_C
 use crate::dedup::config::DedupConfig;
 use crate::error::{OnyxError, OnyxResult};
 use crate::gc::config::GcConfig;
-use crate::types::CompressionAlgo;
+use crate::types::{BLOCK_SIZE, CompressionAlgo};
+
+/// What a mapping has room for ([`crate::meta::schema::BlockmapValue`]).
+const MAX_UNIT_LBAS: usize = u8::MAX as usize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OnyxConfig {
@@ -448,6 +451,14 @@ impl OnyxConfig {
     }
 
     pub fn validate(&self) -> OnyxResult<()> {
+        let unit_lbas = (self.flush.coalesce_max_raw_bytes / BLOCK_SIZE as usize)
+            .min(self.flush.coalesce_max_lbas as usize);
+        if unit_lbas > MAX_UNIT_LBAS {
+            return Err(OnyxError::Config(format!(
+                "flush.coalesce_max_raw_bytes and flush.coalesce_max_lbas allow {unit_lbas} LBAs \
+                 per compression unit; metadb has room for {MAX_UNIT_LBAS}"
+            )));
+        }
         self.chunklet.validate_write_scheduler()
     }
 }
@@ -2230,6 +2241,12 @@ pub struct BufferConfig {
     /// the engine cleanly, which empties the log. Runtime switch: `log-compress`.
     #[serde(default = "default_compress_log")]
     pub compress_log: bool,
+    /// Let writes into a nearly full log at the speed at which space comes back. Space comes
+    /// back in large portions, one per metadb checkpoint; without this the writers take each
+    /// portion at full speed and then all stand still for seconds. Runtime switch:
+    /// `log-pacing`.
+    #[serde(default = "default_pace_log_space")]
+    pub pace_log_space: bool,
     /// Prepared-batch channel depth for each LV2 global root-write lane.
     /// Smaller values propagate a slow root write back to shard staging sooner,
     /// allowing later entries to coalesce before encoding. 0 preserves the
@@ -2325,6 +2342,7 @@ impl Default for BufferConfig {
             lv2_write_lanes: 0,
             lv2_checkpoint_epoch_interval: 0,
             compress_log: default_compress_log(),
+            pace_log_space: default_pace_log_space(),
             prewait_ring_space_outside_order: false,
             throttle_min_pct: 0,
             throttle_max_pct: 0,
@@ -3068,6 +3086,9 @@ fn default_flush_watermark_pct() -> u8 {
 fn default_compress_log() -> bool {
     true
 }
+fn default_pace_log_space() -> bool {
+    true
+}
 fn default_group_commit_wait_us() -> u64 {
     // Under load the next batch builds up while the lane writes; at low load a
     // window only adds latency (box 2026-10-26: QD1 write 245 -> 100 us).
@@ -3653,6 +3674,16 @@ mod service_config_tests {
             "past chunklet's 256 KiB/drive merge window a wider bundle just splits"
         );
         set_stripe_run_max_stripes(restore);
+    }
+
+    #[test]
+    fn units_larger_than_a_mapping_has_room_for_are_refused() {
+        let mut config = OnyxConfig::default();
+        config.flush.coalesce_max_raw_bytes = 1 << 20;
+        config.flush.coalesce_max_lbas = 256;
+        assert!(config.validate().is_err());
+        config.flush.coalesce_max_lbas = 255;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

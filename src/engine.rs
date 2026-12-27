@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::buffer::flush::BufferFlusher;
-use crate::buffer::pool::{BufferRuntimeLimits, ThrottleSettings, WriteBufferPool};
+use crate::buffer::pool::{BufferRuntimeLimits, ThrottleSettings, WriteBufferPool, WriteHold};
 use crate::chunklet_discard::{ChunkletDiscard, FreeSpace};
 use crate::chunklet_watchdog::{ChunkletWatchdog, WatchdogConfig};
 use crate::config::{IoBackend as IoBackendConfig, OnyxConfig, StorageConfig};
@@ -645,7 +645,8 @@ impl OnyxEngine {
         .with_stage_reorder(config.buffer.stage_reorder_enabled)
         .with_write_lanes(config.buffer.lv2_write_lanes)
         .with_checkpoint_epoch_interval(config.buffer.lv2_checkpoint_epoch_interval)
-        .with_compress_log(config.buffer.compress_log);
+        .with_compress_log(config.buffer.compress_log)
+        .with_pace_log_space(config.buffer.pace_log_space);
 
         // Resolve the LV2 backend + whether onyx drives its own device-level
         // io_uring. A chunklet LD owns its cross-PD io_uring internally, so the
@@ -1537,19 +1538,45 @@ impl OnyxEngine {
 
     // ── Snapshot lifecycle (see docs/onyx-phase2-snapshots.md) ──────────────
 
-    /// Take a named point-in-time snapshot of `volume`: every write that has
-    /// returned is in it. O(1) in metadb: the COW L2P roots are ref-counted, no
-    /// data is copied. New writes to the volume wait while the write buffer
-    /// works off what it holds.
+    /// Take a named snapshot of `volume` as it is now: every write that has
+    /// returned is in it, and none that begins later. O(1) in metadb: the COW L2P
+    /// roots are ref-counted, no data is copied. It takes as long as the write
+    /// buffer needs to work off what it holds; the volume's new writes stay in
+    /// there meanwhile, and return as always.
     pub fn create_snapshot(&self, volume: &str, snap_name: &str) -> OnyxResult<SnapshotInfo> {
-        let gate = self.lifecycle.write_gate(volume);
-        let _no_new_writes = gate.write().unwrap();
-        self.wait_buffer_applied()?;
+        let one_at_a_time = self.lifecycle.snapshot_lock(volume);
+        let _one_at_a_time = one_at_a_time.lock().unwrap();
+        let generation = {
+            let volume = VolumeId(volume.to_string());
+            self.meta.check_new_snapshot(&volume, snap_name)?.created_at
+        };
+        let later_writes = self.buffer_pool.as_ref().map(|pool| pool.hold_writes(volume));
+        let snapshot = match &later_writes {
+            Some(writes) => self.wait_buffer_applied(writes.from_seq().saturating_sub(1)),
+            None => Ok(()),
+        }
+        .and_then(|()| self.snapshot_settled_volume(volume, generation, snap_name));
+        if let Some(later_writes) = later_writes {
+            later_writes.release_writes();
+            self.discard_after_snapshot(volume, &later_writes);
+        }
+        snapshot
+    }
+
+    fn snapshot_settled_volume(
+        &self,
+        volume: &str,
+        generation: u64,
+        snap_name: &str,
+    ) -> OnyxResult<SnapshotInfo> {
+        let vol_id = VolumeId(volume.to_string());
         self.lifecycle.with_write_lock(volume, || {
+            // There may be another one of that name by now.
+            if self.meta.get_volume(&vol_id)?.map(|volume| volume.created_at) != Some(generation) {
+                return Err(OnyxError::VolumeDeleted(volume.to_string()));
+            }
             let created_at = self.next_volume_generation();
-            let info =
-                self.meta
-                    .create_snapshot(&VolumeId(volume.to_string()), snap_name, created_at)?;
+            let info = self.meta.create_snapshot(&vol_id, snap_name, created_at)?;
             self.metrics
                 .snapshot_create_ops
                 .fetch_add(1, Ordering::Relaxed);
@@ -1563,17 +1590,37 @@ impl OnyxEngine {
         })
     }
 
-    /// Wait until metadb has everything the write buffer holds now.
-    fn wait_buffer_applied(&self) -> OnyxResult<()> {
+    /// Do the discards that came while the writes were held.
+    fn discard_after_snapshot(&self, volume: &str, held: &WriteHold) {
+        let Some(zones) = &self.zone_manager else { return };
+        // Each piece under the lock, so that none of them gets into other contents of the
+        // volume: deleting it drops the rest, see `WriteBufferPool::purge_volume`.
+        let next = || {
+            let Some((start, lbas)) = held.next_discard() else { return Ok(false) };
+            zones.discard_mappings(volume, start, lbas).map(|()| true)
+        };
+        loop {
+            match self.lifecycle.with_read_lock(volume, next) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(volume, %error, "discards given up, their space stays in use");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Wait until metadb has every write up to `last`.
+    fn wait_buffer_applied(&self, last: u64) -> OnyxResult<()> {
         const STALLED: std::time::Duration = std::time::Duration::from_secs(60);
         let Some(pool) = &self.buffer_pool else {
             return Ok(());
         };
-        let last = pool.next_sequence().saturating_sub(1);
         let mut applied = pool.applied_frontier();
         let mut progressed = std::time::Instant::now();
         while applied < last {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(std::time::Duration::from_millis(10));
             let now = pool.applied_frontier();
             if now > applied {
                 progressed = std::time::Instant::now();
@@ -1739,6 +1786,8 @@ impl OnyxEngine {
     /// L2P out from under any reader. The engine quiesces residual buffered
     /// writes and folds the metadb L2P buffer before diffing.
     pub fn restore_snapshot(&self, volume: &str, snap_name: &str) -> OnyxResult<()> {
+        let one_at_a_time = self.lifecycle.snapshot_lock(volume);
+        let _one_at_a_time = one_at_a_time.lock().unwrap();
         let vol_id = VolumeId(volume.to_string());
         // Quiesce so the snapshot→current diff sees fully-settled state: drop any
         // residual pending buffer entries and drain in-flight flush work for this
@@ -1749,7 +1798,8 @@ impl OnyxEngine {
             // Before the purge: a refused restore must not cost a write.
             if self.has_active_handle(volume) {
                 return Err(OnyxError::Config(format!(
-                    "cannot restore volume '{volume}' while it is open/served — stop it first"
+                    "cannot restore volume '{volume}' while it is in use: \
+                     start the engine without it, or stop the engine, and try again"
                 )));
             }
             let snapshots = self.meta.list_snapshots(Some(volume))?;
@@ -1844,7 +1894,6 @@ impl OnyxEngine {
             self.metrics.volume_open_ops.fetch_add(1, Ordering::Relaxed);
 
             let vol_lock = self.lifecycle.get_lock(name);
-            let write_gate = self.lifecycle.write_gate(name);
             Ok(OnyxVolume::new(
                 name.to_string(),
                 vol_ord,
@@ -1853,7 +1902,6 @@ impl OnyxEngine {
                 zm.clone(),
                 alive,
                 vol_lock,
-                write_gate,
                 self.metrics.clone(),
             ))
         })
@@ -2551,6 +2599,18 @@ impl OnyxEngine {
     pub fn set_compress_log(&self, enabled: bool) {
         if let Some(pool) = &self.buffer_pool {
             pool.set_compress_log(enabled);
+        }
+    }
+
+    /// Whether writes into a nearly full log are let in at the speed at which space comes
+    /// back (`buffer.pace_log_space`); `None` without a write buffer.
+    pub fn pace_log_space(&self) -> Option<bool> {
+        self.buffer_pool.as_ref().map(|pool| pool.pace_log_space())
+    }
+
+    pub fn set_pace_log_space(&self, enabled: bool) {
+        if let Some(pool) = &self.buffer_pool {
+            pool.set_pace_log_space(enabled);
         }
     }
 

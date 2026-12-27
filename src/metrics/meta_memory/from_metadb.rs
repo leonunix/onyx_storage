@@ -12,7 +12,6 @@ impl MetaMemorySnapshot {
     ) -> Self {
         // Process-wide, not per-Db: read here so every snapshot carries it.
         let page_pool = onyx_metadb::page_pool_stats();
-        let leaf_units = onyx_metadb::leaf_unit_stats();
         Self {
             rc_checkpoint_mode: meta.rc_checkpoint_mode,
             checkpoint_sync_bfg: meta.checkpoint_sync_bfg,
@@ -38,6 +37,8 @@ impl MetaMemorySnapshot {
             meta_capacity_pages: 0,
             dedup_index_ssts: 0,
             dedup_index_records: 0,
+            dedup_entries: dedup_tiers.entries,
+            dedup_slots: dedup_tiers.slots,
             dedup_l0_distinct_fps: dedup_tiers.l0_distinct_fps as u64,
             dedup_l0_approx_bytes: dedup_tiers.l0_approx_bytes as u64,
             dedup_l1_entries: dedup_tiers.l1_entries as u64,
@@ -57,9 +58,7 @@ impl MetaMemorySnapshot {
             page_pool_free_pages: page_pool.global_free_pages,
             page_pool_peak_free_pages: page_pool.peak_free_pages,
             page_pool_max_free_pages: page_pool.max_free_pages,
-            leaf_unit_reuse_enabled: leaf_units.reuse_enabled,
-            leaf_unit_in_place_reuses: leaf_units.in_place_reuses,
-            leaf_unit_compactions: leaf_units.compactions,
+            leaf_seq_clamps: onyx_metadb::seq_clamps(),
             commit_attempts: meta.commit_attempts,
             commit_success: meta.commit_success,
             commit_errors: meta.commit_errors,

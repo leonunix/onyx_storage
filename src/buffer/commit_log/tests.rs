@@ -3126,6 +3126,7 @@ fn make_ring(capacity_slots: u32) -> RingState {
         head_became_at: None,
         head_seq: 0,
         newest_entry: 0,
+        pacing: SpacePacing::new(Instant::now()),
     }
 }
 
@@ -3636,6 +3637,79 @@ fn backend_debt_throttles_foreground_without_pacing_relocation() {
             > global_wakeup,
         "all foreground shards must claim the same pool-wide pacing clock"
     );
+}
+
+/// A write into a nearly full log waits for its turn, which is seconds away here, and goes on
+/// at once when space comes back.
+#[test]
+fn a_paced_write_goes_on_when_space_comes_back() {
+    paced_write_goes_on(|pool, first| {
+        pool.mark_applied(first, Lba(0), 1).unwrap();
+        pool.durable_seq_handle().store(first, Ordering::Release);
+        assert_eq!(pool.release_below(first).unwrap(), 1);
+    });
+}
+
+/// After a checkpoint, whoever is first gives the space back, and that can be an overwrite.
+#[test]
+fn a_paced_write_goes_on_when_an_overwrite_gives_space_back() {
+    paced_write_goes_on(|pool, first| {
+        pool.durable_seq_handle().store(first, Ordering::Release);
+        #[allow(deprecated)]
+        pool.mark_flushed(first, Lba(0), 1).unwrap();
+    });
+}
+
+fn paced_write_goes_on(give_space_back: impl FnOnce(&WriteBufferPool, u64)) {
+    let tmp = NamedTempFile::new().unwrap();
+    let size = 4096 + 4096 + 16 * 8192;
+    tmp.as_file().set_len(size).unwrap();
+    let pool = Arc::new(
+        WriteBufferPool::open_with_options_full_and_limits(
+            Arc::new(NoUringCountingBackend::open(tmp.path(), size, 0)),
+            Duration::ZERO,
+            1,
+            1,
+            Duration::from_secs(30),
+            64 * 1024 * 1024,
+            None,
+            BufferRuntimeLimits::default().with_pace_log_space(true),
+        )
+        .unwrap(),
+    );
+    let metrics = Arc::new(EngineMetrics::default());
+    pool.attach_metrics(metrics.clone());
+    let write = |lba: u64| pool.append("test-vol", Lba(lba), 1, &vec![7; 4096], 0).unwrap();
+
+    let started = Instant::now();
+    let first = write(0);
+    // The last of these is the first one with less than a quarter free. It does not wait, but
+    // the next one waits until its part of the time is over.
+    let shard = &pool.shards[0].shard;
+    let mut lba = 1;
+    while shard.capacity() - shard.used_bytes() >= shard.capacity() / 4 {
+        write(lba);
+        lba += 1;
+    }
+    write(lba);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(metrics.snapshot().buffer_throttle_count, 0);
+
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| write(lba + 1));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished(), "a nearly full log let the write in at once");
+        let released = Instant::now();
+        give_space_back(&pool, first);
+        waiting.join().unwrap();
+        assert!(released.elapsed() < Duration::from_secs(1));
+    });
+    assert_eq!(metrics.snapshot().buffer_throttle_count, 1);
+
+    pool.set_pace_log_space(false);
+    let started = Instant::now();
+    write(lba + 2);
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 // ── Phase A.2: mark_applied + release_below split ────────────────────

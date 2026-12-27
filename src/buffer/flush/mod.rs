@@ -485,6 +485,7 @@ struct PackedSlotRetry {
 enum SkipReason {
     InFlight,
     RetryDeferred,
+    HeldForSnapshot,
     AlreadySeen,
     NoPendingEntry,
     WriteWindow,
@@ -923,6 +924,15 @@ impl BufferFlusher {
                 .flush_coalesce_admit_skip_other
                 .fetch_add(1, Ordering::Relaxed);
             return EnqueuePendingSeq::Skipped(SkipReason::RetryDeferred);
+        }
+        if pool.holds_writes()
+            && pool
+                .get_pending_arc_for_shard(shard_idx, seq)
+                .is_some_and(|entry| {
+                    pool.is_held(&entry.vol_id, seq, entry.start_lba, entry.lba_count)
+                })
+        {
+            return EnqueuePendingSeq::Skipped(SkipReason::HeldForSnapshot);
         }
         if !seen.insert(seq) {
             metrics

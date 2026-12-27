@@ -739,30 +739,36 @@ impl MetadbBackend {
 
     // ── Snapshot lifecycle ──────────────────────────────────────────────────
 
+    /// What the snapshot will be of, unless [`Self::create_snapshot`] would refuse.
+    pub(crate) fn source_of_new_snapshot(
+        &self,
+        vol_id: &VolumeId,
+        snap_name: &str,
+    ) -> OnyxResult<(VolumeOrdinal, VolumeConfig)> {
+        if snap_name.is_empty() {
+            return Err(OnyxError::Config("snapshot name must not be empty".into()));
+        }
+        let catalog = self.catalog.lock().unwrap();
+        let entry = catalog
+            .by_id
+            .get(&vol_id.0)
+            .ok_or_else(|| OnyxError::VolumeNotFound(vol_id.0.clone()))?;
+        if catalog.find_snapshot(&vol_id.0, snap_name).is_some() {
+            return Err(OnyxError::Config(format!(
+                "snapshot '{}' already exists for volume '{}'",
+                snap_name, vol_id.0
+            )));
+        }
+        Ok((entry.ordinal, entry.config.clone()))
+    }
+
     pub(crate) fn create_snapshot(
         &self,
         vol_id: &VolumeId,
         snap_name: &str,
         created_at: u64,
     ) -> OnyxResult<SnapshotInfo> {
-        if snap_name.is_empty() {
-            return Err(OnyxError::Config("snapshot name must not be empty".into()));
-        }
-        let (ordinal, size_bytes) = {
-            let catalog = self.catalog.lock().unwrap();
-            let entry = catalog
-                .by_id
-                .get(&vol_id.0)
-                .ok_or_else(|| OnyxError::VolumeNotFound(vol_id.0.clone()))?;
-            if catalog.find_snapshot(&vol_id.0, snap_name).is_some() {
-                return Err(OnyxError::Config(format!(
-                    "snapshot '{}' already exists for volume '{}'",
-                    snap_name, vol_id.0
-                )));
-            }
-            (entry.ordinal, entry.config.size_bytes)
-        };
-
+        let (ordinal, volume) = self.source_of_new_snapshot(vol_id, snap_name)?;
         let snapshot_id = self.db.take_snapshot(ordinal)?;
         // Recover the capture LSN from the manifest entry metadb just wrote.
         let created_lsn = self
@@ -780,7 +786,7 @@ impl MetadbBackend {
             vol_ord: ordinal,
             created_lsn,
             created_at,
-            size_bytes,
+            size_bytes: volume.size_bytes,
         };
         let info = snapshot_info_from_entry(&entry);
         let mut catalog = self.catalog.lock().unwrap();

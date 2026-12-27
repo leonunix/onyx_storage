@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 #[derive(Default)]
 pub struct VolumeLifecycleManager {
     locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
-    write_gates: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    snapshot_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl VolumeLifecycleManager {
@@ -18,12 +18,11 @@ impl VolumeLifecycleManager {
             .clone()
     }
 
-    /// Read-locked while a write enters the write buffer, and by nothing else:
-    /// whoever write-locks it stops the volume's new writes while the flusher,
-    /// which needs the lifecycle lock, works off the ones before.
-    pub fn write_gate(&self, vol_id: &str) -> Arc<RwLock<()>> {
-        let mut gates = self.write_gates.lock().unwrap();
-        gates.entry(vol_id.to_string()).or_default().clone()
+    /// Held while a snapshot of the volume is made or restored. Not the lifecycle lock: the
+    /// flusher needs that one to work off the writes that belong into it.
+    pub fn snapshot_lock(&self, vol_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.snapshot_locks.lock().unwrap();
+        locks.entry(vol_id.to_string()).or_default().clone()
     }
 
     pub fn with_read_lock<T>(&self, vol_id: &str, f: impl FnOnce() -> T) -> T {

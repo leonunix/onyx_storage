@@ -818,8 +818,11 @@ impl BufferFlusher {
                     blocked = Some(blocked.map_or(entry.seq, |b: u64| b.min(entry.seq)));
                     break;
                 }
-                EnqueuePendingSeq::Skipped(SkipReason::RetryDeferred) => {
-                    // Also transient — a backoff timer, not a pipeline state.
+                EnqueuePendingSeq::Skipped(
+                    SkipReason::RetryDeferred | SkipReason::HeldForSnapshot,
+                ) => {
+                    // Also transient — a backoff timer or a snapshot, not a
+                    // pipeline state.
                     blocked = Some(blocked.map_or(entry.seq, |b: u64| b.min(entry.seq)));
                 }
                 EnqueuePendingSeq::Skipped(_) => {

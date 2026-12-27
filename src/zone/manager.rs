@@ -1518,30 +1518,46 @@ impl ZoneManager {
     /// Works through the range in pieces, since the mappings of a piece are held
     /// in memory: a discard of a whole multi-TiB volume is one call.
     pub fn submit_discard(&self, vol_id: &str, start_lba: Lba, lba_count: u64) -> OnyxResult<()> {
+        if self.buffer_pool.defer_discard(vol_id, start_lba, lba_count) {
+            return Ok(());
+        }
+        Self::in_pieces(start_lba, lba_count, |start, lbas| {
+            // Reads see unmapped immediately.
+            self.buffer_pool.invalidate_lba_range(vol_id, start, lbas);
+            self.discard_piece(vol_id, start, lbas)
+        })
+    }
+
+    /// [`Self::submit_discard`] for a range with newer writes in the buffer. They stay.
+    pub(crate) fn discard_mappings(&self, vol_id: &str, start_lba: Lba, lbas: u64) -> OnyxResult<()> {
+        Self::in_pieces(start_lba, lbas, |start, lbas| self.discard_piece(vol_id, start, lbas))
+    }
+
+    fn in_pieces(
+        start: Lba,
+        lbas: u64,
+        mut piece: impl FnMut(Lba, u32) -> OnyxResult<()>,
+    ) -> OnyxResult<()> {
         const PIECE_LBAS: u64 = 1 << 20;
-        let end = start_lba.0 + lba_count;
-        let mut start = start_lba.0;
+        let end = start.0 + lbas;
+        let mut start = start.0;
         while start < end {
             let count = PIECE_LBAS.min(end - start);
-            self.discard_piece(vol_id, Lba(start), count as u32)?;
+            piece(Lba(start), count as u32)?;
             start += count;
         }
         Ok(())
     }
 
     fn discard_piece(&self, vol_id: &str, start_lba: Lba, lba_count: u32) -> OnyxResult<()> {
-        // Step 1: invalidate buffer index so reads see unmapped immediately
-        self.buffer_pool
-            .invalidate_lba_range(vol_id, start_lba, lba_count);
-
-        // Step 2: delete blockmap entries + decrement refcounts atomically
+        // Step 1: delete blockmap entries + decrement refcounts atomically
         let vol_id_obj = VolumeId(vol_id.to_string());
         let end_lba = Lba(start_lba.0 + lba_count as u64);
         let cleanups = self
             .meta
             .delete_blockmap_range(&vol_id_obj, start_lba, end_lba)?;
 
-        // Step 3: return freed PBAs to allocator
+        // Step 2: return freed PBAs to allocator
         if let Some(pba_lifecycle) = &self.pba_lifecycle {
             BufferFlusher::cleanup_dead_pbas_batch(pba_lifecycle, &cleanups, "discard");
             let mut blocks_freed = 0u64;

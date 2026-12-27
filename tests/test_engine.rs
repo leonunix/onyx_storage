@@ -655,6 +655,11 @@ fn deleting_snapshots_clones_and_volumes_returns_every_block() {
 
 /// Opens the files of a running engine in the state a crash would leave them in.
 fn crashed_copy(config: &OnyxConfig) -> (OnyxEngine, tempfile::TempDir) {
+    let (copy, dir) = files_after_a_crash(config);
+    (OnyxEngine::open(&copy).unwrap(), dir)
+}
+
+fn files_after_a_crash(config: &OnyxConfig) -> (OnyxConfig, tempfile::TempDir) {
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap() {
@@ -674,7 +679,7 @@ fn crashed_copy(config: &OnyxConfig) -> (OnyxEngine, tempfile::TempDir) {
     std::fs::copy(config.buffer.device.as_ref().unwrap(), dir.path().join("buffer")).unwrap();
     copy.storage.data_device = Some(dir.path().join("data"));
     std::fs::copy(config.storage.data_device.as_ref().unwrap(), dir.path().join("data")).unwrap();
-    (OnyxEngine::open(&copy).unwrap(), dir)
+    (copy, dir)
 }
 
 fn fill_blocks(engine: &OnyxEngine, volume: &str, blocks: u64, content: u8) {
@@ -875,6 +880,219 @@ fn a_snapshot_has_every_write_that_returned() {
             assert_eq!(stale, 0, "round {round} write {i}");
         }
     }
+}
+
+/// Write one block the way the block device does.
+fn device_write(engine: &OnyxEngine, vol: &str, lba: u64, byte: u8) {
+    let volumes = engine.list_volumes().unwrap();
+    let created_at = volumes.iter().find(|v| v.id.0 == vol).unwrap().created_at;
+    let zones = engine.zone_manager().unwrap();
+    zones.submit_write(vol, Lba(lba), 1, &[byte; 4096], created_at).unwrap();
+}
+
+/// The first byte of each of `lbas`.
+fn blocks(engine: &OnyxEngine, vol: &str, lbas: &[u64]) -> Vec<u8> {
+    let vol = engine.open_volume(vol).unwrap();
+    lbas.iter().map(|lba| vol.read(lba * 4096, 4096).unwrap()[0]).collect()
+}
+
+/// A snapshot waits for the write buffer, and writes go on meanwhile. None of those may be
+/// in it: the flusher does not keep their order, so some would be without earlier ones.
+#[test]
+fn a_snapshot_has_nothing_from_after_it_began() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("held", 64 * 4096, CompressionAlgo::None).unwrap();
+    let at = [0, 20, 40, 44, 45];
+    at.iter().for_each(|&lba| device_write(&engine, "held", lba, 1));
+    assert!(wait_for_flush(engine.buffer_pool().unwrap(), 10_000));
+
+    let stage = FlushFailStage::BeforeIoWrite;
+    install_test_failpoint("held", Lba(0), stage, None);
+    install_test_failpoint("held", Lba(20), stage, None);
+    device_write(&engine, "held", 0, 2);
+    let (crashed, _dir) = thread::scope(|scope| {
+        let snapshot = scope.spawn(|| engine.create_snapshot("held", "s").unwrap());
+        thread::sleep(Duration::from_millis(300));
+        device_write(&engine, "held", 20, 2);
+        device_write(&engine, "held", 40, 2);
+        device_write(&engine, "held", 0, 3);
+        assert_eq!(blocks(&engine, "held", &at), [3, 2, 2, 1, 1]);
+        engine.open_volume("held").unwrap().discard(40 * 4096, 8 * 4096).unwrap();
+        device_write(&engine, "held", 45, 3);
+        // Time to flush the last ones, if nothing keeps them.
+        thread::sleep(Duration::from_secs(1));
+        assert!(!snapshot.is_finished(), "a write from before is not flushed yet");
+        let crashed = files_after_a_crash(&config);
+        clear_test_failpoint("held", Lba(0), stage);
+        snapshot.join().unwrap();
+        crashed
+    });
+    clear_test_failpoint("held", Lba(20), stage);
+    engine.clone_snapshot("held", "s", "clone").unwrap();
+    assert_eq!(blocks(&engine, "clone", &at), [2, 1, 1, 1, 1]);
+    assert!(wait_for_flush(engine.buffer_pool().unwrap(), 10_000));
+    assert_eq!(blocks(&engine, "held", &[0, 20, 44, 45]), [3, 2, 0, 3]);
+
+    let crashed = OnyxEngine::open(&crashed).unwrap();
+    assert_eq!(blocks(&crashed, "held", &at), [3, 2, 2, 1, 3]);
+    assert!(crashed.list_snapshots(Some("held")).unwrap().is_empty());
+}
+
+/// Nothing of the volume may stay in the write buffer, also not what only the snapshot needed.
+#[test]
+fn a_volume_can_be_deleted_while_a_snapshot_of_it_waits() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("gone", 64 * 4096, CompressionAlgo::None).unwrap();
+    install_test_failpoint("gone", Lba(0), FlushFailStage::BeforeIoWrite, None);
+    device_write(&engine, "gone", 0, 1);
+    thread::scope(|scope| {
+        let snapshot = scope.spawn(|| engine.create_snapshot("gone", "s"));
+        thread::sleep(Duration::from_millis(300));
+        device_write(&engine, "gone", 0, 2);
+        device_write(&engine, "gone", 20, 2);
+        engine.delete_volume("gone").unwrap();
+        assert!(snapshot.join().unwrap().is_err());
+    });
+    assert!(wait_for_flush(engine.buffer_pool().unwrap(), 10_000));
+    clear_test_failpoint("gone", Lba(0), FlushFailStage::BeforeIoWrite);
+    engine.create_volume("gone", 64 * 4096, CompressionAlgo::None).unwrap();
+    assert_eq!(blocks(&engine, "gone", &[0, 20]), [0, 0]);
+}
+
+/// What came in for the old contents, like a discard that had to wait for the snapshot, must
+/// not get into the restored ones.
+#[test]
+fn a_restore_waits_for_a_snapshot_of_the_volume() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("v", 64 * 4096, CompressionAlgo::None).unwrap();
+    [0, 20].iter().for_each(|&lba| device_write(&engine, "v", lba, 1));
+    engine.create_snapshot("v", "old").unwrap();
+    install_test_failpoint("v", Lba(0), FlushFailStage::BeforeIoWrite, None);
+    device_write(&engine, "v", 0, 2);
+    thread::scope(|scope| {
+        let refused = std::time::Instant::now();
+        assert!(engine.create_snapshot("v", "old").is_err(), "the name is taken");
+        assert!(engine.create_snapshot("no such volume", "s").is_err());
+        assert!(refused.elapsed() < Duration::from_secs(1), "known before the wait");
+
+        let snapshot = scope.spawn(|| engine.create_snapshot("v", "new").unwrap());
+        thread::sleep(Duration::from_millis(200));
+        let zones = engine.zone_manager().unwrap();
+        zones.submit_discard("v", Lba(20), 1).unwrap();
+        let restore = scope.spawn(|| engine.restore_snapshot("v", "old").unwrap());
+        thread::sleep(Duration::from_millis(300));
+        assert!(!snapshot.is_finished() && !restore.is_finished());
+        clear_test_failpoint("v", Lba(0), FlushFailStage::BeforeIoWrite);
+        snapshot.join().unwrap();
+        restore.join().unwrap();
+    });
+    assert_eq!(blocks(&engine, "v", &[0, 20]), [1, 1]);
+    engine.clone_snapshot("v", "new", "clone").unwrap();
+    assert_eq!(blocks(&engine, "clone", &[0, 20]), [2, 1]);
+}
+
+/// Writers of any kind may wait for log space that is there only after the snapshot. None of
+/// them may keep it from being made.
+#[test]
+fn a_snapshot_is_made_although_the_log_is_full_of_later_writes() {
+    let (mut config, _md, _bf, _df) = make_config_with_buffer_shards(2);
+    config.engine.zone_size_blocks = 4;
+    config.dedup.enabled = false;
+    config.buffer.pace_log_space = false;
+    config.buffer.compress_log = false;
+    let engine = Arc::new(OnyxEngine::open(&config).unwrap());
+    engine.create_volume("full", 512 * 4096, CompressionAlgo::None).unwrap();
+    device_write(&engine, "full", 0, 1);
+    assert!(wait_for_flush(engine.buffer_pool().unwrap(), 10_000));
+    install_test_failpoint("full", Lba(0), FlushFailStage::BeforeIoWrite, None);
+    device_write(&engine, "full", 0, 2);
+
+    // Not scoped threads: with a deadlock they would keep the test from failing.
+    let (done, snapshot) = std::sync::mpsc::channel();
+    let maker = engine.clone();
+    thread::spawn(move || done.send(maker.create_snapshot("full", "s").map(|_| ())));
+    thread::sleep(Duration::from_millis(200));
+    let writers: Vec<_> = (0..4u64)
+        .map(|nr| {
+            let engine = engine.clone();
+            thread::spawn(move || {
+                let vol = engine.open_volume("full").unwrap();
+                // All in the other shard, twice what fits, and never whole blocks.
+                (0..32).for_each(|i| vol.write((8 * i + 4 + nr) * 4096 + 512, &[3; 1024]).unwrap());
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_secs(1));
+    assert!(writers.iter().all(|writer| !writer.is_finished()), "the log never got full");
+    assert!(snapshot.try_recv().is_err());
+    clear_test_failpoint("full", Lba(0), FlushFailStage::BeforeIoWrite);
+    let made = snapshot.recv_timeout(Duration::from_secs(20));
+    made.expect("the snapshot waits for a writer that waits for it").unwrap();
+    writers.into_iter().for_each(|writer| writer.join().unwrap());
+    engine.clone_snapshot("full", "s", "clone").unwrap();
+    assert_eq!(blocks(&engine, "clone", &[0, 4]), [2, 0]);
+}
+
+/// One writer goes over the blocks again and again. In a snapshot no block may be newer than
+/// the one written before it.
+#[test]
+fn snapshots_of_a_busy_volume_show_one_moment_each() {
+    const BLOCKS: u64 = 48;
+    const SNAPSHOTS: usize = 12;
+    let (mut config, _md, buffer, data) = make_config();
+    buffer.as_file().set_len(64 << 20).unwrap();
+    data.as_file().set_len(256 << 20).unwrap();
+    config.buffer.capacity_mb = 64;
+    config.buffer.shards = 4;
+    config.engine.zone_size_blocks = 4;
+    config.dedup.enabled = false;
+    // Or the data device gets full, and the flusher waits for that.
+    config.gc.reclaim_grace_secs = 0;
+    config.gc.scan_interval_ms = 50;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("busy", BLOCKS * 4096, CompressionAlgo::None).unwrap();
+    engine.create_volume("other", 64 << 20, CompressionAlgo::None).unwrap();
+    let all: Vec<u64> = (0..BLOCKS).collect();
+    all.iter().for_each(|&lba| device_write(&engine, "busy", lba, 1));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let running = || !done.load(std::sync::atomic::Ordering::Relaxed);
+    let last = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut round = 1u8;
+            while running() && round < 250 {
+                round += 1;
+                all.iter().for_each(|&lba| device_write(&engine, "busy", lba, round));
+            }
+            round
+        });
+        // Puts the flusher behind.
+        scope.spawn(|| {
+            let other = engine.open_volume("other").unwrap();
+            for i in (0..64).cycle().take_while(|_| running()) {
+                other.write(i << 20, &vec![i as u8; 1 << 20]).unwrap();
+            }
+        });
+        for i in 0..SNAPSHOTS {
+            engine.create_snapshot("busy", &format!("s{i}")).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap()
+    });
+    assert!(last > 2, "the writer never got through while snapshots were made");
+    for i in 0..SNAPSHOTS {
+        let clone = format!("c{i}");
+        engine.clone_snapshot("busy", &format!("s{i}"), &clone).unwrap();
+        let seen = blocks(&engine, &clone, &all);
+        let ordered = seen.windows(2).all(|pair| pair[0] >= pair[1]);
+        assert!(ordered && seen[0] - seen[seen.len() - 1] <= 1, "snapshot {i}: {seen:?}");
+    }
+    assert_eq!(blocks(&engine, "busy", &all), vec![last; BLOCKS as usize]);
 }
 
 /// Deleting takes as long as the volume is large: it must serve meanwhile, and a

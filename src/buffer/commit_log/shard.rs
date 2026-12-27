@@ -368,6 +368,7 @@ impl BufferShard {
         durable_seq: Arc<AtomicU64>,
         lv2_durability: Arc<Lv2DurabilityWaiter>,
         persistence_fence: Arc<OnceLock<String>>,
+        write_holds: Arc<WriteHolds>,
         ready_tx: Sender<u64>,
         shard_ready_tx: Sender<u64>,
     ) -> OnyxResult<(Self, u64)> {
@@ -480,11 +481,14 @@ impl BufferShard {
                     flushed_seqs: scan.flushed_seqs,
                     pending_seqs,
                     head_became_at: had_head.then(Instant::now),
+                    pacing: SpacePacing::new(Instant::now()),
                 }),
                 ring_space_cv: parking_lot::Condvar::new(),
                 backpressure_timeout,
                 lba_index,
                 latest_lba_seq,
+                write_holds,
+                before_hold: fast_dashmap(DASHMAP_SHARDS),
                 pending_lba_buckets,
                 pending_entries,
                 pending_count,
@@ -850,6 +854,44 @@ impl BufferShard {
         self.stage_window.wake_all();
     }
 
+    /// After any `reclaim_log_prefix`. `before`: `used_bytes` until then.
+    fn space_came_back(&self, ring: &mut RingState, before: u64) {
+        let released = before - ring.used_bytes;
+        if released > 0 {
+            let (free, capacity) = (ring.capacity_bytes - ring.used_bytes, ring.capacity_bytes);
+            ring.pacing.space_came_back(Instant::now(), released, free, capacity);
+            self.ring_space_cv.notify_all();
+        }
+    }
+
+    /// Wait until [`SpacePacing`] lets this write in, or until more space comes back.
+    pub(super) fn wait_for_turn(&self, slot_count: u32) {
+        /// The space may be gone after that anyway, and `reserve_append` waits for it.
+        const LONGEST_WAIT: Duration = Duration::from_secs(2);
+        if self.backpressure_timeout.is_zero() {
+            return;
+        }
+        let mut ring = self.ring.lock();
+        let (used, capacity) = (ring.used_bytes, ring.capacity_bytes);
+        let started = Instant::now();
+        let bytes = Self::slot_bytes(slot_count);
+        let Some(turn) = ring.pacing.turn_of(started, bytes, capacity - used, capacity) else {
+            return;
+        };
+        let turn = turn.min(started + LONGEST_WAIT);
+        let portions = ring.pacing.portions();
+        while ring.pacing.portions() == portions
+            && !self.ring_space_cv.wait_until(&mut ring, turn).timed_out()
+        {}
+        drop(ring);
+        if let Some(metrics) = self.metrics.get() {
+            let waited_us = started.elapsed().as_micros() as u64;
+            metrics.buffer_throttle_count.fetch_add(1, Ordering::Relaxed);
+            metrics.buffer_throttle_us_total.fetch_add(waited_us, Ordering::Relaxed);
+            metrics.buffer_throttle_us_max.fetch_max(waited_us, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn wait_for_ring_space(&self, slot_count: u32) {
         let mut ring = self.ring.lock();
         if Self::log_space_offset(&ring, slot_count).is_some() {
@@ -1101,16 +1143,23 @@ impl BufferShard {
                 .buffer_log_compressed_entries
                 .fetch_add(stored.is_some() as u64, Ordering::Relaxed);
         }
+        // A snapshot that is being made still needs what it replaces, see `holds`.
+        let hold = self.write_holds.written(&vid, start_lba.0, start_lba.0 + lba_count as u64);
+        let hold = hold.filter(|&from_seq| reservation.seq >= from_seq);
+        let needed_by_snapshot = |seq: u64| hold.is_some_and(|from_seq| seq < from_seq);
         let mut superseded_ranges = Vec::new();
         let mut replaced_indices = Vec::with_capacity(keys.len());
         for key in &keys {
             let previous = self.lba_index.get(key).map(|entry| entry.value().clone());
             if let Some(existing) = previous.as_ref() {
-                if existing.seq != reservation.seq {
+                if existing.seq != reservation.seq && !needed_by_snapshot(existing.seq) {
                     Self::add_seq_lba_range(&mut superseded_ranges, existing.seq, key.lba);
                 }
             }
             let previous_latest = self.latest_lba_seq.get(key).map(|entry| *entry.value());
+            if let Some(latest) = previous_latest.filter(|&(seq, _)| needed_by_snapshot(seq)) {
+                self.before_hold.insert(key.clone(), latest);
+            }
             replaced_indices.push((key.clone(), previous, previous_latest));
         }
         detail_lap!(buffer_append_supersede_scan_ns);
@@ -1541,13 +1590,15 @@ impl BufferShard {
         vol_created_at: u64,
     ) -> bool {
         let vid = self.intern_vol_id(vol_id);
-        self.latest_lba_seq
-            .get(&LbaKey { vol_id: vid, lba })
-            .map(|entry| {
-                let (latest_seq, latest_created_at) = *entry;
-                latest_seq == seq && latest_created_at == vol_created_at
-            })
-            .unwrap_or(false)
+        let key = LbaKey { vol_id: vid, lba };
+        let latest = self.latest_lba_seq.get(&key).map(|entry| *entry);
+        latest == Some((seq, vol_created_at)) || self.is_latest_before_hold(&key, seq)
+    }
+
+    /// Whether `seq` is what a snapshot that is being made has to find at this address,
+    /// although there is a later write. That one waits.
+    fn is_latest_before_hold(&self, key: &LbaKey, seq: u64) -> bool {
+        self.write_holds.any() && self.before_hold.get(key).is_some_and(|latest| latest.0 == seq)
     }
 
     /// Return `true` iff every LBA covered by this entry has a strictly later
@@ -1576,9 +1627,13 @@ impl BufferShard {
                 vol_id: vid.clone(),
                 lba: Lba(start_lba.0 + offset as u64),
             };
-            match self.latest_lba_seq.get(&key) {
-                Some(entry) => {
-                    let (latest_seq, latest_created_at) = *entry;
+            // First this, then `before_hold`: a write enters them the other way round.
+            let latest = self.latest_lba_seq.get(&key).map(|entry| *entry);
+            if self.is_latest_before_hold(&key, seq) {
+                return false;
+            }
+            match latest {
+                Some((latest_seq, latest_created_at)) => {
                     // Map says *this* entry is still the latest for this LBA
                     // (or the generation changed — leave it to writer).
                     if latest_seq == seq || latest_created_at != vol_created_at {
@@ -1883,9 +1938,7 @@ impl BufferShard {
             ring.pending_seqs.remove(&seq);
             let before = ring.used_bytes;
             Self::reclaim_log_prefix(&mut ring, durable_seq);
-            if ring.used_bytes < before {
-                self.ring_space_cv.notify_all();
-            }
+            self.space_came_back(&mut ring, before);
         }
         self.flush_progress.remove(&seq);
     }
@@ -1919,9 +1972,7 @@ impl BufferShard {
             ring.pending_seqs.remove(&seq);
             let before = ring.used_bytes;
             Self::reclaim_log_prefix(&mut ring, self.durable_seq.load(Ordering::Acquire));
-            if ring.used_bytes < before {
-                self.ring_space_cv.notify_all();
-            }
+            self.space_came_back(&mut ring, before);
         }
         self.flush_progress.remove(&seq);
         Ok(())
@@ -2114,9 +2165,7 @@ impl BufferShard {
         let before = ring.used_bytes;
         let entries_before = ring.log_order.len();
         Self::reclaim_log_prefix(&mut ring, cap);
-        if ring.used_bytes < before {
-            self.ring_space_cv.notify_all();
-        }
+        self.space_came_back(&mut ring, before);
         let released_entries = entries_before.saturating_sub(ring.log_order.len()) as u64;
         let released_bytes = before.saturating_sub(ring.used_bytes);
         // Other reclaim entry points use this as a since-last-observation
@@ -2144,9 +2193,7 @@ impl BufferShard {
         let mut ring = self.ring.lock();
         let before = ring.used_bytes;
         Self::reclaim_log_prefix(&mut ring, durable_seq);
-        if ring.used_bytes < before {
-            self.ring_space_cv.notify_all();
-        }
+        self.space_came_back(&mut ring, before);
         let advanced = ring.reclaim_ready;
         ring.reclaim_ready = 0;
         Ok(advanced)
@@ -2191,6 +2238,12 @@ impl BufferShard {
                     seqs.insert(entry.value().seq);
                 }
             }
+            // Pending ones that a held write has replaced in `lba_index`.
+            for entry in self.before_hold.iter() {
+                if &*entry.key().vol_id == vol_id {
+                    seqs.insert(entry.value().0);
+                }
+            }
             seqs.into_iter()
                 .filter_map(|seq| self.pending_entries.get(&seq).map(|p| (seq, p.clone())))
                 .collect()
@@ -2204,6 +2257,7 @@ impl BufferShard {
         // still only runs for entries actually in `pending_entries`.
         self.lba_index.retain(|key, _| &*key.vol_id != vol_id);
         self.latest_lba_seq.retain(|key, _| &*key.vol_id != vol_id);
+        self.before_hold.retain(|key, _| &*key.vol_id != vol_id);
 
         if to_purge.is_empty() {
             return Ok(Vec::new());

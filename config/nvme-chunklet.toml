@@ -104,9 +104,9 @@ lv2 = { raid = "raid10", set_size = 2, row_size = 2, num_rows = 32, strip_kib = 
 # index); running out stops all writes, so it is sized with room to spare.
 meta = { raid = "raid10", set_size = 2, row_size = 2, num_rows = 1024, strip_kib = 0 }
 # Printed by `chunklet-init --force`:
-lv3_ld_id = "5588e38e-6ff8-4a16-b27e-ea9a2ef77dbb"
-lv2_ld_id = "38febc8a-02f4-40c6-9e34-cf06f4ccceef"
-meta_ld_id = "d4424d3f-b00f-4660-83d1-8d4d8da20207"
+lv3_ld_id = "3750348e-2749-415c-baaa-7ecf2eda5d89"
+lv2_ld_id = "70b1bdaf-44d5-420f-bcda-1d4807153a53"
+meta_ld_id = "690dc9f0-8272-49fa-ae2c-fecada6b6d2e"
 # Stripe-lock key grouping for the LV2 LD ONLY: chunklet hashes `key >> shift`,
 # so 10 collapses 1024 contiguous 4 KiB keys (4 MiB) onto one lock bucket, and
 # a ~512-key mirror write stops holding ~512 of the 65536 buckets for the whole
@@ -375,6 +375,10 @@ prewait_ring_space_outside_order = false
 # about 3 us more per 16 KiB write. ⚠ Older versions cannot read such entries: stop
 # the engine cleanly before going back to one. Runtime: `log-compress on|off`.
 compress_log = true
+# Log space comes back in large portions (once per metadata checkpoint). When it gets
+# short, slow the writes down a little so that it lasts until the next portion, instead
+# of stopping all of them (code default). Runtime: `log-pacing on|off`.
+pace_log_space = true
 # device omitted: LV2 comes from the chunklet pool. capacity_mb is ignored in
 # the chunklet path (the ring sizes from the LD capacity).
 capacity_mb = 32768

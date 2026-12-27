@@ -418,6 +418,16 @@ impl MetaStore {
 
     // ── Snapshot lifecycle (see docs/onyx-phase2-snapshots.md) ──────────────
 
+    /// The volume, or why [`Self::create_snapshot`] would refuse. That comes late.
+    pub(crate) fn check_new_snapshot(
+        &self,
+        vol_id: &VolumeId,
+        snap_name: &str,
+    ) -> OnyxResult<VolumeConfig> {
+        let (_, volume) = self.backend.source_of_new_snapshot(vol_id, snap_name)?;
+        Ok(volume)
+    }
+
     /// Take a named point-in-time snapshot of `vol_id`. `created_at` is the
     /// engine generation stamp recorded for display. Rejects a duplicate
     /// `(volume, name)`.

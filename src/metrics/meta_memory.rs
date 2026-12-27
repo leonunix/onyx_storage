@@ -86,6 +86,8 @@ pub struct MetaMemorySnapshot {
     pub meta_capacity_pages: u64,
     pub dedup_index_ssts: u64,
     pub dedup_index_records: u64,
+    pub dedup_entries: u64,
+    pub dedup_slots: u64,
     pub dedup_l0_distinct_fps: u64,
     pub dedup_l0_approx_bytes: u64,
     pub dedup_l1_entries: u64,
@@ -108,12 +110,9 @@ pub struct MetaMemorySnapshot {
     pub page_pool_free_pages: u64,
     pub page_pool_peak_free_pages: u64,
     pub page_pool_max_free_pages: u64,
-    /// metadb L2P leaf unit dict (process-wide, cumulative): overwrites that
-    /// rewrote their dead unit in place vs full-page compactions. The arm's
-    /// self-proof for `metadb-leaf-reuse` (off: `in_place` stops moving).
-    pub leaf_unit_reuse_enabled: bool,
-    pub leaf_unit_in_place_reuses: u64,
-    pub leaf_unit_compactions: u64,
+    /// L2P sequence numbers that a leaf raised to its base (process-wide,
+    /// cumulative): its live ones were 2^32 or more apart.
+    pub leaf_seq_clamps: u64,
     pub commit_attempts: u64,
     pub commit_success: u64,
     pub commit_errors: u64,
@@ -615,11 +614,7 @@ mod tests {
             0,
             0,
             0,
-            onyx_metadb::dedup::TierSizes {
-                l0_distinct_fps: 0,
-                l0_approx_bytes: 0,
-                l1_entries: 0,
-            },
+            onyx_metadb::dedup::TierSizes::default(),
             onyx_metadb::PageCacheStats::default(),
             meta,
             onyx_metadb::PendingState::default(),
@@ -702,11 +697,7 @@ mod tests {
             0,
             0,
             0,
-            onyx_metadb::dedup::TierSizes {
-                l0_distinct_fps: 0,
-                l0_approx_bytes: 0,
-                l1_entries: 0,
-            },
+            onyx_metadb::dedup::TierSizes::default(),
             onyx_metadb::PageCacheStats::default(),
             meta,
             onyx_metadb::PendingState::default(),

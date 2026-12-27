@@ -27,6 +27,8 @@ use crate::metrics::{BufferShardSnapshot, EngineMetrics, ForegroundIoLease};
 use crate::panics::OnPanic;
 use crate::types::{FastHasher, Lba, BLOCK_SIZE};
 
+use self::holds::WriteHolds;
+use self::pacing::SpacePacing;
 use self::staging::{StageEnvelope, StagePermit, StageReorder, StageWindow};
 
 const COMMIT_LOG_MAGIC: u32 = 0x4F43_4C47; // "OCLG"
@@ -169,6 +171,8 @@ pub struct BufferRuntimeLimits {
     pub lv2_checkpoint_epoch_interval: usize,
     /// Compress entries on their way into the log (`buffer.compress_log`).
     pub compress_log: bool,
+    /// Spread the wait for log space over all writes (`buffer.pace_log_space`).
+    pub pace_log_space: bool,
     /// Pin lane-publish on for this pool (tests); otherwise it follows
     /// [`set_lv2_lane_publish_enabled`].
     pub lv2_lane_publish: bool,
@@ -364,6 +368,7 @@ impl BufferRuntimeLimits {
             },
             lv2_checkpoint_epoch_interval: defaults.lv2_checkpoint_epoch_interval,
             compress_log: defaults.compress_log,
+            pace_log_space: defaults.pace_log_space,
             lv2_lane_publish: defaults.lv2_lane_publish,
         }
     }
@@ -405,6 +410,11 @@ impl BufferRuntimeLimits {
         self
     }
 
+    pub fn with_pace_log_space(mut self, enabled: bool) -> Self {
+        self.pace_log_space = enabled;
+        self
+    }
+
     pub fn with_lane_publish(mut self, enabled: bool) -> Self {
         self.lv2_lane_publish = enabled;
         self
@@ -427,6 +437,7 @@ impl Default for BufferRuntimeLimits {
             lv2_sync_pipeline_depth: LV2_SYNC_PIPELINE_DEPTH,
             lv2_checkpoint_epoch_interval: 1,
             compress_log: false,
+            pace_log_space: false,
             lv2_lane_publish: false,
         }
     }
@@ -1461,6 +1472,7 @@ struct RingState {
     /// burnt in `DashMap::_get` from that path.
     pending_seqs: BTreeSet<u64>,
     head_became_at: Option<Instant>,
+    pacing: SpacePacing,
 }
 
 // ── Lifecycle: cancelled tracking only ──────────────────────────────
@@ -1533,6 +1545,9 @@ struct BufferShard {
     backpressure_timeout: Duration,
     lba_index: DashMap<LbaKey, Arc<PendingEntry>, FastHasher>,
     latest_lba_seq: DashMap<LbaKey, (u64, u64), FastHasher>,
+    write_holds: Arc<WriteHolds>,
+    /// The `latest_lba_seq` from before a hold, where there is a later one.
+    before_hold: DashMap<LbaKey, (u64, u64), FastHasher>,
     pending_lba_buckets: DashMap<PendingBucketKey, AtomicU32, FastHasher>,
     pending_entries: DashMap<u64, Arc<PendingEntry>, FastHasher>,
     pending_count: AtomicU64,
@@ -1650,6 +1665,7 @@ pub struct WriteBufferPool {
     /// concurrent appenders parallel while preventing a checkpoint from
     /// mistaking an allocated-but-not-yet-visible seq for an applied gap.
     frontier_gate: parking_lot::RwLock<()>,
+    write_holds: Arc<WriteHolds>,
     append_order_stripes: Box<[AppendOrderStripe]>,
     routing_zone_size_blocks: u64,
     ready_rx: Receiver<u64>,
@@ -1670,6 +1686,8 @@ pub struct WriteBufferPool {
     lane_publish: Arc<AtomicBool>,
     /// See [`BufferRuntimeLimits::compress_log`].
     compress_log: AtomicBool,
+    /// See [`BufferRuntimeLimits::pace_log_space`].
+    pace_log_space: AtomicBool,
     /// Resolved hyperbolic throttle curve (`None` = disabled). Set once at
     /// pool open; each shard has an independent absolute-wakeup queue.
     throttle: Option<ThrottleSettings>,
@@ -2045,6 +2063,9 @@ struct StagedEntry {
     staged_at: Instant,
 }
 
+mod holds;
+pub(crate) use holds::WriteHold;
+mod pacing;
 mod pool;
 mod shard;
 mod staging;

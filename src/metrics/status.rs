@@ -522,6 +522,8 @@ pub struct EngineStatusSnapshot {
 
 /// `META_HEADROOM_LOW` threshold: unallocated + free share of the meta device.
 const META_HEADROOM_LOW_PCT: f64 = 10.0;
+/// `DEDUP_INDEX_FULL` threshold: where promotes stop (`Db::dedup_index_has_room`).
+const DEDUP_MAX_FILL_PCT: u64 = onyx_metadb::dedup::MAX_FILL_PCT;
 
 impl EngineStatusSnapshot {
     pub fn render_text(&self) -> String {
@@ -803,9 +805,20 @@ impl EngineStatusSnapshot {
             );
             let _ = writeln!(
                 out,
-                "metadb_dedup_cuckoo: l0_distinct_fps={} l0_approx_bytes={} l1_entries={}",
+                "metadb_dedup_cuckoo: entries={} slots={} l0_distinct_fps={} l0_approx_bytes={} \
+                 l1_entries={}",
+                metadb.dedup_entries,
+                metadb.dedup_slots,
                 metadb.dedup_l0_distinct_fps, metadb.dedup_l0_approx_bytes, metadb.dedup_l1_entries
             );
+            if metadb.dedup_entries * 100 >= metadb.dedup_slots.max(1) * DEDUP_MAX_FILL_PCT {
+                let _ = writeln!(
+                    out,
+                    "DEDUP_INDEX_FULL: {} of {} slots are used, so it takes no new entries and \
+                     new duplicates are stored in full (dedup.cuckoo_auto_resize lets it grow)",
+                    metadb.dedup_entries, metadb.dedup_slots
+                );
+            }
             if self.dedup_resize_growing {
                 let _ = writeln!(
                     out,
@@ -845,10 +858,8 @@ impl EngineStatusSnapshot {
             );
             let _ = writeln!(
                 out,
-                "metadb_leaf_units: reuse={} in_place={} compactions={}",
-                u8::from(metadb.leaf_unit_reuse_enabled),
-                metadb.leaf_unit_in_place_reuses,
-                metadb.leaf_unit_compactions
+                "metadb_leaves: seq_clamps={}",
+                metadb.leaf_seq_clamps
             );
             let _ = writeln!(
                 out,
@@ -2579,6 +2590,25 @@ mod tests {
         assert!(status.render_text().contains(
             "chunklet_io_execution: enabled=true foreground_workers=8 background_workers=12 foreground_cpus=[0, 2, 4, 6] background_cpus=[1, 3, 5, 7] cpu_sets_disjoint=true"
         ));
+    }
+
+    #[test]
+    fn a_full_dedup_index_is_reported() {
+        let text = |dedup_entries, dedup_slots| {
+            EngineStatusSnapshot {
+                metadb_memory: Some(MetaMemorySnapshot {
+                    dedup_entries,
+                    dedup_slots,
+                    ..MetaMemorySnapshot::default()
+                }),
+                ..EngineStatusSnapshot::default()
+            }
+            .render_text()
+        };
+        assert!(text(849, 1_000).contains("metadb_dedup_cuckoo: entries=849 slots=1000 "));
+        assert!(!text(849, 1_000).contains("DEDUP_INDEX_FULL"));
+        assert!(text(850, 1_000).contains("DEDUP_INDEX_FULL: 850 of 1000 slots"));
+        assert!(!text(0, 0).contains("DEDUP_INDEX_FULL"), "not sampled");
     }
 
     #[test]

@@ -43,10 +43,6 @@ WATCH_BY_KNOB = {
     # the judge is the regime table (free%, strp%, pc/unit, reclaim ≥ retire),
     # then MiB/s and latency. ⛔ A regime change: segments must be long.
     "reclaim-parallel": "gc-reclaim-",
-    # Self-proof is the knob reply (in_place/s moves only under ON,
-    # compactions/s collapses under ON); the watched class does the leaf writes.
-    # Judge: engine CPU/GiB, then write latency, then MiB/s.
-    "metadb-leaf-reuse": "metadb-ckpt",
     # Self-proof is the knob reply (direct_dma/s moves only under ON). Judge:
     # mean read latency, then io-worker memmove in a perf bracket.
     "read-direct": "ublk-io-worker-",
@@ -90,7 +86,7 @@ WATCH_BY_KNOB = {
 # by a thread class's sched_yield rate.
 REPLY_PROOF_KNOBS = {"raw-split", "durable-self-arm", "lv3-unlocked-reads",
                      "lane-affine-regions", "lv3-exact-locks", "reclaim-parallel",
-                     "metadb-leaf-reuse", "read-direct", "io-worker-jsq",
+                     "read-direct", "io-worker-jsq",
                      "block-write-lock", "block-write-lock-shared", "metadb-read-batch",
                      "hazard-batch", "read-recheck-gen", "read-scratch", "chunklet-scratch", "payload-pool", "bg-nice",
                      "fg-rt", "fg-slice", "io-write-pool",

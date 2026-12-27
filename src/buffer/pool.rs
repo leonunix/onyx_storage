@@ -4,3 +4,4 @@ pub use crate::buffer::commit_log::{
     set_lv2_lane_publish_enabled, AppendPayload, BufferAppendTicket, BufferRuntimeLimits,
     Lv2LanePublishStats, PendingEntry, RecoveredMeta, ThrottleSettings, WriteBufferPool,
 };
+pub(crate) use crate::buffer::commit_log::WriteHold;

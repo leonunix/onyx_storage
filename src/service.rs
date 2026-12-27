@@ -21,6 +21,8 @@ use crate::error::{OnyxError, OnyxResult};
 #[cfg(target_os = "linux")]
 use crate::frontend::ublk::OnyxUblkTarget;
 use crate::types::{CompressionAlgo, VolumeConfig};
+#[cfg(target_os = "linux")]
+use crate::volume::OnyxVolume;
 
 /// How often the control socket's listener checks its stop flag between
 /// connections (the main loop's own cadence).
@@ -139,15 +141,16 @@ impl ServiceController {
             match opt.as_ref() {
                 Some(eng) if eng.is_full_mode() => {
                     let volumes = self.resolve_volumes(volume_names)?;
-                    if !volumes.is_empty() {
-                        for vol in &volumes {
+                    let _served = volumes
+                        .iter()
+                        .map(|vol| {
                             tracing::info!(volume = %vol.id.0, "opening volume");
-                            eng.open_volume(&vol.id.0)?;
-                        }
-                        #[cfg(target_os = "linux")]
-                        {
-                            device_handles = self.start_ublk_devices(&volumes)?;
-                        }
+                            eng.open_volume(&vol.id.0)
+                        })
+                        .collect::<OnyxResult<Vec<_>>>()?;
+                    #[cfg(target_os = "linux")]
+                    {
+                        device_handles = self.start_ublk_devices(&volumes, _served)?;
                     }
                 }
                 Some(_) => {
@@ -347,10 +350,13 @@ impl ServiceController {
         let engine = opt.as_ref().unwrap();
         let volumes = engine.list_volumes()?;
 
-        for vol in &volumes {
-            tracing::info!(volume = %vol.id.0, "opening volume after activation");
-            engine.open_volume(&vol.id.0)?;
-        }
+        let _served = volumes
+            .iter()
+            .map(|vol| {
+                tracing::info!(volume = %vol.id.0, "opening volume after activation");
+                engine.open_volume(&vol.id.0)
+            })
+            .collect::<OnyxResult<Vec<_>>>()?;
 
         #[cfg(target_os = "linux")]
         if !volumes.is_empty() {
@@ -359,7 +365,7 @@ impl ServiceController {
                 .ok_or_else(|| OnyxError::Config("no zone manager after activation".into()))?
                 .clone();
 
-            for vol in &volumes {
+            for (vol, served) in volumes.iter().zip(_served) {
                 let target = OnyxUblkTarget::new(&new_config.ublk, zm.clone(), vol)?;
                 let dev_ids = self.dev_ids.clone();
                 let vol_name = vol.id.0.clone();
@@ -367,6 +373,7 @@ impl ServiceController {
                 thread::Builder::new()
                     .name(format!("ublk-{}", vol_name))
                     .spawn(move || {
+                        let _in_use = served;
                         affinity::bind_current(ThreadRole::Ublk, 0);
                         let (tx, rx) = std::sync::mpsc::channel();
                         let dev_ids_inner = dev_ids.clone();
@@ -538,10 +545,13 @@ impl ServiceController {
         }
     }
 
+    /// `served`: the open volumes. Each stays open as long as its device runs, which keeps
+    /// [`OnyxEngine::restore_snapshot`] off it.
     #[cfg(target_os = "linux")]
     fn start_ublk_devices(
         &self,
         volumes: &[VolumeConfig],
+        served: Vec<OnyxVolume>,
     ) -> OnyxResult<Vec<JoinHandle<OnyxResult<()>>>> {
         let guard = self.engine.load();
         let opt: &Option<OnyxEngine> = &guard;
@@ -556,7 +566,7 @@ impl ServiceController {
 
         let mut handles = Vec::with_capacity(volumes.len());
 
-        for vol in volumes {
+        for (vol, served) in volumes.iter().zip(served) {
             let target = OnyxUblkTarget::new(&config.ublk, zm.clone(), vol)?;
             let dev_ids = self.dev_ids.clone();
             let vol_name = vol.id.0.clone();
@@ -564,6 +574,7 @@ impl ServiceController {
             let handle = thread::Builder::new()
                 .name(format!("ublk-{}", vol_name))
                 .spawn(move || {
+                    let _in_use = served;
                     affinity::bind_current(ThreadRole::Ublk, 0);
                     let (tx, rx) = std::sync::mpsc::channel();
                     let dev_ids_inner = dev_ids.clone();
@@ -983,6 +994,30 @@ impl ServiceController {
                         (_, Some(true)) => "on\nok\n".to_string(),
                         (_, Some(false)) => "off\nok\n".to_string(),
                         (_, None) => "error: log-compress needs a started engine\n".to_string(),
+                    };
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                }
+                // The wait for log space spread over all writes.
+                "log-pacing" => {
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let want = match parts.get(1).copied() {
+                        None => Ok(None),
+                        Some("on" | "true" | "1") => Ok(Some(true)),
+                        Some("off" | "false" | "0") => Ok(Some(false)),
+                        Some(_) => Err("usage: log-pacing [on|off]"),
+                    };
+                    if let (Some(engine), Ok(Some(want))) = (opt.as_ref(), want) {
+                        engine.set_pace_log_space(want);
+                        tracing::info!(enabled = want, "pacing of writes into a nearly full log");
+                    }
+                    let state = opt.as_ref().and_then(OnyxEngine::pace_log_space);
+                    let msg = match (want, state) {
+                        (Err(usage), _) => format!("error: {usage}\n"),
+                        (_, Some(true)) => "on\nok\n".to_string(),
+                        (_, Some(false)) => "off\nok\n".to_string(),
+                        (_, None) => "error: log-pacing needs a started engine\n".to_string(),
                     };
                     let _ = stream.write_all(msg.as_bytes());
                     let _ = stream.flush();
@@ -1785,44 +1820,6 @@ impl ServiceController {
                 // broadcasting a TLB-shootdown IPI to every CPU sharing the mm.
                 // `off` restores the scoped threads, which is the baseline arm
                 // for that measurement.
-                // metadb L2P leaf writes: an overwrite whose old unit dies with
-                // it rewrites that unit-dict entry in place instead of
-                // compacting the whole page. `off` restores compact-on-every-
-                // full-dict-overwrite — the baseline arm. Self-proof is the
-                // `in_place` counter in the reply (moves only under `on`).
-                "metadb-leaf-reuse" => {
-                    if let Some(arg) = parts.get(1) {
-                        match *arg {
-                            "on" | "true" | "1" => onyx_metadb::set_leaf_unit_reuse_enabled(true),
-                            "off" | "false" | "0" => {
-                                onyx_metadb::set_leaf_unit_reuse_enabled(false)
-                            }
-                            _ => {
-                                let _ = stream
-                                    .write_all(b"error: usage: metadb-leaf-reuse [on|off]\n");
-                                let _ = stream.flush();
-                                continue;
-                            }
-                        }
-                        tracing::info!(
-                            enabled = onyx_metadb::leaf_unit_reuse_enabled(),
-                            "metadb leaf unit reuse switched"
-                        );
-                    }
-                    let s = onyx_metadb::leaf_unit_stats();
-                    // `seq_clamps`: live L2P seqs raised to a saturated leaf
-                    // base (a leaf's live seqs spanning >= 2^32; metadb
-                    // `leaf_compact::saturating_seq_base`).
-                    let msg = format!(
-                        "in_place={} compactions={} seq_clamps={}\n{}\nok\n",
-                        s.in_place_reuses,
-                        s.compactions,
-                        s.seq_clamps,
-                        if s.reuse_enabled { "on" } else { "off" }
-                    );
-                    let _ = stream.write_all(msg.as_bytes());
-                    let _ = stream.flush();
-                }
                 // A host read pins its LV3 blocks with ONE hazard guard
                 // (`pin_batch`) instead of one per mapped LBA. `off` restores
                 // the per-LBA `pin_many` guards — the baseline arm. Self-proof
@@ -2136,45 +2133,6 @@ impl ServiceController {
                     let msg = format!(
                         "{stats}{}\nok\n",
                         if onyx_metadb::rc_async_enabled() {
-                            "on"
-                        } else {
-                            "off"
-                        }
-                    );
-                    let _ = stream.write_all(msg.as_bytes());
-                    let _ = stream.flush();
-                }
-                // A refcount condense builds its pages before taking the shard's
-                // fold lock; only the publish + clears hold it, so commits' RC
-                // stages on that shard stop parking behind a whole-table rewrite
-                // (~2 s per shard every 8th checkpoint). Default off. Self-proof
-                // is `runs=` (moves only under `on`, once per condensed shard).
-                "metadb-condense-outside" => {
-                    if let Some(arg) = parts.get(1) {
-                        match *arg {
-                            "on" | "true" | "1" => {
-                                onyx_metadb::set_condense_build_outside_fold_enabled(true)
-                            }
-                            "off" | "false" | "0" => {
-                                onyx_metadb::set_condense_build_outside_fold_enabled(false)
-                            }
-                            _ => {
-                                let _ = stream.write_all(
-                                    b"error: usage: metadb-condense-outside [on|off]\n",
-                                );
-                                let _ = stream.flush();
-                                continue;
-                            }
-                        }
-                        tracing::info!(
-                            enabled = onyx_metadb::condense_build_outside_fold_enabled(),
-                            "metadb condense build outside the fold lock switched"
-                        );
-                    }
-                    let msg = format!(
-                        "runs={}\n{}\nok\n",
-                        onyx_metadb::condense_builds_outside_fold(),
-                        if onyx_metadb::condense_build_outside_fold_enabled() {
                             "on"
                         } else {
                             "off"

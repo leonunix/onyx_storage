@@ -523,6 +523,10 @@ impl WriteBufferPool {
                     vol_created_at,
                     self.compress_log(),
                 )?;
+        // Not under the stripe locks either, for the same reason as below.
+        if relocation_source.is_none() && self.pace_log_space() {
+            shard.shard.wait_for_turn(prepared.slot_count);
+        }
         // Ring backpressure is not an ordering constraint: `reserve_append`
         // below allocates the seq under the stripe locks, which is what keeps
         // same-LBA appends ordered, and space availability has nothing to do
@@ -1049,6 +1053,16 @@ impl WriteBufferPool {
         self.compress_log.store(enabled, Ordering::Relaxed);
     }
 
+    /// Whether writes into a nearly full log are let in at the speed at which space
+    /// comes back, see [`super::pacing`].
+    pub fn pace_log_space(&self) -> bool {
+        self.pace_log_space.load(Ordering::Relaxed)
+    }
+
+    pub fn set_pace_log_space(&self, enabled: bool) {
+        self.pace_log_space.store(enabled, Ordering::Relaxed);
+    }
+
     /// Pin lane-publish on / off for this pool on a running loop (tests; the
     /// process switch still applies on top).
     #[cfg(test)]
@@ -1228,6 +1242,7 @@ impl WriteBufferPool {
     }
 
     pub fn purge_volume(&self, vol_id: &str) -> OnyxResult<u64> {
+        self.write_holds.forget_discards(vol_id);
         let mut total = 0u64;
         for shard in self.shards.iter() {
             let purged = shard.shard.purge_volume(vol_id)?;

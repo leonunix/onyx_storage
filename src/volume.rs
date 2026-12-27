@@ -32,8 +32,6 @@ pub struct OnyxVolume {
     alive: VolumeAliveFlag,
     /// Cached per-volume lifecycle lock — avoids global Mutex<HashMap> lookup on every IO.
     vol_lock: Arc<RwLock<()>>,
-    /// See [`VolumeLifecycleManager::write_gate`](crate::lifecycle::VolumeLifecycleManager::write_gate).
-    write_gate: Arc<RwLock<()>>,
     metrics: Arc<EngineMetrics>,
     vol_metrics: Arc<VolumeMetrics>,
 }
@@ -211,7 +209,6 @@ impl OnyxVolume {
         zone_manager: Arc<ZoneManager>,
         alive: VolumeAliveFlag,
         vol_lock: Arc<RwLock<()>>,
-        write_gate: Arc<RwLock<()>>,
         metrics: Arc<EngineMetrics>,
     ) -> Self {
         let vol_metrics = metrics.get_volume_metrics(&vol_id);
@@ -223,7 +220,6 @@ impl OnyxVolume {
             zone_manager,
             alive,
             vol_lock,
-            write_gate,
             metrics,
             vol_metrics,
         }
@@ -318,9 +314,9 @@ impl OnyxVolume {
             return Ok(());
         }
 
-        let _entering = self.write_gate.read().unwrap();
-        let _guard = self.vol_lock.read().unwrap();
-        let result = self.write_locked(offset_bytes, data);
+        // Not under the volume's lock: this may wait for log space, which comes only after
+        // the flusher, or a snapshot, has had that lock.
+        let result = self.write_partial(offset_bytes, data);
         crate::diagnostic_metrics! {
             if result.is_ok() {
                 self.metrics.volume_write_total_ns
@@ -368,7 +364,6 @@ impl OnyxVolume {
             )));
         }
 
-        let _entering = self.write_gate.read().unwrap();
         self.check_alive()?;
         let zone_started = VolumeMetricInstant::now();
         let tickets = self.zone_manager.submit_write_deferred(
@@ -419,7 +414,7 @@ impl OnyxVolume {
         result
     }
 
-    fn write_locked(&self, offset_bytes: u64, data: &[u8]) -> OnyxResult<()> {
+    fn write_partial(&self, offset_bytes: u64, data: &[u8]) -> OnyxResult<()> {
         self.check_alive()?;
         if data.is_empty() {
             return Ok(());
