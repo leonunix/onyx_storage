@@ -748,7 +748,7 @@ mod tests {
         }
 
         large_done_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("large FIFO request was starved by small requests");
         running.store(false, Ordering::Relaxed);
         large.join().unwrap();

@@ -825,21 +825,21 @@ fn commit_aggregator_adapts_after_sustained_underfill() {
         .send(aggregator_job_enqueued_at(
             0,
             3_000,
-            now - Duration::from_millis(100),
+            now - Duration::from_secs(100),
         ))
         .unwrap();
     raw_tx
         .send(aggregator_job_enqueued_at(
             3_000,
             3_000,
-            now - Duration::from_millis(90),
+            now - Duration::from_secs(90),
         ))
         .unwrap();
     raw_tx
         .send(aggregator_job_enqueued_at(
             6_000,
             2_048,
-            now - Duration::from_millis(40),
+            now - Duration::from_secs(40),
         ))
         .unwrap();
     drop(raw_tx);
@@ -855,7 +855,8 @@ fn commit_aggregator_adapts_after_sustained_underfill() {
             true,
             8_192,
             16_384,
-            Duration::from_millis(75),
+            // Seconds, so that a busy machine does not make the third one as late.
+            Duration::from_secs(75),
             0,
         )
     });
@@ -972,7 +973,7 @@ fn commit_aggregator_3162_lba_crossing_is_capacity_not_target() {
             true,
             8_192,
             16_384,
-            Duration::from_millis(75),
+            Duration::from_secs(75),
             0,
         )
     });
