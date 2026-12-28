@@ -87,7 +87,6 @@ lv2_checkpoint_epoch_interval = 8
 shards = 16
 lv2_write_lanes = 0
 max_memory_mb = 16384
-volatile_memory_mb = 49152
 staging_queue_entries = 1048576
 sync_batch_max_entries = 131072
 sync_batch_max_bytes_mb = 1024

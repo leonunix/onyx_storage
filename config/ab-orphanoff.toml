@@ -36,7 +36,6 @@ flush_watermark_pct = 80
 group_commit_wait_us = 100
 shards = 16
 max_memory_mb = 32768
-volatile_memory_mb = 49152
 staging_queue_entries = 1048576
 sync_batch_max_entries = 131072
 sync_batch_max_bytes_mb = 1024

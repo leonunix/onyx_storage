@@ -2198,12 +2198,6 @@ pub struct BufferConfig {
     /// Default 0 = auto (50% of system memory, capped at 8 GiB).
     #[serde(default)]
     pub max_memory_mb: usize,
-    /// Legacy: pre-sync (volatile) payload budget. Ignored — append now
-    /// blocks until the seq is fdatasync'd on LV2, so there is no
-    /// pre-sync window to budget. Retained as a `#[serde(default)]` field
-    /// for backward compatibility with existing TOML configs.
-    #[serde(default)]
-    pub volatile_memory_mb: usize,
     /// Per-shard staging queue length between appenders and sync thread.
     /// 0 = engine default.
     #[serde(default)]
@@ -2333,7 +2327,6 @@ impl Default for BufferConfig {
             group_commit_wait_us: default_group_commit_wait_us(),
             shards: default_buffer_shards(),
             max_memory_mb: 0,
-            volatile_memory_mb: 0,
             staging_queue_entries: 0,
             stage_reorder_enabled: default_stage_reorder_enabled(),
             sync_batch_max_entries: 0,
