@@ -110,9 +110,32 @@ If you cloned the repository fresh, initialize the submodule first:
 git submodule update --init --recursive
 ```
 
+### Make a pool
+
+The [dashboard](dashboard/README.md) does this and the start of the engine on its deployment page. By hand:
+
+```bash
+# Which disks a pool can be made of
+onyx-storage disks
+
+# What a pool of them would be like. Nothing is written
+onyx-storage -c /etc/onyx/onyx.toml chunklet-init --plan --auto --device /dev/nvme0n1 --device /dev/nvme1n1 ...
+
+# Make it, which WIPES the disks, and write the configuration file with recommended settings
+onyx-storage -c /etc/onyx/onyx.toml chunklet-init --auto --force --save --device /dev/nvme0n1 --device /dev/nvme1n1 ...
+```
+
 ### Configure
 
-Edit `config/default.toml` (a fully tuned NVMe profile is in `config/nvme-detailed.toml`):
+Edit `config/default.toml` (a fully tuned NVMe profile is in `config/nvme-chunklet.toml`), or change single settings
+from a program. The comments stay, and values that the engine would not start with are refused:
+
+```bash
+onyx-storage -c config/default.toml config-get     # all settings, also those the file does not have
+echo '{"gc": {"scan_interval_ms": 5000}}' | onyx-storage -c config/default.toml config-set
+```
+
+The most important ones:
 
 ```toml
 [meta]
@@ -199,8 +222,9 @@ onyx-storage -c config/default.toml stop
 
 The dashboard subproject lives under [dashboard/README.md](dashboard/README.md) and covers:
 
+- making the chunklet pool, starting and stopping the engine as a system service
+- volumes, snapshots and clones, disks and their recovery, settings
 - device / dm / LVM topology discovery
-- Onyx volume lifecycle management
 - engine status and metrics views
 - RBAC, login, and audit log foundations
 

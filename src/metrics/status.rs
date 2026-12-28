@@ -525,7 +525,25 @@ const META_HEADROOM_LOW_PCT: f64 = 10.0;
 /// `DEDUP_INDEX_FULL` threshold: where promotes stop (`Db::dedup_index_has_room`).
 const DEDUP_MAX_FILL_PCT: u64 = onyx_metadb::dedup::MAX_FILL_PCT;
 
+/// Something that somebody has to look at, by the name it has in the status text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Alert {
+    pub code: String,
+    pub message: String,
+}
+
 impl EngineStatusSnapshot {
+    /// The lines of [`Self::render_text`] that start with a name in capitals.
+    pub fn alerts(&self) -> Vec<Alert> {
+        let text = self.render_text();
+        let alert = |line: &str| {
+            let (code, message) = line.split_once(": ")?;
+            let is_alert = code.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            is_alert.then(|| Alert { code: code.into(), message: message.into() })
+        };
+        text.lines().filter_map(alert).collect()
+    }
+
     pub fn render_text(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "mode: {}", self.mode);
@@ -2638,5 +2656,22 @@ mod tests {
             ..EngineStatusSnapshot::default()
         };
         assert!(!file.render_text().contains("META_HEADROOM_LOW"));
+    }
+
+    #[test]
+    fn alerts_are_the_capital_lines_of_the_text() {
+        assert_eq!(EngineStatusSnapshot::default().alerts(), []);
+        let status = EngineStatusSnapshot {
+            meta_fenced: Some("no space: at all".into()),
+            buffer_shards: vec![BufferShardSnapshot {
+                lost_entries: 2,
+                ..Default::default()
+            }],
+            ..EngineStatusSnapshot::default()
+        };
+        let alerts = status.alerts();
+        let codes: Vec<&str> = alerts.iter().map(|alert| &*alert.code).collect();
+        assert_eq!(codes, ["META_FENCED", "LV2_WRITES_LOST"]);
+        assert_eq!(alerts[0].message, "no space: at all (restart required)");
     }
 }

@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Hard cap on the per-tx batch size used by `put_dedup_entries` when
 /// chunking a large input through metadb. Not user-tunable; the metadb
@@ -7,7 +7,7 @@ use serde::Deserialize;
 pub const DEDUP_PUT_BATCH_HARD_MAX_ENTRIES: usize = 8192;
 
 /// Dedup configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DedupConfig {
     /// Whether dedup is enabled (default true).
     #[serde(default = "default_enabled")]

@@ -75,7 +75,7 @@ snapshot-create <volume> <snap>            -> ok <snapshot_id>\n
 snapshot-delete <volume> <snap>            -> ok <freed_blocks>\n
 snapshot-list [volume]                     -> "<snap> <id> <created_at> <size_bytes>\n"… ok\n
 snapshot-clone <volume> <snap> <new_vol>   -> ok <new_vol>\n
-snapshot-restore <volume> <snap>           -> ok\n   (in-place; volume must be stopped)
+snapshot-restore <volume> <snap>           -> <new device>\nok\n   (in-place; volume must not be mounted)
 ```
 
 JSON commands (dashboard):

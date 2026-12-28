@@ -28,6 +28,8 @@ bincode = "1.3"
 
 # configuration
 toml = "0.8"
+# to change settings in a file without losing its comments
+toml_edit = "0.22"
 
 # async runtime (for ublk io_uring)
 smol = "2"

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use onyx_chunklet::pool::RecoveryPriority;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::buffer::flush::{DEFAULT_PACKED_META_BATCH_LBA_LIMIT, TARGET_OPS_PER_COMMIT};
 use crate::dedup::config::DedupConfig;
@@ -12,7 +12,7 @@ use crate::types::{BLOCK_SIZE, CompressionAlgo};
 /// What a mapping has room for ([`crate::meta::schema::BlockmapValue`]).
 const MAX_UNIT_LBAS: usize = u8::MAX as usize;
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct OnyxConfig {
     #[serde(default)]
     pub meta: MetaConfig,
@@ -66,7 +66,7 @@ pub struct OnyxConfig {
 /// carrying the 9.65× `compute` inflation get no reserved CPU at all.
 ///
 /// This section is where a role's CPUs stop being an accident of its spawn site.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CoresConfig {
     /// Physical cores (both HT siblings) carved out of the confine engine set
     /// for the LV3 batch executors ([`crate::affinity::ThreadRole::Lv3Batch`])
@@ -261,7 +261,7 @@ impl Default for CoresConfig {
 /// flush writer spent **21.1 ms of every 59.66 ms `io` leg** on per-buffer
 /// allocation plus a redundant `fill(0)`. The slab arena replaces that with a
 /// pre-faulted, grow-only, size-classed slot pool.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MemConfig {
     /// Serve LV3 writer buffers from a per-lane slab arena. `false` restores the
     /// previous heap + thread-local-pool path — that is the A/B baseline arm, and
@@ -301,7 +301,7 @@ impl Default for MemConfig {
 }
 
 /// NUMA awareness mode (docs/numa-aware-design.md §3.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NumaMode {
     /// Legacy behaviour: `[threading]` governs affinity, memory placement is
@@ -320,7 +320,7 @@ pub enum NumaMode {
 }
 
 /// Tier B (capacity cache) placement policy under `mode = "confine"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColdCachePolicy {
     /// Budget-driven: keep Tier B on the home node when the memory plan
@@ -331,7 +331,7 @@ pub enum ColdCachePolicy {
     Interleave,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NumaConfig {
     #[serde(default)]
     pub mode: NumaMode,
@@ -459,13 +459,22 @@ impl OnyxConfig {
                  per compression unit; metadb has room for {MAX_UNIT_LBAS}"
             )));
         }
+        // Above 1, nothing would be collected when space gets short.
+        for (name, ratio) in [
+            ("dead_ratio_threshold", self.gc.dead_ratio_threshold),
+            ("compactor_resident_threshold", self.gc.compactor_resident_threshold),
+        ] {
+            if !(0.0..=1.0).contains(&ratio) {
+                return Err(OnyxError::Config(format!("gc.{name} is {ratio}, not from 0 to 1")));
+            }
+        }
         self.chunklet.validate_write_scheduler()
     }
 }
 
 /// Buffer-as-sole-journal Phase B / C selector. See
 /// `MetaConfig::journal_mode` for the full contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MetadbJournalMode {
     /// Legacy: WAL is the authoritative metadata journal. Default.
@@ -485,7 +494,7 @@ pub enum MetadbJournalMode {
 // so old configuration files continue to parse.
 
 /// Which physical store backs metadb.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MetaBackendKind {
     /// Host-filesystem directory at `meta.path` (default; the `pages.onyx_meta`
@@ -498,7 +507,7 @@ pub enum MetaBackendKind {
     Chunklet,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MetaConfig {
     /// Path to metadata directory (on LV1 / XFS). Holds blockmap, refcount,
     /// dedup index, volume metadata. None = bare mode (no metadata store).
@@ -1279,7 +1288,7 @@ fn default_rc_authoritative_reclaim() -> bool {
     false
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IoBackend {
     /// Classic pread/pwrite + fsync via libc.
@@ -1295,7 +1304,7 @@ impl Default for IoBackend {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StorageConfig {
     /// Path to data device (LV3). None = standby mode (no IO).
     #[serde(default)]
@@ -1615,7 +1624,7 @@ fn default_uring_writev_coalesce() -> bool {
 /// chunklet RAID backend wiring (roadmap ③ RAID-aware / Phase 8 integration).
 /// When `enabled`, LV3 (and later LV2 / metadb) sit on chunklet `LogicalDisk`s
 /// carved from one Pool over `devices`, replacing the single-device paths.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChunkletConfig {
     /// Master switch. `false` (default) keeps the legacy single-device paths.
     #[serde(default)]
@@ -1685,7 +1694,11 @@ pub struct ChunkletConfig {
     /// changed while the engine runs, also during a rebuild
     /// (`onyx-storage chunklet recovery-priority <level>`). A rebalance always has the lowest
     /// priority.
-    #[serde(default, deserialize_with = "recovery_priority")]
+    #[serde(
+        default,
+        deserialize_with = "recovery_priority",
+        serialize_with = "write_recovery_priority"
+    )]
     pub recovery_priority: RecoveryPriority,
     /// Refuse to create or grow an LD if after that the pool could not rebuild whatever is on
     /// any one of its disks (`onyx_chunklet::Pool::set_keep_recovery_room`).
@@ -2093,6 +2106,10 @@ fn recovery_priority<'de, D: Deserializer<'de>>(from: D) -> Result<RecoveryPrior
     String::deserialize(from)?.parse().map_err(serde::de::Error::custom)
 }
 
+fn write_recovery_priority<S: Serializer>(priority: &RecoveryPriority, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_str(priority.as_str())
+}
+
 fn default_chunklet_spare_pct() -> u8 {
     5
 }
@@ -2106,7 +2123,7 @@ fn default_watchdog_fail_threshold() -> u32 {
 }
 
 /// Cross-PD IO submission backend selector inside chunklet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChunkletIoBackend {
     #[default]
@@ -2117,7 +2134,7 @@ pub enum ChunkletIoBackend {
 /// LD geometry for `chunklet-init`, mirroring chunklet's `LdSpec` constructors.
 /// `raid` selects the level; the remaining fields map onto that constructor's
 /// parameters (see chunklet `pool::LdSpec`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChunkletLdGeom {
     /// `raid6` | `raid10` | `raid5` | `raid0` | `plain`.
     pub raid: String,
@@ -2176,7 +2193,7 @@ fn default_geom_one() -> u16 {
     1
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BufferConfig {
     /// Path to write buffer device (LV2). None = standby mode (no IO).
     #[serde(default)]
@@ -2348,7 +2365,7 @@ impl Default for BufferConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UblkConfig {
     /// Number of IO queues (default 4)
     #[serde(default = "default_nr_queues")]
@@ -2449,7 +2466,7 @@ impl Default for UblkConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FlushConfig {
     /// Number of compression worker threads **per flush lane** (default 2).
     /// Each buffer shard has its own flush lane. Total compress threads = shards × compress_workers.
@@ -2771,7 +2788,7 @@ pub struct FlushConfig {
     pub commit_worker_pipeline_depth: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EngineConfig {
     /// Number of zones (default 4)
     #[serde(default = "default_zone_count")]
@@ -3093,7 +3110,7 @@ fn default_buffer_shards() -> usize {
 fn default_stage_reorder_enabled() -> bool {
     true
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServiceConfig {
     /// Unix socket path for IPC (stop command, status queries)
     #[serde(default = "default_socket_path")]
@@ -3148,7 +3165,7 @@ fn default_socket_path() -> PathBuf {
     PathBuf::from("/var/run/onyx-storage.sock")
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HaConfig {
     /// Whether HA heartbeat is enabled (default false).
     #[serde(default)]
@@ -3184,7 +3201,7 @@ fn default_lease_duration_secs() -> u64 {
 
 /// Optional CPU affinity layout. All fields accept Linux CPU-list syntax such
 /// as `"0-7,16-23"`. Empty fields leave that role unbound.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ThreadingConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -3677,6 +3694,15 @@ mod service_config_tests {
         assert!(config.validate().is_err());
         config.flush.coalesce_max_lbas = 255;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn gc_thresholds_are_parts_of_a_unit() {
+        let mut config = OnyxConfig::default();
+        for (ratio, good) in [(0.0, true), (0.25, true), (1.0, true), (7.0, false), (-0.1, false)] {
+            config.gc.dead_ratio_threshold = ratio;
+            assert_eq!(config.validate().is_ok(), good, "{ratio}");
+        }
     }
 
     #[test]

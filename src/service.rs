@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 
+use onyx_chunklet::ops::PoolSnapshot;
 use onyx_chunklet::pool::RecoveryPriority;
 
 use crate::affinity::{self, ThreadRole};
-use crate::config::{ConfiguredMode, OnyxConfig};
+use crate::config::{ChunkletConfig, ConfiguredMode, OnyxConfig};
 use crate::direct_io::DirectIoServer;
 use crate::engine::OnyxEngine;
 use crate::error::{OnyxError, OnyxResult};
@@ -33,7 +34,8 @@ const SOCKET_POLL_MS: libc::c_int = 200;
 /// drains the log or gives up on it.
 const DEVICES_GO_FIRST: Duration = Duration::from_secs(5);
 
-/// And once the engine is down and fails all that still waits.
+/// And once the engine is down and fails all that still waits. Not if they are stopped but
+/// still mounted: the kernel keeps those until they are unmounted, with or without the engine.
 const DEVICES_GO_LAST: Duration = Duration::from_secs(60);
 
 /// How long the deletion of a volume waits for its device to go. It does not need to: with a
@@ -217,9 +219,15 @@ impl ServiceController {
             }
         };
 
-        let left = self.devices.wait_gone(None, DEVICES_GO_LAST);
+        let mut left = self.devices.wait_gone(None, DEVICES_GO_FIRST);
+        if self.devices.any_node_left() {
+            left = self.devices.wait_gone(None, DEVICES_GO_LAST);
+        }
         if !left.is_empty() {
-            tracing::error!(volumes = ?left, "ublk devices did not stop; the engine exits without them");
+            tracing::warn!(
+                volumes = ?left,
+                "the engine exits before its ublk devices are gone; are they still mounted?"
+            );
         }
 
         // Record the verdict where the `stop` CLI can read it: that process has
@@ -2846,9 +2854,9 @@ impl ServiceController {
                     let guard = engine.load();
                     let opt: &Option<OnyxEngine> = &guard;
                     let eng = opt.as_ref().unwrap();
-                    match eng.restore_snapshot(parts[1], parts[2]) {
-                        Ok(()) => {
-                            let _ = stream.write_all(b"ok\n");
+                    match restore_snapshot(devices, eng, &config.read(), parts[1], parts[2]) {
+                        Ok(device) => {
+                            let _ = stream.write_all(format!("{device}\nok\n").as_bytes());
                         }
                         Err(e) => {
                             let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
@@ -2940,6 +2948,7 @@ impl ServiceController {
                     let payload = serde_json::json!({
                         "mode": mode_str,
                         "ublk_devices": ids,
+                        "alerts": status.as_ref().map(|status| status.alerts()).unwrap_or_default(),
                         "status": status,
                     });
                     let _ = stream.write_all(payload.to_string().as_bytes());
@@ -3017,9 +3026,8 @@ impl ServiceController {
                     match opt.as_ref().and_then(|eng| eng.chunklet_pool()) {
                         Some(pool) => match pool.metrics() {
                             Ok(m) => {
-                                let snap = onyx_chunklet::ops::PoolSnapshot::from_metrics(&m);
-                                let json =
-                                    serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+                                let snap = PoolSnapshot::from_metrics(&m);
+                                let json = with_roles(&snap, &config.read().chunklet).to_string();
                                 let _ = stream.write_all(json.as_bytes());
                                 let _ = stream.write_all(b"\nok\n");
                             }
@@ -3409,14 +3417,59 @@ fn serve_new_volume(
     }
 }
 
-/// Delete a volume and its device. Returns the number of blocks freed.
-fn delete_volume(devices: &BlockDevices, engine: &OnyxEngine, name: &str) -> OnyxResult<usize> {
-    if let Some(id) = devices.id_of(name).filter(|&id| is_claimed(id)) {
-        return Err(OnyxError::Config(format!(
+fn refuse_in_use(devices: &BlockDevices, name: &str) -> OnyxResult<()> {
+    match devices.id_of(name).filter(|&id| is_claimed(id)) {
+        Some(id) => Err(OnyxError::Config(format!(
             "volume '{name}' is in use: {} is mounted or part of another device",
             device_path(id)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Take a volume back to a snapshot. Its device goes for that long: what the kernel and
+/// programs know of the volume is not true any more. Returns what [`serve_new_volume`] does.
+fn restore_snapshot(
+    devices: &BlockDevices,
+    engine: &OnyxEngine,
+    config: &OnyxConfig,
+    name: &str,
+    snapshot: &str,
+) -> OnyxResult<String> {
+    // Not only to find out that there is no such snapshot.
+    if !engine.list_snapshots(Some(name))?.iter().any(|snap| snap.name == snapshot) {
+        return Err(OnyxError::Config(format!(
+            "snapshot '{snapshot}' not found for volume '{name}'"
         )));
     }
+    refuse_in_use(devices, name)?;
+    devices.stop(name);
+    if !devices.wait_gone(Some(name), DELETED_DEVICE_GOES).is_empty() {
+        return Err(OnyxError::Config(format!(
+            "the device of volume '{name}' still has requests to finish; it stops when they are \
+             done, and restoring the snapshot then starts it again"
+        )));
+    }
+    let restored = engine.restore_snapshot(name, snapshot);
+    let device = serve_new_volume(devices, engine, config, name);
+    restored.map(|()| device)
+}
+
+/// The pool, with what each LD is for: `lv3`, `lv2` or `meta`.
+fn with_roles(pool: &PoolSnapshot, config: &ChunkletConfig) -> serde_json::Value {
+    let mut pool = serde_json::to_value(pool).unwrap_or_default();
+    let roles =
+        [("lv3", &config.lv3_ld_id), ("lv2", &config.lv2_ld_id), ("meta", &config.meta_ld_id)];
+    for ld in pool["lds"].as_array_mut().into_iter().flatten() {
+        let role = roles.iter().find(|(_, id)| id.is_some() && ld["ld_id"].as_str() == id.as_deref());
+        ld["role"] = role.map(|(role, _)| *role).into();
+    }
+    pool
+}
+
+/// Delete a volume and its device. Returns the number of blocks freed.
+fn delete_volume(devices: &BlockDevices, engine: &OnyxEngine, name: &str) -> OnyxResult<usize> {
+    refuse_in_use(devices, name)?;
     engine.delete_volume_with(name, || {
         devices.stop(name);
         if !devices.wait_gone(Some(name), DELETED_DEVICE_GOES).is_empty() {
@@ -3939,5 +3992,26 @@ mod socket_listener_tests {
         ));
         assert_eq!(read_shutdown_outcome(&path), Some(ShutdownOutcome::Clean));
         run.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn each_ld_is_shown_with_what_it_is_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ChunkletConfig {
+            io_backend: crate::config::ChunkletIoBackend::Sync,
+            devices: (0..8).map(|nr| dir.path().join(format!("pd{nr}"))).collect(),
+            ..Default::default()
+        };
+        for path in &config.devices {
+            onyx_chunklet::io::RawDevice::open_or_create(path, 8 << 30).unwrap();
+        }
+        let (pool, lv3, _lv2, meta) = crate::chunklet_pool::init_pool(&config).unwrap();
+        config.lv3_ld_id = Some(lv3.to_string());
+        config.meta_ld_id = Some(meta.to_string());
+        let shown = with_roles(&PoolSnapshot::from_metrics(&pool.metrics().unwrap()), &config);
+        let role = |ld: &serde_json::Value| ld["role"].as_str().map(str::to_string);
+        let roles: Vec<_> = shown["lds"].as_array().unwrap().iter().map(role).collect();
+        assert_eq!(roles, [Some("lv3".into()), None, Some("meta".into())]);
+        assert_eq!(shown["pds"].as_array().unwrap().len(), 8);
     }
 }

@@ -21,6 +21,7 @@ macro_rules! diagnostic_metrics {
 pub(crate) use diagnostic_metrics;
 
 pub mod config;
+pub mod config_file;
 pub mod error;
 pub mod types;
 
@@ -35,6 +36,7 @@ pub mod chunklet_watchdog;
 pub mod compress;
 pub mod dedup;
 pub mod direct_io;
+pub mod disks;
 pub mod frontend;
 pub mod gc;
 pub mod io;
@@ -46,6 +48,7 @@ pub mod metrics;
 pub mod numa;
 pub mod packer;
 pub mod panics;
+pub mod pool_setup;
 pub mod space;
 pub mod wait;
 pub mod zone;

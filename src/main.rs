@@ -5,10 +5,12 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use onyx_storage::config::OnyxConfig;
+use onyx_storage::config_file::ConfigFile;
 use onyx_storage::engine::OnyxEngine;
 use onyx_storage::error::OnyxError;
 #[cfg(target_os = "linux")]
 use onyx_storage::frontend::leftovers::remove_leftovers;
+use onyx_storage::pool_setup::{self, Wishes};
 use onyx_storage::service::{self, ServiceController};
 use onyx_storage::types::{CompressionAlgo, VolumeConfig};
 
@@ -106,7 +108,8 @@ enum Command {
         #[arg(long)]
         to: String,
     },
-    /// Restore a volume in place to a snapshot (destructive rollback; volume must be stopped)
+    /// Restore a volume in place to a snapshot: what was written since is lost. The volume must
+    /// not be mounted; its block device goes away meanwhile
     SnapshotRestore {
         /// Volume to roll back
         #[arg(short, long)]
@@ -130,9 +133,40 @@ enum Command {
     /// the LV3/LV2/meta LDs. WIPES any existing pool state on those disks —
     /// verify the device list first, then re-run with `--force`.
     ChunkletInit {
-        /// Acknowledge that `[chunklet].devices` will be wiped.
+        /// Acknowledge that the disks will be wiped.
         #[arg(long)]
         force: bool,
+        /// Only show what would be made
+        #[arg(long, conflicts_with = "force")]
+        plan: bool,
+        /// A disk of the pool, instead of those in `[chunklet].devices`. Can be repeated
+        #[arg(long)]
+        device: Vec<PathBuf>,
+        /// Size the LDs by the disks, instead of `[chunklet].lv3`, `lv2` and `meta`
+        #[arg(long)]
+        auto: bool,
+        #[command(flatten)]
+        wishes: Wishes,
+        /// Write the pool into the configuration file, or make one with the recommended
+        /// settings if there is none
+        #[arg(long)]
+        save: bool,
+        /// Where the engine listens for commands, if the configuration file is made
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change settings in the configuration file: a JSON object of sections on the standard
+    /// input, where `null` removes a setting. The comments stay, and what the engine would not
+    /// start with is refused. Prints the settings that are different now.
+    ConfigSet,
+    /// Print all settings as JSON, also those that the configuration file does not have
+    ConfigGet,
+    /// List the disks of this machine, and which of them a pool can be made of
+    Disks {
+        #[arg(long)]
+        json: bool,
     },
     /// Read or set the running engine's allocator lock-accounting sampling
     /// stride (`1` = time every acquisition, the pre-2026-08-12 behaviour).
@@ -1135,11 +1169,146 @@ fn log_filter_from_rust_log(
         .map_err(|error| anyhow::anyhow!("invalid RUST_LOG filter: {error}"))
 }
 
+fn list_disks(json: bool) -> anyhow::Result<()> {
+    let disks = onyx_storage::disks::list();
+    if json {
+        println!("{}", serde_json::to_string(&disks)?);
+        return Ok(());
+    }
+    for disk in disks {
+        let state = serde_json::to_value(disk.state)?;
+        println!(
+            "{}  {} GB  {} {}  {}{}",
+            disk.path.display(),
+            disk.size_bytes / 1_000_000_000,
+            disk.model,
+            disk.serial,
+            state.as_str().unwrap_or_default(),
+            if disk.detail.is_empty() { String::new() } else { format!(": {}", disk.detail) },
+        );
+    }
+    Ok(())
+}
+
+fn change_settings(mut file: ConfigFile) -> anyhow::Result<()> {
+    let changes = serde_json::from_reader(std::io::stdin().lock())
+        .map_err(|error| anyhow::anyhow!("the settings on the standard input: {error}"))?;
+    let changed = file.change(&changes)?;
+    if !changed.is_empty() {
+        file.save()?;
+    }
+    for name in changed {
+        println!("{name}");
+    }
+    Ok(())
+}
+
+fn make_pool(
+    mut file: ConfigFile,
+    devices: Vec<PathBuf>,
+    wishes: Option<Wishes>,
+    plan_only: bool,
+    force: bool,
+    save: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let mut config = file.settings()?;
+    if !devices.is_empty() {
+        config.chunklet.devices = devices;
+    }
+    if config.chunklet.devices.is_empty() {
+        anyhow::bail!("no disks: use --device, or [chunklet].devices of the configuration file");
+    }
+    if !force && !plan_only {
+        eprintln!("chunklet-init will WIPE these disks:");
+        for d in &config.chunklet.devices {
+            eprintln!("  {}", d.display());
+        }
+        anyhow::bail!("refusing without --force (verify the disks, then re-run with --force)");
+    }
+    let (chunklet, plan) = pool_setup::plan(&config, wishes.as_ref())?;
+    if !json {
+        for (name, ld) in [("lv3", &plan.lv3), ("lv2", &plan.lv2), ("meta", &plan.meta)] {
+            println!(
+                "{name}: {} {}+{}, {} rows, {} GiB usable",
+                ld.raid,
+                ld.data_disks,
+                ld.redundancy,
+                ld.rows,
+                ld.usable_bytes >> 30
+            );
+        }
+        if plan.needs_new_disk {
+            println!("stripes are as wide as the pool: a failed disk is only rebuilt onto a new one");
+        }
+    }
+    let mut made = None;
+    if force {
+        if save {
+            file.check_writable()?;
+        }
+        let pool = pool_setup::create(&chunklet)?;
+        let ids = format!(
+            "  lv3_ld_id = \"{}\"\n  lv2_ld_id = \"{}\"\n  meta_ld_id = \"{}\"",
+            pool.lv3_ld_id, pool.lv2_ld_id, pool.meta_ld_id
+        );
+        if save {
+            file.set_pool(&chunklet, &pool, wishes.is_some());
+            file.save().map_err(|error| {
+                anyhow::anyhow!("the pool is made, but not written into the configuration: {error}\n{ids}")
+            })?;
+        }
+        if !json {
+            println!("chunklet pool initialized over {} PDs", chunklet.devices.len());
+            if save {
+                println!("written into {}:\n{ids}", file.path().display());
+            } else {
+                println!("add these LD ids under [chunklet] in your config:\n{ids}\n");
+                println!("to put metadb on the meta LD (removes the host-FS metadata SPOF), set:");
+                println!("  [meta]");
+                println!("  backend = \"chunklet\"");
+            }
+        }
+        made = Some(pool);
+    }
+    if json {
+        println!("{}", serde_json::json!({ "plan": plan, "pool": made }));
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let rust_log = std::env::var_os(tracing_subscriber::EnvFilter::DEFAULT_ENV);
     onyx_storage::logging::init(log_filter_from_rust_log(rust_log.as_deref())?);
 
     let cli = Cli::parse();
+    match cli.command {
+        Command::Disks { json } => return list_disks(json),
+        Command::ConfigSet => return change_settings(ConfigFile::open(&cli.config)?),
+        Command::ConfigGet => {
+            let settings = ConfigFile::open(&cli.config)?.settings()?;
+            println!("{}", serde_json::to_string(&settings)?);
+            return Ok(());
+        }
+        Command::ChunkletInit {
+            force,
+            plan,
+            device,
+            auto,
+            wishes,
+            save,
+            socket,
+            json,
+        } => {
+            let wishes = (auto || wishes != Wishes::default()).then_some(wishes);
+            let mut file = ConfigFile::open(&cli.config)?;
+            if let Some(socket) = socket.filter(|_| file.is_new()) {
+                file.set_socket(&socket);
+            }
+            return make_pool(file, device, wishes, plan, force, save, json);
+        }
+        _ => {}
+    }
     let config = OnyxConfig::load(&cli.config)?;
     ensure_fd_limit(&config);
     onyx_storage::numa::setup(&config)?;
@@ -1447,31 +1616,10 @@ fn main() -> anyhow::Result<()> {
                 println!("cleanup-ublk is only supported on Linux");
             }
         }
-        Command::ChunkletInit { force } => {
-            let ck = &config.chunklet;
-            if ck.devices.is_empty() {
-                anyhow::bail!("[chunklet].devices is empty — configure the PD disk list first");
-            }
-            if !force {
-                eprintln!("chunklet-init will WIPE pool state on these devices:");
-                for d in &ck.devices {
-                    eprintln!("  {}", d.display());
-                }
-                anyhow::bail!(
-                    "refusing without --force (verify the disks, then re-run with --force)"
-                );
-            }
-            let (_pool, lv3, lv2, meta) = onyx_storage::chunklet_pool::init_pool(ck)?;
-            println!("chunklet pool initialized over {} PDs", ck.devices.len());
-            println!("add these LD ids under [chunklet] in your config:");
-            println!("  lv3_ld_id = \"{lv3}\"");
-            println!("  lv2_ld_id = \"{lv2}\"");
-            println!("  meta_ld_id = \"{meta}\"");
-            println!();
-            println!("to put metadb on the meta LD (removes the host-FS metadata SPOF), set:");
-            println!("  [meta]");
-            println!("  backend = \"chunklet\"");
-        }
+        Command::ChunkletInit { .. }
+        | Command::ConfigGet
+        | Command::ConfigSet
+        | Command::Disks { .. } => unreachable!("they work without a configuration, see above"),
         Command::MetadbVerify { strict, json } => {
             if config.meta.backend != onyx_storage::config::MetaBackendKind::Chunklet {
                 let path = config

@@ -115,6 +115,14 @@ impl BlockDevices {
         state.devices.iter().filter_map(|d| d.id).collect()
     }
 
+    /// Whether a block device is still there. The node of one that is stopped goes away even if
+    /// a mounted file system keeps the device.
+    pub(crate) fn any_node_left(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        let there = |id| std::path::Path::new(&device_path(id)).exists();
+        state.devices.iter().any(|d| d.id.is_none_or(there))
+    }
+
     /// Stop the device of `volume`, if there is one.
     pub(crate) fn stop(&self, volume: &str) {
         self.shared.stop_where(&mut self.shared.state.lock().unwrap(), |d| d.volume == volume);
@@ -297,6 +305,7 @@ mod tests {
         devices.start("a", late).unwrap();
         devices.stop_all();
         assert_eq!(devices.wait_gone(None, SHORT), ["a"]);
+        assert!(devices.any_node_left(), "it may still come");
         go.store(true, Ordering::Relaxed);
         assert!(devices.wait_gone(None, LONG).is_empty());
     }
