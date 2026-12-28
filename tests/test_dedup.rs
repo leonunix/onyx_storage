@@ -722,10 +722,10 @@ fn delete_volume_leaves_dedup_index_hint_for_scrub() {
         "verified duplicate should promote the forward dedup entry"
     );
 
-    let cleanups = meta
+    let freed = meta
         .delete_volume(&VolumeId("test-vol".into()))
         .expect("delete volume should return old mappings for cleanup");
-    flusher.cleanup_mappings_now(&cleanups, "test_delete_volume_cleanup");
+    flusher.pba_lifecycle().retire_committed_batch("delete", &freed);
     flusher.stop();
 
     assert!(

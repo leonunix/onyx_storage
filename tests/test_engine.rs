@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -367,17 +368,27 @@ fn shutdown_that_cannot_drain_fails_and_leaves_the_superblock_dirty() {
         None,
     );
     vol.write(0, &data).unwrap();
-    drop(vol);
 
+    // Behind it no entry's space is given back: a write waits for room, as long as
+    // the engine runs.
     let pool = engine.buffer_pool().unwrap();
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(5) && pool.pending_count() == 0 {
-        thread::sleep(Duration::from_millis(20));
+    let (next, written) = (data.clone(), Arc::new(AtomicUsize::new(0)));
+    let writer = thread::spawn({
+        let written = written.clone();
+        move || loop {
+            if let Err(error) = vol.write(4096, &next) {
+                return error;
+            }
+            written.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut before = usize::MAX;
+    while written.load(Ordering::Relaxed) != before {
+        before = written.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(500));
     }
-    assert!(
-        pool.pending_count() > 0,
-        "metadata failpoint should leave at least one pending buffer entry"
-    );
+    assert!(pool.pending_count() > 0);
+    assert!(!writer.is_finished());
     drop(pool);
 
     let err = engine
@@ -392,6 +403,7 @@ fn shutdown_that_cannot_drain_fails_and_leaves_the_superblock_dirty() {
         engine.shutdown(),
         Err(OnyxError::ShutdownIncomplete(_))
     ));
+    assert!(matches!(writer.join().unwrap(), OnyxError::MetaFenced(_)));
     drop(engine);
 
     let device = RawDevice::open(df.path()).unwrap();
@@ -1149,6 +1161,25 @@ fn a_volume_works_while_its_snapshot_is_deleted_and_a_shutdown_interrupts_that()
     let vol = engine.open_volume("v").unwrap();
     assert_eq!(vol.read(0, 4096).unwrap(), [3; 4096]);
     assert_eq!(vol.read(STRIDE, 4096).unwrap(), [2; 4096]);
+}
+
+/// It would replace the generation of a volume that is in use, and what is written with the
+/// old one is dropped.
+#[test]
+fn a_volume_is_not_created_twice() {
+    let (config, _md, _bf, _df) = make_config();
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("v", 256 * 4096, CompressionAlgo::None).unwrap();
+    let vol = engine.open_volume("v").unwrap();
+    let again = engine.create_volume("v", 128 * 4096, CompressionAlgo::None);
+    assert!(again.unwrap_err().to_string().contains("already exists"));
+    vol.write(200 * 4096, &[7; 4096]).unwrap();
+    assert!(wait_for_flush(&engine.buffer_pool().unwrap(), 20_000));
+    assert_eq!(vol.read(200 * 4096, 4096).unwrap(), [7; 4096]);
+    drop(vol);
+
+    engine.delete_volume("v").unwrap();
+    engine.create_volume("v", 128 * 4096, CompressionAlgo::None).unwrap();
 }
 
 #[test]

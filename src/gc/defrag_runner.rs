@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 
+use crate::background;
 use crate::gc::config::GcConfig;
 use crate::gc::defrag::Defragger;
 use crate::metrics::EngineMetrics;
@@ -141,10 +142,7 @@ impl DefragRunner {
     }
 
     pub fn stop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        background::stop(&self.running, self.handle.take());
     }
 
     fn defrag_loop(
@@ -164,9 +162,8 @@ impl DefragRunner {
 
         while running.load(Ordering::Relaxed) {
             let cfg = config.load();
-            thread::sleep(Duration::from_millis(
-                cfg.defrag_interval_ms.max(MIN_INTERVAL_MS),
-            ));
+            let interval = cfg.defrag_interval_ms.max(MIN_INTERVAL_MS);
+            background::sleep(running, Duration::from_millis(interval));
             if !running.load(Ordering::Relaxed) {
                 break;
             }

@@ -48,7 +48,7 @@ pub enum OnyxError {
     #[error("Volume '{0}' has been deleted")]
     VolumeDeleted(String),
 
-    #[error("metadb persistence fenced: writes rejected until restart ({0})")]
+    #[error("writes are refused until the engine is started again: {0}")]
     MetaFenced(String),
 
     /// A GC relocation append was cancelled instead of parking on ring space.

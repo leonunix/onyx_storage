@@ -6,8 +6,9 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 
@@ -18,15 +19,26 @@ use crate::config::{ConfiguredMode, OnyxConfig};
 use crate::direct_io::DirectIoServer;
 use crate::engine::OnyxEngine;
 use crate::error::{OnyxError, OnyxResult};
+use crate::frontend::devices::{device_path, is_claimed, BlockDevices, DeviceNr};
 #[cfg(target_os = "linux")]
 use crate::frontend::ublk::OnyxUblkTarget;
-use crate::types::{CompressionAlgo, VolumeConfig};
-#[cfg(target_os = "linux")]
-use crate::volume::OnyxVolume;
+use crate::types::{CompressionAlgo, VolumeConfig, VolumeId};
 
 /// How often the control socket's listener checks its stop flag between
 /// connections (the main loop's own cadence).
 const SOCKET_POLL_MS: libc::c_int = 200;
+
+/// How long a stop of the engine waits for the block devices to go first. Usually they are
+/// gone at once. Longer if a write waits for space in the log: that takes the engine, which
+/// drains the log or gives up on it.
+const DEVICES_GO_FIRST: Duration = Duration::from_secs(5);
+
+/// And once the engine is down and fails all that still waits.
+const DEVICES_GO_LAST: Duration = Duration::from_secs(60);
+
+/// How long the deletion of a volume waits for its device to go. It does not need to: with a
+/// full LV3 it is the deletion that makes room for the writes that the device waits for.
+const DELETED_DEVICE_GOES: Duration = Duration::from_secs(5);
 
 // ── Helpers for engine behind ArcSwap<Option<…>> ────────────────────────
 
@@ -50,13 +62,22 @@ macro_rules! require_engine {
 pub struct ServiceController {
     /// `None` = bare mode (no engine). `Some` = standby or active.
     engine: Arc<ArcSwap<Option<OnyxEngine>>>,
-    config: parking_lot::RwLock<OnyxConfig>,
+    config: Arc<parking_lot::RwLock<OnyxConfig>>,
     config_path: PathBuf,
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
     reload_signal: Arc<AtomicBool>,
-    /// Kernel device IDs of running ublk devices.
-    dev_ids: Arc<Mutex<Vec<u32>>>,
+    devices: BlockDevices,
+}
+
+/// What a command from the control socket works on.
+#[derive(Clone)]
+struct IpcContext {
+    engine: Arc<ArcSwap<Option<OnyxEngine>>>,
+    config: Arc<parking_lot::RwLock<OnyxConfig>>,
+    shutdown: Arc<AtomicBool>,
+    reload_signal: Arc<AtomicBool>,
+    devices: BlockDevices,
 }
 
 impl ServiceController {
@@ -83,12 +104,12 @@ impl ServiceController {
 
         Ok(Self {
             engine: Arc::new(ArcSwap::from_pointee(engine)),
-            config: parking_lot::RwLock::new(config),
+            config: Arc::new(parking_lot::RwLock::new(config)),
             config_path,
             socket_path,
             shutdown: Arc::new(AtomicBool::new(false)),
             reload_signal: Arc::new(AtomicBool::new(false)),
-            dev_ids: Arc::new(Mutex::new(Vec::new())),
+            devices: BlockDevices::new(stop_ublk_device),
         })
     }
 
@@ -132,26 +153,13 @@ impl ServiceController {
         let (socket_handle, socket_stop) = self.start_socket_listener()?;
 
         // In active mode, open volumes and start ublk devices
-        #[cfg(target_os = "linux")]
-        let mut device_handles: Vec<JoinHandle<OnyxResult<()>>> = Vec::new();
-
         {
             let guard = self.engine.load();
             let opt: &Option<OnyxEngine> = &guard;
             match opt.as_ref() {
                 Some(eng) if eng.is_full_mode() => {
                     let volumes = self.resolve_volumes(volume_names)?;
-                    let _served = volumes
-                        .iter()
-                        .map(|vol| {
-                            tracing::info!(volume = %vol.id.0, "opening volume");
-                            eng.open_volume(&vol.id.0)
-                        })
-                        .collect::<OnyxResult<Vec<_>>>()?;
-                    #[cfg(target_os = "linux")]
-                    {
-                        device_handles = self.start_ublk_devices(&volumes, _served)?;
-                    }
+                    self.start_devices(eng, &self.config.read(), &volumes)?;
                 }
                 Some(_) => {
                     tracing::info!("standby mode -- waiting for config reload to activate");
@@ -184,6 +192,16 @@ impl ServiceController {
         // LV2 durability watermark cannot block engine shutdown forever.
         direct_io_server.shutdown_and_join();
 
+        // Told to stop already; this is for a shutdown that came without that.
+        self.devices.stop_all();
+        let left = self.devices.wait_gone(None, DEVICES_GO_FIRST);
+        if !left.is_empty() {
+            tracing::warn!(
+                volumes = ?left,
+                "ublk devices still have requests to finish; they get until the engine is down"
+            );
+        }
+
         // Graceful shutdown. A failed shutdown (undrained LV2 ring) must still
         // run the rest of the teardown — socket listener, ublk threads — so we
         // hold the error and return it at the very end instead of `?`-ing out
@@ -197,12 +215,9 @@ impl ServiceController {
             }
         };
 
-        // Wait for ublk device threads
-        #[cfg(target_os = "linux")]
-        for handle in device_handles {
-            if let Err(e) = handle.join() {
-                tracing::error!("ublk device thread panicked: {:?}", e);
-            }
+        let left = self.devices.wait_gone(None, DEVICES_GO_LAST);
+        if !left.is_empty() {
+            tracing::error!(volumes = ?left, "ublk devices did not stop; the engine exits without them");
         }
 
         // Record the verdict where the `stop` CLI can read it: that process has
@@ -242,17 +257,7 @@ impl ServiceController {
             return;
         }
         tracing::info!("shutdown requested");
-
-        #[cfg(target_os = "linux")]
-        {
-            let dev_ids = self.dev_ids.lock().unwrap().clone();
-            for dev_id in dev_ids {
-                tracing::info!(dev_id, "stopping ublk device");
-                if let Err(e) = OnyxUblkTarget::kill_device(dev_id) {
-                    tracing::warn!(dev_id, error = %e, "failed to kill ublk device");
-                }
-            }
-        }
+        self.devices.stop_all();
     }
 
     /// Trigger a config reload (from IPC).
@@ -348,51 +353,7 @@ impl ServiceController {
         let guard = self.engine.load();
         let opt: &Option<OnyxEngine> = &guard;
         let engine = opt.as_ref().unwrap();
-        let volumes = engine.list_volumes()?;
-
-        let _served = volumes
-            .iter()
-            .map(|vol| {
-                tracing::info!(volume = %vol.id.0, "opening volume after activation");
-                engine.open_volume(&vol.id.0)
-            })
-            .collect::<OnyxResult<Vec<_>>>()?;
-
-        #[cfg(target_os = "linux")]
-        if !volumes.is_empty() {
-            let zm = engine
-                .zone_manager()
-                .ok_or_else(|| OnyxError::Config("no zone manager after activation".into()))?
-                .clone();
-
-            for (vol, served) in volumes.iter().zip(_served) {
-                let target = OnyxUblkTarget::new(&new_config.ublk, zm.clone(), vol)?;
-                let dev_ids = self.dev_ids.clone();
-                let vol_name = vol.id.0.clone();
-
-                thread::Builder::new()
-                    .name(format!("ublk-{}", vol_name))
-                    .spawn(move || {
-                        let _in_use = served;
-                        affinity::bind_current(ThreadRole::Ublk, 0);
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let dev_ids_inner = dev_ids.clone();
-                        let vol_name_inner = vol_name.clone();
-                        thread::spawn(move || {
-                            if let Ok(id) = rx.recv() {
-                                tracing::info!(volume = %vol_name_inner, dev_id = id, "ublk device registered");
-                                dev_ids_inner.lock().unwrap().push(id);
-                            }
-                        });
-                        if let Err(e) = target.run(Some(tx)) {
-                            tracing::error!(volume = %vol_name, error = %e, "ublk device failed");
-                        }
-                    })
-                    .map_err(|e| OnyxError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
-            }
-        }
-
-        Ok(())
+        self.start_devices(engine, new_config, &engine.list_volumes()?)
     }
 
     fn hot_reload_params(&self, new_config: &OnyxConfig) {
@@ -545,56 +506,16 @@ impl ServiceController {
         }
     }
 
-    /// `served`: the open volumes. Each stays open as long as its device runs, which keeps
-    /// [`OnyxEngine::restore_snapshot`] off it.
-    #[cfg(target_os = "linux")]
-    fn start_ublk_devices(
+    fn start_devices(
         &self,
+        engine: &OnyxEngine,
+        config: &OnyxConfig,
         volumes: &[VolumeConfig],
-        served: Vec<OnyxVolume>,
-    ) -> OnyxResult<Vec<JoinHandle<OnyxResult<()>>>> {
-        let guard = self.engine.load();
-        let opt: &Option<OnyxEngine> = &guard;
-        let engine = opt
-            .as_ref()
-            .ok_or_else(|| OnyxError::Config("engine not initialised".into()))?;
-        let zm = engine
-            .zone_manager()
-            .ok_or_else(|| OnyxError::Config("no zone manager in meta-only mode".into()))?
-            .clone();
-        let config = self.config.read();
-
-        let mut handles = Vec::with_capacity(volumes.len());
-
-        for (vol, served) in volumes.iter().zip(served) {
-            let target = OnyxUblkTarget::new(&config.ublk, zm.clone(), vol)?;
-            let dev_ids = self.dev_ids.clone();
-            let vol_name = vol.id.0.clone();
-
-            let handle = thread::Builder::new()
-                .name(format!("ublk-{}", vol_name))
-                .spawn(move || {
-                    let _in_use = served;
-                    affinity::bind_current(ThreadRole::Ublk, 0);
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let dev_ids_inner = dev_ids.clone();
-                    let vol_name_inner = vol_name.clone();
-                    thread::spawn(move || {
-                        if let Ok(id) = rx.recv() {
-                            tracing::info!(volume = %vol_name_inner, dev_id = id, "ublk device registered");
-                            dev_ids_inner.lock().unwrap().push(id);
-                        }
-                    });
-                    target.run(Some(tx))?;
-                    tracing::info!(volume = %vol_name, "ublk device stopped");
-                    Ok(())
-                })
-                .map_err(|e| OnyxError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
-
-            handles.push(handle);
+    ) -> OnyxResult<()> {
+        for volume in volumes {
+            start_device(&self.devices, engine, config, volume)?;
         }
-
-        Ok(handles)
+        Ok(())
     }
 
     // ── IPC socket ──────────────────────────────────────────────────────
@@ -625,25 +546,17 @@ impl ServiceController {
 
         let stop = Arc::new(AtomicBool::new(false));
         let listener_stop = stop.clone();
-        let shutdown = self.shutdown.clone();
-        let dev_ids = self.dev_ids.clone();
-        let socket_path = self.socket_path.clone();
-        let engine = self.engine.clone();
-        let reload_signal = self.reload_signal.clone();
+        let context = IpcContext {
+            engine: self.engine.clone(),
+            config: self.config.clone(),
+            shutdown: self.shutdown.clone(),
+            reload_signal: self.reload_signal.clone(),
+            devices: self.devices.clone(),
+        };
 
         let handle = thread::Builder::new()
             .name("ipc-listener".into())
-            .spawn(move || {
-                Self::socket_loop(
-                    &listener,
-                    &listener_stop,
-                    &shutdown,
-                    &dev_ids,
-                    &socket_path,
-                    &engine,
-                    &reload_signal,
-                );
-            })
+            .spawn(move || Self::socket_loop(&listener, &listener_stop, &context))
             .map_err(|e| OnyxError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
 
         tracing::info!(path = %self.socket_path.display(), "IPC socket listening");
@@ -653,15 +566,7 @@ impl ServiceController {
     /// Accepts control connections until `stop` — NOT until `shutdown`: the
     /// engine's shutdown drains for seconds to minutes, and `stop` learns it
     /// finished only when this socket starts refusing connections.
-    fn socket_loop(
-        listener: &UnixListener,
-        stop: &AtomicBool,
-        shutdown: &Arc<AtomicBool>,
-        dev_ids: &Arc<Mutex<Vec<u32>>>,
-        _socket_path: &Path,
-        engine: &Arc<ArcSwap<Option<OnyxEngine>>>,
-        reload_signal: &Arc<AtomicBool>,
-    ) {
+    fn socket_loop(listener: &UnixListener, stop: &AtomicBool, context: &IpcContext) {
         let mut pending = libc::pollfd {
             fd: listener.as_raw_fd(),
             events: libc::POLLIN,
@@ -689,22 +594,10 @@ impl ServiceController {
                         tracing::warn!(error = %e, "IPC client socket setup failed");
                         continue;
                     }
-                    let shutdown = Arc::clone(shutdown);
-                    let dev_ids = Arc::clone(dev_ids);
-                    let engine = Arc::clone(engine);
-                    let reload_signal = Arc::clone(reload_signal);
-                    if let Err(err) =
-                        thread::Builder::new()
-                            .name("ipc-client".into())
-                            .spawn(move || {
-                                Self::handle_client(
-                                    stream,
-                                    &shutdown,
-                                    &dev_ids,
-                                    &engine,
-                                    &reload_signal,
-                                );
-                            })
+                    let context = context.clone();
+                    if let Err(err) = thread::Builder::new()
+                        .name("ipc-client".into())
+                        .spawn(move || Self::handle_client(stream, &context))
                     {
                         tracing::warn!(error = %err, "failed to spawn IPC client handler");
                     }
@@ -719,13 +612,8 @@ impl ServiceController {
         }
     }
 
-    fn handle_client(
-        mut stream: UnixStream,
-        shutdown: &AtomicBool,
-        dev_ids: &Mutex<Vec<u32>>,
-        engine: &Arc<ArcSwap<Option<OnyxEngine>>>,
-        reload_signal: &AtomicBool,
-    ) {
+    fn handle_client(mut stream: UnixStream, context: &IpcContext) {
+        let IpcContext { engine, config, shutdown, reload_signal, devices } = context;
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
 
         let stream_clone = match stream.try_clone() {
@@ -755,17 +643,7 @@ impl ServiceController {
                 "shutdown" | "stop" => {
                     tracing::info!("received shutdown command via socket");
                     shutdown.store(true, Ordering::SeqCst);
-
-                    #[cfg(target_os = "linux")]
-                    {
-                        let ids = dev_ids.lock().unwrap().clone();
-                        for dev_id in ids {
-                            tracing::info!(dev_id, "stopping ublk device");
-                            if let Err(e) = OnyxUblkTarget::kill_device(dev_id) {
-                                tracing::warn!(dev_id, error = %e, "failed to kill ublk device");
-                            }
-                        }
-                    }
+                    devices.stop_all();
                     let _ = stream.write_all(b"ok\n");
                     let _ = stream.flush();
                     return;
@@ -783,11 +661,11 @@ impl ServiceController {
                 "status" => {
                     let guard = engine.load();
                     let opt: &Option<OnyxEngine> = &guard;
-                    let ids = dev_ids.lock().unwrap();
+                    let ids = devices.ids();
                     match opt.as_ref() {
                         None => {
                             let msg =
-                                format!("mode: bare, {} ublk device(s): {:?}\n", ids.len(), *ids);
+                                format!("mode: bare, {} ublk device(s): {:?}\n", ids.len(), ids);
                             let _ = stream.write_all(msg.as_bytes());
                         }
                         Some(eng) => {
@@ -800,7 +678,7 @@ impl ServiceController {
                                 "mode: {}, {} ublk device(s): {:?}\n",
                                 mode_str,
                                 ids.len(),
-                                *ids
+                                ids
                             );
                             let _ = stream.write_all(msg.as_bytes());
                             if let Ok(report) = eng.status_report() {
@@ -2787,7 +2665,8 @@ impl ServiceController {
                     let eng = opt.as_ref().unwrap();
                     match eng.create_volume(name, size, algo) {
                         Ok(_) => {
-                            let msg = format!("ok {}\n", name);
+                            let device = serve_new_volume(devices, eng, &config.read(), name);
+                            let msg = format!("{device}\nok {name}\n");
                             let _ = stream.write_all(msg.as_bytes());
                         }
                         Err(e) => {
@@ -2808,7 +2687,7 @@ impl ServiceController {
                     let guard = engine.load();
                     let opt: &Option<OnyxEngine> = &guard;
                     let eng = opt.as_ref().unwrap();
-                    match eng.delete_volume(name) {
+                    match delete_volume(devices, eng, name) {
                         Ok(freed) => {
                             let msg = format!("ok {}\n", freed);
                             let _ = stream.write_all(msg.as_bytes());
@@ -2931,7 +2810,9 @@ impl ServiceController {
                     let eng = opt.as_ref().unwrap();
                     match eng.clone_snapshot(parts[1], parts[2], parts[3]) {
                         Ok(cfg) => {
-                            let _ = stream.write_all(format!("ok {}\n", cfg.id.0).as_bytes());
+                            let name = &cfg.id.0;
+                            let device = serve_new_volume(devices, eng, &config.read(), name);
+                            let _ = stream.write_all(format!("{device}\nok {name}\n").as_bytes());
                         }
                         Err(e) => {
                             let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
@@ -3034,7 +2915,7 @@ impl ServiceController {
                 "status-json" => {
                     let guard = engine.load();
                     let opt: &Option<OnyxEngine> = &guard;
-                    let ids = dev_ids.lock().unwrap().clone();
+                    let ids = devices.ids();
                     let mode_str = match opt.as_ref() {
                         None => "bare",
                         Some(eng) if eng.is_full_mode() => "active",
@@ -3399,7 +3280,112 @@ impl ServiceController {
     }
 }
 
+// ── Block devices of the volumes ────────────────────────────────────────
+
+#[cfg(target_os = "linux")]
+fn stop_ublk_device(id: u32) -> OnyxResult<()> {
+    OnyxUblkTarget::kill_device(id)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stop_ublk_device(_id: u32) -> OnyxResult<()> {
+    Ok(())
+}
+
+/// Serve `volume` as a block device. `None`: there are none on this system.
+fn start_device(
+    devices: &BlockDevices,
+    engine: &OnyxEngine,
+    config: &OnyxConfig,
+    volume: &VolumeConfig,
+) -> OnyxResult<Option<DeviceNr>> {
+    let name = &volume.id.0;
+    tracing::info!(volume = %name, "opening volume");
+    // Open as long as the device runs, which keeps `OnyxEngine::restore_snapshot` off it.
+    let served = engine.open_volume(name)?;
+    #[cfg(target_os = "linux")]
+    {
+        let zone_manager = engine
+            .zone_manager()
+            .ok_or_else(|| OnyxError::Config("no zone manager in meta-only mode".into()))?;
+        let target = OnyxUblkTarget::new(&config.ublk, zone_manager.clone(), volume)?;
+        let device = devices.start(name, move |ready| {
+            let _served = served;
+            affinity::bind_current(ThreadRole::Ublk, 0);
+            target.run(ready)
+        })?;
+        Ok(Some(device))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (devices, config, served);
+        Ok(None)
+    }
+}
+
+/// Give a volume that has just been made its device, whatever volumes the engine was started
+/// with. Returns what to tell the user: `device <path>`, or `no device: <why>`.
+fn serve_new_volume(
+    devices: &BlockDevices,
+    engine: &OnyxEngine,
+    config: &OnyxConfig,
+    name: &str,
+) -> String {
+    let started = || {
+        if !engine.is_full_mode() {
+            return Err(OnyxError::Config("the engine has no data device yet".into()));
+        }
+        let volume = engine
+            .meta()
+            .get_volume(&VolumeId(name.to_string()))?
+            .ok_or_else(|| OnyxError::VolumeNotFound(name.to_string()))?;
+        start_device(devices, engine, config, &volume)
+    };
+    match started().map(|device| device.and_then(|device| devices.wait_ready(device))) {
+        Ok(Some(id)) => format!("{DEVICE_REPLY}{}", device_path(id)),
+        Ok(None) => format!("{NO_DEVICE_REPLY}it did not start, see the log of the engine"),
+        Err(error) => format!("{NO_DEVICE_REPLY}{error}"),
+    }
+}
+
+/// Delete a volume and its device. Returns the number of blocks freed.
+fn delete_volume(devices: &BlockDevices, engine: &OnyxEngine, name: &str) -> OnyxResult<usize> {
+    if let Some(id) = devices.id_of(name).filter(|&id| is_claimed(id)) {
+        return Err(OnyxError::Config(format!(
+            "volume '{name}' is in use: {} is mounted or part of another device",
+            device_path(id)
+        )));
+    }
+    engine.delete_volume_with(name, || {
+        devices.stop(name);
+        if !devices.wait_gone(Some(name), DELETED_DEVICE_GOES).is_empty() {
+            tracing::warn!(name, "the ublk device of the deleted volume still has requests to finish");
+        }
+    })
+}
+
 // ── IPC client helpers ──────────────────────────────────────────────────
+
+const DEVICE_REPLY: &str = "device ";
+const NO_DEVICE_REPLY: &str = "no device: ";
+
+/// What became of the block device of a new volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewDevice {
+    At(String),
+    /// The volume is there, but has no device before the next start.
+    Missing(String),
+}
+
+impl NewDevice {
+    /// `None`: an engine that does not make any for new volumes.
+    fn from_reply(lines: &[String]) -> Option<Self> {
+        lines.iter().find_map(|line| {
+            let at = line.strip_prefix(DEVICE_REPLY).map(|path| Self::At(path.into()));
+            at.or_else(|| Some(Self::Missing(line.strip_prefix(NO_DEVICE_REPLY)?.into())))
+        })
+    }
+}
 
 /// Send a command to a running service via its Unix socket.
 fn send_ipc_command(socket_path: &Path, command: &str) -> OnyxResult<Vec<String>> {
@@ -3542,10 +3528,9 @@ pub fn send_create_volume(
     name: &str,
     size: u64,
     compression: &str,
-) -> OnyxResult<()> {
+) -> OnyxResult<Option<NewDevice>> {
     let cmd = format!("create-volume {} {} {}", name, size, compression);
-    send_ipc_command(socket_path, &cmd)?;
-    Ok(())
+    Ok(NewDevice::from_reply(&send_ipc_command(socket_path, &cmd)?))
 }
 
 pub fn send_delete_volume(socket_path: &Path, name: &str) -> OnyxResult<u64> {
@@ -3646,13 +3631,13 @@ pub fn send_snapshot_clone(
     volume: &str,
     name: &str,
     to: &str,
-) -> OnyxResult<String> {
+) -> OnyxResult<(String, Option<NewDevice>)> {
     let lines = send_long_ipc_command(
         socket_path,
         &format!("snapshot-clone {} {} {}", volume, name, to),
     )?;
     ok_suffix(&lines)
-        .map(|s| s.trim().to_string())
+        .map(|s| (s.trim().to_string(), NewDevice::from_reply(&lines)))
         .ok_or_else(|| OnyxError::Config("snapshot-clone: missing new volume in reply".into()))
 }
 
@@ -3747,6 +3732,23 @@ mod cores_command_tests {
 }
 
 #[cfg(test)]
+mod new_device_tests {
+    use super::NewDevice;
+
+    #[test]
+    fn a_reply_says_what_became_of_the_device() {
+        let read = |lines: &[&str]| {
+            NewDevice::from_reply(&lines.iter().map(|line| line.to_string()).collect::<Vec<_>>())
+        };
+        let at = NewDevice::At("/dev/ublkb3".into());
+        assert_eq!(read(&["device /dev/ublkb3", "ok v"]), Some(at));
+        let missing = NewDevice::Missing("stopping".into());
+        assert_eq!(read(&["no device: stopping", "ok v"]), Some(missing));
+        assert_eq!(read(&["ok device"]), None);
+    }
+}
+
+#[cfg(test)]
 mod shutdown_outcome_tests {
     use super::*;
 
@@ -3807,20 +3809,15 @@ mod socket_listener_tests {
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let handle = {
-            let (stop, shutdown, path) = (stop.clone(), shutdown.clone(), path.clone());
-            thread::spawn(move || {
-                let engine: Arc<ArcSwap<Option<OnyxEngine>>> =
-                    Arc::new(ArcSwap::from_pointee(None));
-                ServiceController::socket_loop(
-                    &listener,
-                    &stop,
-                    &shutdown,
-                    &Arc::new(Mutex::new(Vec::new())),
-                    &path,
-                    &engine,
-                    &Arc::new(AtomicBool::new(false)),
-                );
-            })
+            let stop = stop.clone();
+            let context = IpcContext {
+                engine: Arc::new(ArcSwap::from_pointee(None)),
+                config: Arc::default(),
+                shutdown: shutdown.clone(),
+                reload_signal: Arc::default(),
+                devices: BlockDevices::new(stop_ublk_device),
+            };
+            thread::spawn(move || ServiceController::socket_loop(&listener, &stop, &context))
         };
         assert_eq!(ask(&path, "ping"), "pong\n");
 

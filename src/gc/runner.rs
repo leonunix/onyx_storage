@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
 
+use crate::background;
 use crate::buffer::pool::WriteBufferPool;
 use crate::dedup::ColdTailTarget;
 use crate::gc::config::GcConfig;
@@ -300,7 +301,7 @@ impl GcRunner {
         let mut cursor = worker;
         while running.load(Ordering::Relaxed) {
             if !reclaim_parallel_enabled() {
-                thread::sleep(PARALLEL_RECLAIM_IDLE);
+                background::sleep(running, PARALLEL_RECLAIM_IDLE);
                 continue;
             }
             let grace = Duration::from_secs(config.load().reclaim_grace_secs);
@@ -329,7 +330,7 @@ impl GcRunner {
                     && running.load(Ordering::Relaxed)
                     && reclaim_parallel_enabled()
                 {
-                    thread::sleep(PARALLEL_RECLAIM_IDLE);
+                    background::sleep(running, PARALLEL_RECLAIM_IDLE);
                 }
             }
         }
@@ -458,7 +459,7 @@ impl GcRunner {
 
         while running.load(Ordering::Relaxed) {
             let cfg = config.load();
-            thread::sleep(Duration::from_millis(cfg.scan_interval_ms));
+            background::sleep(running, Duration::from_millis(cfg.scan_interval_ms));
 
             if !running.load(Ordering::Relaxed) {
                 break;
@@ -1716,13 +1717,8 @@ impl GcRunner {
     }
 
     pub fn stop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        for h in self.reclaim_handles.drain(..) {
-            let _ = h.join();
-        }
+        let threads = self.handle.take().into_iter().chain(self.reclaim_handles.drain(..));
+        background::stop(&self.running, threads);
     }
 }
 

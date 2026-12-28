@@ -1079,10 +1079,6 @@ impl BufferFlusher {
         self.pba_lifecycle.clone()
     }
 
-    pub fn cleanup_mappings_now(&self, cleanups: &[RemapCleanup], context: &'static str) {
-        Self::cleanup_dead_pbas_batch(&self.pba_lifecycle, cleanups, context);
-    }
-
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
         self.join_lanes();

@@ -119,33 +119,54 @@ use values::{
 
 /// Gets what a deletion freed, one step at a time and with no lock held. An
 /// error ends the deletion there.
-pub(crate) type OnFreed<'a> = &'a mut dyn FnMut(Vec<RemapCleanup>) -> OnyxResult<()>;
+pub(crate) type OnFreed<'a> = &'a mut dyn FnMut(Freed) -> OnyxResult<()>;
 
-fn freed_mappings(freed: onyx_metadb::FreedMappings) -> onyx_metadb::Result<Vec<RemapCleanup>> {
-    freed
-        .into_iter()
-        .map(|(_, value)| {
-            let value = decode_l2p_value(value)
-                .map_err(|err| onyx_metadb::MetaDbError::Corruption(err.to_string()))?;
-            let blocks = freed_blocks_for_l2p_value(&value);
-            let mut cleanup = RemapCleanup::new(value, blocks);
-            cleanup.pba_freed = true;
-            Ok(cleanup)
-        })
-        .collect()
+/// What one step of a deletion freed.
+pub(crate) enum Freed {
+    /// As metadb reports it. To decode and sort a few hundred thousand of them takes
+    /// longer than the step did, and need not hold up the next one.
+    Mappings(onyx_metadb::FreedMappings),
+    Extents(Vec<Extent>),
 }
 
-/// Freed blocks metadb reports without the mapping they had.
-fn freed_heads(pbas: Vec<onyx_metadb::Pba>) -> Vec<RemapCleanup> {
-    pbas.into_iter()
-        .map(|pba| RemapCleanup {
-            pba: from_metadb_pba(pba),
-            decrements: 1,
-            blocks: 1,
-            pba_freed: true,
-            mappings: Vec::new(),
-        })
-        .collect()
+impl Freed {
+    fn heads(pbas: Vec<onyx_metadb::Pba>) -> Self {
+        Self::Extents(pbas.into_iter().map(|pba| Extent::single(from_metadb_pba(pba))).collect())
+    }
+
+    /// In the order of their addresses and without overlap, neighbours in one.
+    pub(crate) fn into_extents(self) -> OnyxResult<Vec<Extent>> {
+        let mut extents = match self {
+            Self::Extents(extents) => extents,
+            Self::Mappings(mappings) => mappings
+                .into_iter()
+                .map(|(_, value)| {
+                    let value = decode_l2p_value(value)?;
+                    Ok(Extent::new(value.pba, freed_blocks_for_l2p_value(&value)))
+                })
+                .collect::<OnyxResult<_>>()?,
+        };
+        extents.sort_unstable();
+        Ok(join_neighbours(&extents))
+    }
+}
+
+/// `extents` are sorted.
+fn join_neighbours(extents: &[Extent]) -> Vec<Extent> {
+    /// What cannot be retired is tried again as a whole.
+    const LONGEST: u64 = 256;
+    let mut joined: Vec<Extent> = Vec::new();
+    for &extent in extents {
+        if let Some(last) = joined.last_mut().filter(|last| extent.start.0 <= last.end_pba().0) {
+            let blocks = last.end_pba().0.max(extent.end_pba().0) - last.start.0;
+            if blocks <= LONGEST || extent.start.0 < last.end_pba().0 {
+                last.count = blocks as u32;
+                continue;
+            }
+        }
+        joined.push(extent);
+    }
+    joined
 }
 
 /// Keep the caller's error while metadb unwinds with one of its own.
@@ -715,7 +736,7 @@ impl MetadbBackend {
                 // Dropping a clone can reveal promotion over-pin PBAs whose
                 // global refcount reached 0 and that no surviving root maps.
                 if let Some(report) = self.db.drop_volume(ordinal)? {
-                    on_freed(freed_heads(report.freed_pbas))?;
+                    on_freed(Freed::heads(report.freed_pbas))?;
                 }
             }
             Deletion::Snapshot(id) => self.drop_snapshot(id, on_freed)?,
@@ -728,11 +749,11 @@ impl MetadbBackend {
     fn drop_snapshot(&self, id: u64, on_freed: OnFreed) -> OnyxResult<()> {
         let mut stopped = None;
         let report = self.db.drop_snapshot_with(id, &mut |freed| {
-            on_freed(freed_mappings(freed)?).map_err(|err| stop_with(&mut stopped, err))
+            on_freed(Freed::Mappings(freed)).map_err(|err| stop_with(&mut stopped, err))
         });
         let report = report.map_err(|err| stopped.unwrap_or(err.into()))?;
         match report {
-            Some(report) => on_freed(freed_heads(report.freed_pbas)),
+            Some(report) => on_freed(Freed::heads(report.freed_pbas)),
             None => Ok(()),
         }
     }
@@ -1087,7 +1108,7 @@ impl MetadbBackend {
         vol_id: &VolumeId,
         start: Lba,
         end: Lba,
-    ) -> OnyxResult<Vec<RemapCleanup>> {
+    ) -> OnyxResult<Vec<Extent>> {
         if start >= end {
             return Ok(Vec::new());
         }
@@ -1095,13 +1116,13 @@ impl MetadbBackend {
         let Some(ord) = self.volume_ordinal_optional(vol_id) else {
             return Ok(Vec::new());
         };
-        let mut cleanups = Vec::new();
+        let mut extents = Vec::new();
         self.delete_mappings(ord, start, end, &mut |freed| {
-            cleanups.extend(freed);
+            extents.extend(freed.into_extents()?);
             Ok(())
         })?;
-        cleanups.sort_unstable_by_key(|cleanup: &RemapCleanup| cleanup.pba);
-        Ok(cleanups)
+        extents.sort_unstable();
+        Ok(extents)
     }
 
     fn delete_mappings(
@@ -1114,7 +1135,7 @@ impl MetadbBackend {
         if self.rc_authoritative_reclaim() {
             let mut stopped = None;
             let deleted = self.db.range_delete_with(ord, start.0, end.0, &mut |freed| {
-                on_freed(freed_mappings(freed)?).map_err(|err| stop_with(&mut stopped, err))
+                on_freed(Freed::Mappings(freed)).map_err(|err| stop_with(&mut stopped, err))
             });
             deleted.map_err(|err| stopped.unwrap_or(err.into()))?;
             return Ok(());
@@ -1136,8 +1157,8 @@ impl MetadbBackend {
         ord: VolumeOrdinal,
         start: Lba,
         end: Lba,
-    ) -> OnyxResult<Vec<RemapCleanup>> {
-        let mut pba_meta: HashMap<Pba, RemapCleanup> = HashMap::new();
+    ) -> OnyxResult<Freed> {
+        let mut blocks_at: HashMap<Pba, u32> = HashMap::new();
         // ⚠ `range_current`, not `range`: the folded view still shows an
         // overwritten-but-unfolded LBA's OLD block — retired by the overwrite,
         // possibly reclaimed and reused since — and misses the new one.
@@ -1148,29 +1169,19 @@ impl MetadbBackend {
                 continue;
             }
             let blocks = freed_blocks_for_l2p_value(&value);
-            pba_meta
-                .entry(value.pba)
-                .and_modify(|existing| existing.merge(RemapCleanup::new(value, blocks)))
-                .or_insert_with(|| RemapCleanup::new(value, blocks));
+            let most = blocks_at.entry(value.pba).or_default();
+            *most = blocks.max(*most);
         }
-        if pba_meta.is_empty() {
-            return Ok(Vec::new());
+        if blocks_at.is_empty() {
+            return Ok(Freed::Extents(Vec::new()));
         }
 
         self.db.range_delete(ord, start.0, end.0)?;
 
-        let mut cleanups = Vec::new();
-        let pbas: Vec<Pba> = pba_meta.keys().copied().collect();
+        let pbas: Vec<Pba> = blocks_at.keys().copied().collect();
         let refcounts = self.multi_get_refcounts(&pbas)?;
-        for (pba, refcount) in pbas.into_iter().zip(refcounts.into_iter()) {
-            if let Some(mut cleanup) = pba_meta.remove(&pba) {
-                if refcount == 0 {
-                    cleanup.pba_freed = true;
-                    cleanups.push(cleanup);
-                }
-            }
-        }
-        Ok(cleanups)
+        let freed = pbas.into_iter().zip(refcounts).filter(|&(_, refcount)| refcount == 0);
+        Ok(Freed::Extents(freed.map(|(pba, _)| Extent::new(pba, blocks_at[&pba])).collect()))
     }
 
     pub(crate) fn get_refcount(&self, pba: Pba) -> OnyxResult<u32> {

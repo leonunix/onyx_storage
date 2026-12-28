@@ -10,6 +10,7 @@ use crate::meta::schema::{
     MAX_VOLUME_ID_BYTES,
 };
 use crate::metrics::MetaMemorySnapshot;
+use crate::space::extent::Extent;
 use crate::types::{CompressionAlgo, Lba, Pba, VolumeConfig, VolumeId, BLOCK_SIZE};
 use onyx_metadb::VolumeOrdinal;
 
@@ -221,7 +222,7 @@ impl MetaStore {
 
     /// Extents metadb rc-async commits drove to refcount zero since the last
     /// call — what the synchronous path returns as `newly_zeroed`.
-    pub fn drain_rc_freed_extents(&self) -> Vec<crate::space::extent::Extent> {
+    pub fn drain_rc_freed_extents(&self) -> Vec<Extent> {
         self.backend.drain_rc_freed_extents()
     }
 
@@ -372,15 +373,15 @@ impl MetaStore {
 
     /// Delete a volume with its snapshots and return what that freed. Refused
     /// while a clone of the volume exists.
-    pub fn delete_volume(&self, id: &VolumeId) -> OnyxResult<Vec<RemapCleanup>> {
-        let mut cleanups = Vec::new();
+    pub fn delete_volume(&self, id: &VolumeId) -> OnyxResult<Vec<Extent>> {
+        let mut extents = Vec::new();
         if let Some(deletion) = self.begin_delete_volume(id)? {
             self.finish_deletion(deletion, &mut |freed| {
-                cleanups.extend(freed);
+                extents.extend(freed.into_extents()?);
                 Ok(())
             })?;
         }
-        Ok(cleanups)
+        Ok(extents)
     }
 
     /// An error if clones of the volume keep it from being deleted.
@@ -605,7 +606,7 @@ impl MetaStore {
         vol_id: &VolumeId,
         start_lba: Lba,
         end_lba: Lba,
-    ) -> OnyxResult<Vec<RemapCleanup>> {
+    ) -> OnyxResult<Vec<Extent>> {
         self.backend
             .delete_blockmap_range(vol_id, start_lba, end_lba)
     }

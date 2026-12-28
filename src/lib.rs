@@ -25,6 +25,7 @@ pub mod error;
 pub mod types;
 
 pub mod affinity;
+pub(crate) mod background;
 pub mod buffer;
 pub mod chunklet_discard;
 pub mod chunklet_isolation;

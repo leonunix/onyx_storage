@@ -840,6 +840,16 @@ fn with_engine_or_ipc<T>(
     }
 }
 
+fn print_new_device(device: Option<service::NewDevice>) {
+    match device {
+        Some(service::NewDevice::At(path)) => println!("block device: {path}"),
+        Some(service::NewDevice::Missing(why)) => {
+            eprintln!("it has no block device before the next start of the engine: {why}")
+        }
+        None => {}
+    }
+}
+
 /// Mirrors `metadb-verify`'s own `print_human` (metadb/src/bin/metadb-verify.rs)
 /// so the two tools read the same way regardless of which backend a
 /// deployment uses.
@@ -1236,9 +1246,13 @@ fn main() -> anyhow::Result<()> {
             compression,
         } => {
             let sock = &config.service.socket_path;
+            let mut device = None;
             let use_meta_only = if sock.exists() {
                 match service::send_create_volume(sock, &name, size, &compression) {
-                    Ok(()) => false,
+                    Ok(made) => {
+                        device = made;
+                        false
+                    }
                     Err(err) if is_stale_socket_error(&err) => {
                         eprintln!(
                             "stale socket {:?} detected, falling back to metadata-only create",
@@ -1261,6 +1275,7 @@ fn main() -> anyhow::Result<()> {
                 "Volume '{}' created ({} bytes, compression={})",
                 name, size, compression
             );
+            print_new_device(device);
         }
         Command::DeleteVolume { name } => {
             let sock = &config.service.socket_path;
@@ -1391,14 +1406,15 @@ fn main() -> anyhow::Result<()> {
                 |engine| {
                     engine
                         .clone_snapshot(&volume, &name, &to)
-                        .map(|cfg| cfg.id.0)
+                        .map(|cfg| (cfg.id.0, None))
                 },
             )
-            .map(|new_vol| {
+            .map(|(new_vol, device)| {
                 println!(
                     "Snapshot '{}@{}' cloned into new volume '{}'",
                     volume, name, new_vol
-                )
+                );
+                print_new_device(device);
             })?;
         }
         Command::SnapshotRestore { volume, name } => {

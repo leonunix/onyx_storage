@@ -177,7 +177,9 @@ onyx-storage -c config/default.toml start
 # Start specific volumes only
 onyx-storage -c config/default.toml start -v vol1 -v vol2
 
-# While running: create/delete/list volumes via IPC (another terminal)
+# While running: create/delete/list volumes via IPC (another terminal).
+# A new volume or clone gets its /dev/ublkbN at once, a deleted volume loses it.
+# A volume that is mounted, or part of another device, is not deleted.
 onyx-storage -c config/default.toml create-volume -n newvol -s 1073741824 --compression lz4
 onyx-storage -c config/default.toml list-volumes
 onyx-storage -c config/default.toml delete-volume -n newvol

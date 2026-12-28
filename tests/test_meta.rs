@@ -1,6 +1,7 @@
 use onyx_storage::config::MetaConfig;
 use onyx_storage::meta::schema::*;
 use onyx_storage::meta::store::{DedupHitResult, MetaStore};
+use onyx_storage::space::extent::Extent;
 use onyx_storage::types::*;
 use tempfile::tempdir;
 
@@ -435,7 +436,7 @@ fn delete_volume_frees_blockmap_and_refcount() {
 
     // Delete volume
     let freed = store.delete_volume(&vol.id).unwrap();
-    assert_eq!(freed.len(), 5);
+    assert_eq!(freed, [Extent::new(Pba(100), 5)]);
 
     // Volume record gone
     assert!(store.get_volume(&vol.id).unwrap().is_none());

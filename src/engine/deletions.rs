@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 
-use crate::buffer::flush::BufferFlusher;
+use crate::affinity::{self, ThreadRole};
 use crate::error::{OnyxError, OnyxResult};
-use crate::meta::backend::metadb::Deletion;
+use crate::meta::backend::metadb::{Deletion, Freed};
 use crate::meta::store::MetaStore;
 use crate::space::pba_lifecycle::PbaLifecycle;
 
@@ -82,16 +82,43 @@ impl Deletions {
 
 impl Work {
     fn finish(&self, deletion: Deletion) -> OnyxResult<usize> {
+        /// To retire blocks takes several times as long as to delete their mappings.
+        const RETIRERS: usize = 4;
         let _running = self.running.read().unwrap();
         self.check_stop()?;
-        let mut blocks = 0;
-        self.meta.finish_deletion(deletion, &mut |freed| {
-            blocks += freed.iter().map(|c| c.blocks as usize).sum::<usize>();
-            if let Some(pba_lifecycle) = &self.pba_lifecycle {
-                BufferFlusher::cleanup_dead_pbas_batch(pba_lifecycle, &freed, "delete");
+        std::thread::scope(|scope| {
+            let (steps, freed) = crossbeam_channel::bounded(RETIRERS);
+            let retirers: Vec<_> = (0..RETIRERS)
+                .map(|_| {
+                    let freed = freed.clone();
+                    scope.spawn(move || self.retire(freed))
+                })
+                .collect();
+            drop(freed);
+            let deleted = self.meta.finish_deletion(deletion, &mut |freed| {
+                // Fails if all of them have. Their error is below.
+                let _ = steps.send(freed);
+                self.check_stop()
+            });
+            drop(steps);
+            let mut blocks = 0;
+            for retirer in retirers {
+                blocks += retirer.join().expect("retirer panicked")?;
             }
-            self.check_stop()
-        })?;
+            deleted.map(|()| blocks)
+        })
+    }
+
+    fn retire(&self, steps: crossbeam_channel::Receiver<Freed>) -> OnyxResult<usize> {
+        affinity::bind_current(ThreadRole::Background, 0);
+        let mut blocks = 0;
+        for freed in steps {
+            let extents = freed.into_extents()?;
+            blocks += extents.iter().map(|extent| extent.count as usize).sum::<usize>();
+            if let Some(pba_lifecycle) = &self.pba_lifecycle {
+                pba_lifecycle.retire_committed_batch("delete", &extents);
+            }
+        }
         Ok(blocks)
     }
 

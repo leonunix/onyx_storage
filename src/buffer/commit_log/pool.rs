@@ -336,6 +336,16 @@ impl WriteBufferPool {
         }
     }
 
+    /// The engine stops, and nothing makes room in the log any more. Whoever waits for
+    /// that would wait for good, and so would the kernel, which removes a block device
+    /// only when its requests are done.
+    pub(crate) fn refuse_writes(&self) {
+        let _ = self.meta_fence.set("the engine has stopped".into());
+        for shard in &self.shards {
+            shard.shard.wake_ring_waiters();
+        }
+    }
+
     /// True once the metadb persistence fence has tripped.
     pub fn is_meta_fenced(&self) -> bool {
         self.meta_fence.get().is_some()

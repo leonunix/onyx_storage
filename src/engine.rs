@@ -19,13 +19,13 @@ use crate::io::read_pool::ReadPool;
 use crate::io::superblock::{self, HeartbeatWriter};
 use crate::io::uring::IoUringSession;
 use crate::lifecycle::VolumeLifecycleManager;
-use crate::meta::store::{MetaStore, RemapCleanup, SnapshotInfo};
+use crate::meta::store::{MetaStore, SnapshotInfo};
 use crate::metrics::{
     ChunkletLockContentionSnapshot, ChunkletRecoverySnapshot, EngineMetrics,
     EngineMetricsSnapshot, EngineStatusSnapshot,
 };
 use crate::space::allocator::SpaceAllocator;
-use crate::types::{CompressionAlgo, Pba, VolumeConfig, VolumeId};
+use crate::types::{CompressionAlgo, VolumeConfig, VolumeId};
 use crate::volume::OnyxVolume;
 use crate::zone::manager::ZoneManager;
 
@@ -1452,7 +1452,8 @@ impl OnyxEngine {
         })
     }
 
-    /// Create a new volume.
+    /// Create a new volume. Refused if there is one of that name: writes made with the old
+    /// one's generation would be dropped although they had returned.
     pub fn create_volume(
         &self,
         name: &str,
@@ -1460,8 +1461,12 @@ impl OnyxEngine {
         compression: CompressionAlgo,
     ) -> OnyxResult<()> {
         self.lifecycle.with_write_lock(name, || {
+            let id = VolumeId(name.to_string());
+            if self.meta.get_volume(&id)?.is_some() {
+                return Err(OnyxError::Config(format!("volume '{name}' already exists")));
+            }
             let vol = VolumeConfig {
-                id: VolumeId(name.to_string()),
+                id,
                 size_bytes,
                 block_size: 4096,
                 compression,
@@ -1490,6 +1495,16 @@ impl OnyxEngine {
     /// to matter to the flusher lanes that take this lock. If the engine stops
     /// meanwhile, the next start goes on.
     pub fn delete_volume(&self, name: &str) -> OnyxResult<usize> {
+        self.delete_volume_with(name, || {})
+    }
+
+    /// The same. `disappeared` runs once there is no such volume any more, before what it
+    /// holds is given up.
+    pub(crate) fn delete_volume_with(
+        &self,
+        name: &str,
+        disappeared: impl FnOnce(),
+    ) -> OnyxResult<usize> {
         let begun = self.lifecycle.with_write_lock(name, || {
             let vol_id = VolumeId(name.to_string());
             let Some(volume) = self.meta.get_volume(&vol_id)? else {
@@ -1513,6 +1528,7 @@ impl OnyxEngine {
         let Some((deletion, generation)) = begun else {
             return Ok(0);
         };
+        disappeared();
 
         if let Some(flusher) = self.flusher.lock().unwrap().as_ref() {
             let timeout = std::time::Duration::from_secs(60);
@@ -1747,7 +1763,7 @@ impl OnyxEngine {
 
     /// Clone a snapshot into a new writable volume `new_name`. The clone shares
     /// the snapshot's L2P pages copy-on-write; the source volume is untouched.
-    /// The new volume is created but not opened — `start -v <new_name>` to serve.
+    /// The new volume is created but not opened.
     pub fn clone_snapshot(
         &self,
         volume: &str,
@@ -1997,6 +2013,9 @@ impl OnyxEngine {
         } else {
             None
         };
+        if let Some(pool) = self.buffer_pool.as_ref() {
+            pool.refuse_writes();
+        }
         let ring_dirty = drain_stats
             .as_ref()
             .is_some_and(|stats| !stats.drained_clean());

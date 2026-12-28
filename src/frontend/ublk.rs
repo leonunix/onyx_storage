@@ -22,6 +22,7 @@ use io_uring::{opcode, types};
 use crate::buffer::pool::BufferAppendTicket;
 use crate::config::UblkConfig;
 use crate::error::{OnyxError, OnyxResult};
+use crate::frontend::devices::Ready;
 use crate::io::aligned::AlignedBuf;
 use crate::types::{Lba, VolumeConfig, BLOCK_SIZE, SECTOR_SIZE};
 use crate::worker_queue::{group_sizes, LoadTicket, WorkerQueue};
@@ -1191,8 +1192,8 @@ impl OnyxUblkTarget {
     }
 
     /// Start the ublk device. Blocks until the device is stopped.
-    /// Reports the kernel-assigned device ID via `dev_id_tx` before blocking.
-    pub fn run(&self, dev_id_tx: Option<std::sync::mpsc::Sender<u32>>) -> OnyxResult<()> {
+    /// Reports the kernel-assigned device ID to `ready` before blocking.
+    pub(crate) fn run(&self, ready: Ready) -> OnyxResult<()> {
         let nr_queues = self.config.nr_queues;
         let depth = self.config.queue_depth;
         let io_buf_bytes = self.config.io_buf_bytes;
@@ -1579,9 +1580,7 @@ impl OnyxUblkTarget {
                 user_copy = flags & sys::UBLK_F_USER_COPY as u64 != 0,
                 "ublk device ready"
             );
-            if let Some(tx) = dev_id_tx {
-                let _ = tx.send(id);
-            }
+            ready(id);
         };
 
         let run_result = sess

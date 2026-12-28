@@ -1,3 +1,5 @@
+pub(crate) mod devices;
+
 #[cfg(target_os = "linux")]
 pub mod ublk;
 

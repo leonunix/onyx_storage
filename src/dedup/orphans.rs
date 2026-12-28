@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 
+use crate::background;
 use crate::dedup::config::DedupConfig;
 use crate::dedup::CandidateCache;
 use crate::error::OnyxResult;
@@ -173,7 +174,7 @@ impl OrphanReclaim {
         let mut reclaim = Self::new();
         let mut due = 0.0f64;
         while running.load(Ordering::Relaxed) {
-            std::thread::sleep(TICK);
+            background::sleep(running, TICK);
             let cfg = config.load();
             if !cfg.orphan_reclaim_enabled || cfg.orphan_reclaim_max_per_cycle == 0 {
                 continue;
@@ -458,7 +459,7 @@ mod tests {
         let deletion = env.meta.begin_delete_snapshot(&env.vol, "s").unwrap();
         env.meta
             .finish_deletion(deletion.unwrap(), &mut |freed| {
-                assert!(freed.is_empty(), "the dedup index still refers to them");
+                assert!(freed.into_extents()?.is_empty(), "the dedup index still refers to them");
                 Ok(())
             })
             .unwrap();

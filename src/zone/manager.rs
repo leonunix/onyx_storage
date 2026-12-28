@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::buffer::flush::BufferFlusher;
 use crate::buffer::pool::{AppendPayload, BufferAppendTicket, WriteBufferPool};
 use crate::error::OnyxResult;
 use crate::io::engine::IoEngine;
@@ -1553,19 +1552,14 @@ impl ZoneManager {
         // Step 1: delete blockmap entries + decrement refcounts atomically
         let vol_id_obj = VolumeId(vol_id.to_string());
         let end_lba = Lba(start_lba.0 + lba_count as u64);
-        let cleanups = self
+        let freed = self
             .meta
             .delete_blockmap_range(&vol_id_obj, start_lba, end_lba)?;
 
         // Step 2: return freed PBAs to allocator
         if let Some(pba_lifecycle) = &self.pba_lifecycle {
-            BufferFlusher::cleanup_dead_pbas_batch(pba_lifecycle, &cleanups, "discard");
-            let mut blocks_freed = 0u64;
-            for cleanup in &cleanups {
-                if cleanup.pba_freed {
-                    blocks_freed += cleanup.blocks as u64;
-                }
-            }
+            pba_lifecycle.retire_committed_batch("discard", &freed);
+            let blocks_freed: u64 = freed.iter().map(|extent| u64::from(extent.count)).sum();
             if blocks_freed > 0 {
                 self.metrics
                     .discard_blocks_freed

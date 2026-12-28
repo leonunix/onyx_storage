@@ -7,6 +7,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use crossbeam_channel::Receiver;
 
+use crate::background;
 use crate::buffer::flush::BufferFlusher;
 use crate::buffer::pool::WriteBufferPool;
 use crate::compress::codec::create_compressor;
@@ -214,7 +215,7 @@ impl DedupScanner {
         let mut cuckoo_migrate_cursor: usize = 0;
         while running.load(Ordering::Relaxed) {
             let cfg = config.load();
-            thread::sleep(Duration::from_millis(cfg.rescan_interval_ms));
+            background::sleep(running, Duration::from_millis(cfg.rescan_interval_ms));
             if !running.load(Ordering::Relaxed) {
                 break;
             }
@@ -1343,10 +1344,7 @@ impl DedupScanner {
     }
 
     pub fn stop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
+        background::stop(&self.running, self.handles.drain(..));
     }
 }
 

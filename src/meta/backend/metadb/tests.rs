@@ -97,8 +97,8 @@ fn deletions_cut_short_are_finished_after_the_next_open() {
     let (gone, kept) = (volume("gone"), volume("kept"));
     let backend = MetadbBackend::open(&meta).unwrap();
     let mut first = Vec::new();
-    let mut stop_after_one = |freed: Vec<RemapCleanup>| {
-        first.extend(freed);
+    let mut stop_after_one = |freed: Freed| {
+        first.extend(freed.into_extents()?);
         Err(OnyxError::Config("enough".into()))
     };
     for (vol, base) in [(&gone, 10), (&kept, 20)] {
@@ -125,17 +125,17 @@ fn deletions_cut_short_are_finished_after_the_next_open() {
 
     let backend = MetadbBackend::open(&meta).unwrap();
     assert_eq!(backend.unfinished_deletions(), begun);
-    let mut freed: Vec<RemapCleanup> = first;
+    let mut freed = first;
     for deletion in begun {
         backend
             .finish_deletion(deletion, &mut |batch| {
-                freed.extend(batch);
+                freed.extend(batch.into_extents()?);
                 Ok(())
             })
             .unwrap();
     }
     assert!(backend.unfinished_deletions().is_empty());
-    let mut extents: Vec<(u64, u32)> = freed.iter().map(|c| (c.pba.0, c.blocks)).collect();
+    let mut extents: Vec<(u64, u32)> = freed.iter().map(|e| (e.start.0, e.count)).collect();
     extents.sort_unstable();
     assert_eq!(
         extents,
@@ -716,6 +716,7 @@ fn delete_range_and_volume_report_freed_extents() {
     let deletion = backend.begin_delete_volume(&vol.id).unwrap().unwrap();
     backend
         .finish_deletion(deletion, &mut |freed| {
+            let freed = freed.into_extents()?;
             assert!(freed.is_empty(), "rc-positive PBA freed by per-LBA decref: {freed:?}");
             Ok(())
         })
@@ -1487,7 +1488,7 @@ fn delete_blockmap_range_cleans_up_unfolded_overwrites_not_folded_blocks() {
         .delete_blockmap_range(&vol.id, Lba(0), Lba(16))
         .unwrap()
         .iter()
-        .map(|cleanup| cleanup.pba.0)
+        .flat_map(|extent| extent.start.0..extent.end_pba().0)
         .collect();
     cleaned.sort_unstable();
     assert_eq!(cleaned, vec![104, 105, 106, 107, 200, 201, 202, 203, 208]);
@@ -1578,4 +1579,19 @@ fn rc_async_freed_extents_match_the_synchronous_cleanup() {
     let (async_returned, async_drained) = run(true);
     assert!(async_returned.is_empty(), "{async_returned:?}");
     assert_eq!(async_drained, sync_returned);
+}
+
+#[test]
+fn freed_extents_are_joined_with_their_neighbours() {
+    let extents = |list: &[(u64, u32)]| -> Vec<Extent> {
+        list.iter().map(|&(pba, blocks)| Extent::new(Pba(pba), blocks)).collect()
+    };
+    let joined = |list: &[(u64, u32)]| Freed::Extents(extents(list)).into_extents().unwrap();
+    // Fragments of one block, and units that share a tail.
+    let list = [(40, 8), (7, 1), (10, 4), (7, 1), (8, 2), (44, 2), (20, 3)];
+    assert_eq!(joined(&list), extents(&[(7, 7), (20, 3), (40, 8)]));
+    assert_eq!(joined(&[]), []);
+
+    let run: Vec<_> = (0..100).map(|i| (1000 + i * 4, 4)).collect();
+    assert_eq!(joined(&run), extents(&[(1000, 256), (1256, 144)]));
 }
