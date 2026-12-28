@@ -64,6 +64,11 @@ impl std::fmt::Display for Failed {
 pub type Done<T> = std::result::Result<T, Failed>;
 
 pub fn run(program: &Path, args: &[&str], limit: Duration) -> Result<(bool, String)> {
+    run_unless(program, args, limit, &|| false).map(Option::unwrap_or_default)
+}
+
+/// [`run`], but ended as soon as `is_over`, with `None`.
+pub fn run_unless(program: &Path, args: &[&str], limit: Duration, is_over: &dyn Fn() -> bool) -> Result<Option<(bool, String)>> {
     let mut command = Command::new(program);
     command.args(args).env("NO_COLOR", "1").stdin(Stdio::null());
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -81,15 +86,19 @@ pub fn run(program: &Path, args: &[&str], limit: Duration) -> Result<(bool, Stri
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if start.elapsed() > limit {
+        let is_over = is_over();
+        if is_over || start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
+            if is_over {
+                return Ok(None);
+            }
             bail!("{} {}: 超过 {} 秒没有返回", program.display(), args.join(" "), limit.as_secs());
         }
         std::thread::sleep(Duration::from_millis(5));
     };
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
-    Ok((status.success(), if status.success() { out } else { format!("{out}{err}") }))
+    Ok(Some((status.success(), if status.success() { out } else { format!("{out}{err}") })))
 }
 
 /// A command of the system that has to work.
@@ -388,5 +397,16 @@ mod tests {
         assert_eq!(s.number("chunklet_recovery:", "left_gib="), Some(7.5));
         assert!(!s.is_recovering());
         assert_eq!(s.alarms.keys().collect::<Vec<_>>(), ["DATA_DAMAGED"]);
+    }
+
+    #[test]
+    fn a_program_that_is_not_waited_for_has_not_failed() {
+        let (sh, hour) = (Path::new("sh"), Duration::from_secs(3600));
+        let start = Instant::now();
+        let is_over = || start.elapsed() > Duration::from_millis(50);
+        assert!(run_unless(sh, &["-c", "exec sleep 600"], hour, &is_over).unwrap().is_none());
+        assert_eq!(run(sh, &["-c", "echo yes"], hour).unwrap(), (true, "yes\n".into()));
+        assert_eq!(run(sh, &["-c", "echo no; exit 1"], hour).unwrap(), (false, "no\n".into()));
+        assert!(run(sh, &["-c", "exec sleep 600"], Duration::from_millis(50)).is_err());
     }
 }

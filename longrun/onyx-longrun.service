@@ -8,6 +8,8 @@ ExecStart=/usr/local/bin/onyx-longrun run /etc/onyx-longrun.toml
 # It goes on where it was, also after a restart of the machine.
 Restart=on-failure
 RestartSec=30
+# What it has started it ends itself. Ended from outside it would look like a failure.
+KillMode=mixed
 TimeoutStopSec=15min
 # When memory runs out this goes first, not the engine.
 OOMScoreAdjust=900

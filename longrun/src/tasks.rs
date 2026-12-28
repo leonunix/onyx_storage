@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::config::{Load, Pattern, SideTest, VolumeConfig, PREFIX};
 use crate::content::{Mix, Source};
 use crate::ctl::{add, Ctl};
-use crate::engine::{device, run, system, Failed, Status};
+use crate::engine::{device, run_unless, system, Failed, Status};
 use crate::model::{IDLE, STATE, TRIMMED, VERSION};
 use crate::util::{hash3, now, sleep_ms, span, unix_secs, Buf, Rng};
 use crate::vol::{create, start, Vol};
@@ -909,9 +909,10 @@ pub fn side_test(ctl: &Ctl, test: &SideTest, index: usize) {
         let env = test.env.iter().map(|(k, v)| format!("{k}={}", fill(v)));
         let args: Vec<String> = ["-n", "19", "env"].map(String::from).into_iter().chain(env).chain(test.command.iter().map(|a| fill(a))).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        match run(Path::new("nice"), &args, Duration::from_secs(4 * 3600)) {
-            Ok((true, _)) => add(&ctl.counts.side_tests, 1),
-            Ok((false, text)) => {
+        match run_unless(Path::new("nice"), &args, Duration::from_secs(4 * 3600), &|| ctl.is_stopping()) {
+            Ok(None) => {}
+            Ok(Some((true, _))) => add(&ctl.counts.side_tests, 1),
+            Ok(Some((false, text))) => {
                 add(&ctl.counts.side_test_failures, 1);
                 ctl.failure("随机崩溃测试失败", format!("{} 种子 {seed}", test.name), &[("output.txt", text.into_bytes())]);
                 failed += 1;
