@@ -26,6 +26,7 @@ use crate::error::{OnyxError, OnyxResult};
 use crate::frontend::devices::{Ready, LINKS};
 use crate::frontend::links;
 use crate::io::aligned::AlignedBuf;
+use crate::metrics::VolumeMetrics;
 use crate::types::{Lba, VolumeConfig, VolumeUuid, BLOCK_SIZE, SECTOR_SIZE};
 use crate::worker_queue::{group_sizes, LoadTicket, WorkerQueue};
 use crate::zone::manager::ZoneManager;
@@ -47,6 +48,7 @@ struct IoWorkerContext {
     vol_id: String,
     vol_ord: VolumeOrdinal,
     vol_created_at: u64,
+    vol_metrics: Arc<VolumeMetrics>,
     block_size: u64,
     sector_size: u64,
 }
@@ -696,11 +698,24 @@ fn record_completed_io_metrics(
     worker_ns: u64,
     completion_wait_ns: u64,
 ) {
+    let of_volume = &ctx.vol_metrics;
+    let (ops, total, errors) = match op {
+        sys::UBLK_IO_OP_READ => (&of_volume.read_ops, &of_volume.read_bytes, &of_volume.read_errors),
+        sys::UBLK_IO_OP_WRITE => {
+            (&of_volume.write_ops, &of_volume.write_bytes, &of_volume.write_errors)
+        }
+        _ => return,
+    };
+    if res < 0 {
+        errors.fetch_add(1, Ordering::Relaxed);
+    }
     if res <= 0 {
         return;
     }
 
     let bytes = res as u64;
+    ops.fetch_add(1, Ordering::Relaxed);
+    total.fetch_add(bytes, Ordering::Relaxed);
     let metrics = ctx.zone_manager.metrics();
     match op {
         sys::UBLK_IO_OP_READ => {
@@ -1257,6 +1272,7 @@ impl OnyxUblkTarget {
             vol_id: self.vol_id.clone(),
             vol_ord: self.vol_ord,
             vol_created_at: self.vol_created_at,
+            vol_metrics: self.zone_manager.metrics().get_volume_metrics(&self.vol_id),
             block_size: BLOCK_SIZE as u64,
             sector_size: SECTOR_SIZE as u64,
         };
