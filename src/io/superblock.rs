@@ -158,12 +158,7 @@ impl DataSuperblock {
 
     /// Format UUID as standard hex string (e.g. "550e8400-e29b-41d4-a716-446655440000").
     pub fn uuid_string(&self) -> String {
-        let u = &self.device_uuid;
-        format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
-            u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15],
-        )
+        format_uuid(&self.device_uuid)
     }
 }
 
@@ -613,7 +608,15 @@ pub(crate) fn random_key() -> u64 {
     (half(0) ^ half(8).rotate_left(32)).max(1)
 }
 
-fn generate_uuid_v4() -> [u8; 16] {
+pub(crate) fn format_uuid(u: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+        u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15],
+    )
+}
+
+pub(crate) fn generate_uuid_v4() -> [u8; 16] {
     let mut uuid = [0u8; 16];
     // Read from /dev/urandom
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {

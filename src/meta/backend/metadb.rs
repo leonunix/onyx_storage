@@ -18,7 +18,7 @@ use crate::meta::schema::{BlockmapValue, ContentHash, DedupEntry, FLAG_DEDUP_SKI
 use crate::meta::store::{DedupHitResult, RemapCleanup, SnapshotInfo, SnapshotRestoreStats};
 use crate::metrics::MetaMemorySnapshot;
 use crate::space::extent::Extent;
-use crate::types::{Lba, Pba, VolumeConfig, VolumeId};
+use crate::types::{Lba, Pba, VolumeConfig, VolumeId, VolumeUuid};
 
 use super::codec::{
     blockmap_from_l2p_bytes, freed_blocks_for_l2p_value, L2P_BIRTH_OFFSET, L2P_SEQ_OFFSET,
@@ -453,6 +453,9 @@ impl MetadbBackend {
     ) -> OnyxResult<Self> {
         catalog.forget_deleted(&db);
         catalog.validate_against_db(&db)?;
+        if std::mem::take(&mut catalog.upgraded) {
+            catalog_store.persist(&catalog)?;
+        }
         let volume_ordinals = catalog
             .by_id
             .iter()
@@ -600,13 +603,8 @@ impl MetadbBackend {
         }
 
         let ordinal = self.db.create_volume()?;
-        catalog.by_id.insert(
-            config.id.0.clone(),
-            VolumeCatalogEntry {
-                ordinal,
-                config: config.clone(),
-            },
-        );
+        let entry = VolumeCatalogEntry::new(ordinal, config.clone());
+        catalog.by_id.insert(config.id.0.clone(), entry);
         self.volume_ordinals.insert(config.id.0.clone(), ordinal);
         self.catalog_store.persist(&catalog)?;
         Ok(())
@@ -615,6 +613,12 @@ impl MetadbBackend {
     pub(crate) fn get_volume(&self, id: &VolumeId) -> OnyxResult<Option<VolumeConfig>> {
         let catalog = self.catalog.lock().unwrap();
         Ok(catalog.by_id.get(&id.0).map(|entry| entry.config.clone()))
+    }
+
+    pub(crate) fn volume_uuid(&self, id: &VolumeId) -> OnyxResult<VolumeUuid> {
+        let catalog = self.catalog.lock().unwrap();
+        let entry = catalog.by_id.get(&id.0);
+        entry.map(|entry| entry.uuid).ok_or_else(|| OnyxError::VolumeNotFound(id.0.clone()))
     }
 
     pub(crate) fn list_volumes(&self) -> OnyxResult<Vec<VolumeConfig>> {
@@ -875,13 +879,8 @@ impl MetadbBackend {
         new_config.created_at = created_at;
 
         let new_ordinal = self.db.clone_volume(snapshot_id)?;
-        catalog.by_id.insert(
-            new_name.to_string(),
-            VolumeCatalogEntry {
-                ordinal: new_ordinal,
-                config: new_config.clone(),
-            },
-        );
+        let entry = VolumeCatalogEntry::new(new_ordinal, new_config.clone());
+        catalog.by_id.insert(new_name.to_string(), entry);
         self.volume_ordinals
             .insert(new_name.to_string(), new_ordinal);
         self.catalog_store.persist(&catalog)?;

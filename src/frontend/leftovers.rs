@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use libublk::ctrl::UblkCtrl;
 
 use crate::error::{OnyxError, OnyxResult};
+use crate::frontend::devices::LINKS;
+use crate::frontend::links;
 use crate::frontend::ublk::DEVICE_NAME_PREFIX;
 
 const DEVICES: &str = "/sys/class/ublk-char";
@@ -30,7 +32,10 @@ pub fn remove_leftovers() -> Leftovers {
         // Where libublk writes down what it made.
         let state = PathBuf::from(format!("{}/{id:04}.json", UblkCtrl::run_dir()));
         let deleted = match look_at(&node, &state) {
-            Ok(Device::Left(_node)) => delete(id),
+            Ok(Device::Left(_node)) => {
+                let unlinked = links::remove(Path::new(LINKS), id);
+                unlinked.map_err(OnyxError::from).and_then(|()| delete(id))
+            }
             Ok(Device::InUse) => {
                 leftovers.in_use += 1;
                 continue;

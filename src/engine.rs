@@ -25,7 +25,7 @@ use crate::metrics::{
     EngineMetricsSnapshot, EngineStatusSnapshot,
 };
 use crate::space::allocator::SpaceAllocator;
-use crate::types::{CompressionAlgo, VolumeConfig, VolumeId};
+use crate::types::{CompressionAlgo, VolumeConfig, VolumeId, VolumeUuid};
 use crate::volume::OnyxVolume;
 use crate::zone::manager::ZoneManager;
 
@@ -1550,6 +1550,10 @@ impl OnyxEngine {
     /// List all volumes.
     pub fn list_volumes(&self) -> OnyxResult<Vec<VolumeConfig>> {
         self.meta.list_volumes()
+    }
+
+    pub fn volume_uuid(&self, name: &str) -> OnyxResult<VolumeUuid> {
+        self.meta.volume_uuid(&VolumeId(name.to_string()))
     }
 
     // ── Snapshot lifecycle (see docs/onyx-phase2-snapshots.md) ──────────────

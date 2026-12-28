@@ -184,6 +184,10 @@ onyx-storage -c config/default.toml create-volume -n newvol -s 1073741824 --comp
 onyx-storage -c config/default.toml list-volumes
 onyx-storage -c config/default.toml delete-volume -n newvol
 
+# A volume's block device gets another number at every start. This path always leads to it
+# (`create-volume`, `list-volumes` and `status` print it; a clone has a UUID of its own):
+#   /dev/onyx/<uuid of the volume>
+
 # Remove the ublk devices of engines that were killed (a running engine does it once a minute)
 onyx-storage -c config/default.toml cleanup-ublk
 

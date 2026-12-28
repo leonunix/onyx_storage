@@ -10,7 +10,7 @@ use onyx_storage::error::OnyxError;
 #[cfg(target_os = "linux")]
 use onyx_storage::frontend::leftovers::remove_leftovers;
 use onyx_storage::service::{self, ServiceController};
-use onyx_storage::types::CompressionAlgo;
+use onyx_storage::types::{CompressionAlgo, VolumeConfig};
 
 #[derive(Parser)]
 #[command(
@@ -841,7 +841,12 @@ fn with_engine_or_ipc<T>(
 
 fn print_new_device(device: Option<service::NewDevice>) {
     match device {
-        Some(service::NewDevice::At(path)) => println!("block device: {path}"),
+        Some(service::NewDevice::At { path, link }) => {
+            println!("block device: {path}");
+            if let Some(link) = link {
+                println!("the same after every start: {link}");
+            }
+        }
         Some(service::NewDevice::Missing(why)) => {
             eprintln!("it has no block device before the next start of the engine: {why}")
         }
@@ -1274,51 +1279,25 @@ fn main() -> anyhow::Result<()> {
             );
         }
         Command::ListVolumes => {
-            let sock = &config.service.socket_path;
-            if sock.exists() {
-                match service::send_list_volumes(sock) {
-                    Ok(lines) => {
-                        if lines.is_empty() {
-                            println!("No volumes");
-                        } else {
-                            for line in &lines {
-                                println!("  {}", line);
-                            }
-                        }
-                    }
-                    Err(err) if is_stale_socket_error(&err) => {
-                        eprintln!(
-                            "stale socket {:?} detected, falling back to metadata-only list",
-                            sock
-                        );
-                        let engine = OnyxEngine::open_meta_only(&config)?;
-                        let volumes = engine.list_volumes()?;
-                        if volumes.is_empty() {
-                            println!("No volumes");
-                        } else {
-                            for vol in &volumes {
-                                println!(
-                                    "  {} : {} bytes, zones={}, compression={:?}",
-                                    vol.id, vol.size_bytes, vol.zone_count, vol.compression
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            } else {
-                let engine = OnyxEngine::open_meta_only(&config)?;
-                let volumes = engine.list_volumes()?;
-                if volumes.is_empty() {
-                    println!("No volumes");
-                } else {
-                    for vol in &volumes {
-                        println!(
-                            "  {} : {} bytes, zones={}, compression={:?}",
+            let volumes = with_engine_or_ipc(
+                &config,
+                |sock| service::send_list_volumes(sock),
+                |engine| {
+                    let line = |vol: VolumeConfig| {
+                        let uuid = engine.volume_uuid(&vol.id.0)?;
+                        Ok(format!(
+                            "{} : {} bytes, zones={}, compression={:?}, uuid={uuid}",
                             vol.id, vol.size_bytes, vol.zone_count, vol.compression
-                        );
-                    }
-                }
+                        ))
+                    };
+                    engine.list_volumes()?.into_iter().map(line).collect()
+                },
+            )?;
+            if volumes.is_empty() {
+                println!("No volumes");
+            }
+            for volume in &volumes {
+                println!("  {volume}");
             }
         }
         Command::SnapshotCreate { volume, name } => {

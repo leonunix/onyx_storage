@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::{OnyxError, OnyxResult};
+use crate::types::VolumeUuid;
 
 /// Tells the kernel to stop a device. Returns when the last request of the device is done,
 /// so it blocks for as long as a write waits for space in the log.
@@ -218,6 +219,13 @@ pub(crate) fn is_claimed(_id: u32) -> bool {
 
 pub(crate) fn device_path(id: u32) -> String {
     format!("/dev/ublkb{id}")
+}
+
+pub(super) const LINKS: &str = "/dev/onyx";
+
+/// Leads to the block device of the volume as long as it has one (`links.rs`).
+pub(crate) fn link_path(uuid: VolumeUuid) -> String {
+    format!("{LINKS}/{uuid}")
 }
 
 #[cfg(test)]

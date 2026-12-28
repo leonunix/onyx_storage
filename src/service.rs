@@ -19,7 +19,7 @@ use crate::config::{ConfiguredMode, OnyxConfig};
 use crate::direct_io::DirectIoServer;
 use crate::engine::OnyxEngine;
 use crate::error::{OnyxError, OnyxResult};
-use crate::frontend::devices::{device_path, is_claimed, BlockDevices, DeviceNr};
+use crate::frontend::devices::{device_path, is_claimed, link_path, BlockDevices, DeviceNr};
 #[cfg(target_os = "linux")]
 use crate::frontend::ublk::OnyxUblkTarget;
 use crate::types::{CompressionAlgo, VolumeConfig, VolumeId};
@@ -683,6 +683,13 @@ impl ServiceController {
                                 ids
                             );
                             let _ = stream.write_all(msg.as_bytes());
+                            for volume in eng.list_volumes().unwrap_or_default() {
+                                let name = &volume.id.0;
+                                if let Some(paths) = paths_of(devices, eng, name) {
+                                    let line = format!("device: {name} {}\n", paths.join(" "));
+                                    let _ = stream.write_all(line.as_bytes());
+                                }
+                            }
                             if let Ok(report) = eng.status_report() {
                                 let _ = stream.write_all(report.as_bytes());
                             }
@@ -2709,9 +2716,15 @@ impl ServiceController {
                     match eng.list_volumes() {
                         Ok(volumes) => {
                             for vol in &volumes {
+                                let name = &vol.id.0;
+                                let uuid = eng.volume_uuid(name).map(|uuid| uuid.to_string());
                                 let msg = format!(
-                                    "{} {} {} {:?}\n",
-                                    vol.id.0, vol.size_bytes, vol.zone_count, vol.compression
+                                    "{name} {} {} {:?} {} {}\n",
+                                    vol.size_bytes,
+                                    vol.zone_count,
+                                    vol.compression,
+                                    uuid.as_deref().unwrap_or("-"),
+                                    devices.id_of(name).map_or("-".into(), device_path),
                                 );
                                 let _ = stream.write_all(msg.as_bytes());
                             }
@@ -2954,6 +2967,8 @@ impl ServiceController {
                                             .map(|(_, s)| s.clone());
                                         serde_json::json!({
                                             "id": v.id.0,
+                                            "uuid": eng.volume_uuid(&v.id.0).ok().map(|uuid| uuid.to_string()),
+                                            "device": devices.id_of(&v.id.0).map(device_path),
                                             "size_bytes": v.size_bytes,
                                             "block_size": v.block_size,
                                             "compression": v.compression,
@@ -3339,7 +3354,12 @@ fn start_device(
         let zone_manager = engine
             .zone_manager()
             .ok_or_else(|| OnyxError::Config("no zone manager in meta-only mode".into()))?;
-        let target = OnyxUblkTarget::new(&config.ublk, zone_manager.clone(), volume)?;
+        let target = OnyxUblkTarget::new(
+            &config.ublk,
+            zone_manager.clone(),
+            volume,
+            engine.volume_uuid(name)?,
+        )?;
         let device = devices.start(name, move |ready| {
             let _served = served;
             affinity::bind_current(ThreadRole::Ublk, 0);
@@ -3354,8 +3374,17 @@ fn start_device(
     }
 }
 
+/// Where the block device of a volume is: `/dev/ublkb<number>`, and the path that is the same
+/// after the next start. `None`: it has no device.
+fn paths_of(devices: &BlockDevices, engine: &OnyxEngine, name: &str) -> Option<Vec<String>> {
+    let mut paths = vec![device_path(devices.id_of(name)?)];
+    let link = engine.volume_uuid(name).ok().map(link_path);
+    paths.extend(link.filter(|link| Path::new(link).exists()));
+    Some(paths)
+}
+
 /// Give a volume that has just been made its device, whatever volumes the engine was started
-/// with. Returns what to tell the user: `device <path>`, or `no device: <why>`.
+/// with. Returns what to tell the user: `device <paths>`, or `no device: <why>`.
 fn serve_new_volume(
     devices: &BlockDevices,
     engine: &OnyxEngine,
@@ -3372,8 +3401,9 @@ fn serve_new_volume(
             .ok_or_else(|| OnyxError::VolumeNotFound(name.to_string()))?;
         start_device(devices, engine, config, &volume)
     };
-    match started().map(|device| device.and_then(|device| devices.wait_ready(device))) {
-        Ok(Some(id)) => format!("{DEVICE_REPLY}{}", device_path(id)),
+    let started = started().map(|device| device.and_then(|device| devices.wait_ready(device)));
+    match started.map(|id| id.and_then(|_| paths_of(devices, engine, name))) {
+        Ok(Some(paths)) => format!("{DEVICE_REPLY}{}", paths.join(" ")),
         Ok(None) => format!("{NO_DEVICE_REPLY}it did not start, see the log of the engine"),
         Err(error) => format!("{NO_DEVICE_REPLY}{error}"),
     }
@@ -3403,7 +3433,11 @@ const NO_DEVICE_REPLY: &str = "no device: ";
 /// What became of the block device of a new volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewDevice {
-    At(String),
+    At {
+        path: String,
+        /// The same after every start.
+        link: Option<String>,
+    },
     /// The volume is there, but has no device before the next start.
     Missing(String),
 }
@@ -3412,7 +3446,10 @@ impl NewDevice {
     /// `None`: an engine that does not make any for new volumes.
     fn from_reply(lines: &[String]) -> Option<Self> {
         lines.iter().find_map(|line| {
-            let at = line.strip_prefix(DEVICE_REPLY).map(|path| Self::At(path.into()));
+            let at = line.strip_prefix(DEVICE_REPLY).map(|paths| {
+                let (path, link) = paths.split_once(' ').map_or((paths, None), |(a, b)| (a, Some(b)));
+                Self::At { path: path.into(), link: link.map(Into::into) }
+            });
             at.or_else(|| Some(Self::Missing(line.strip_prefix(NO_DEVICE_REPLY)?.into())))
         })
     }
@@ -3771,8 +3808,11 @@ mod new_device_tests {
         let read = |lines: &[&str]| {
             NewDevice::from_reply(&lines.iter().map(|line| line.to_string()).collect::<Vec<_>>())
         };
-        let at = NewDevice::At("/dev/ublkb3".into());
+        let path = "/dev/ublkb3".to_string();
+        let at = NewDevice::At { path: path.clone(), link: None };
         assert_eq!(read(&["device /dev/ublkb3", "ok v"]), Some(at));
+        let at = NewDevice::At { path, link: Some("/dev/onyx/u".into()) };
+        assert_eq!(read(&["device /dev/ublkb3 /dev/onyx/u", "ok v"]), Some(at));
         let missing = NewDevice::Missing("stopping".into());
         assert_eq!(read(&["no device: stopping", "ok v"]), Some(missing));
         assert_eq!(read(&["ok device"]), None);

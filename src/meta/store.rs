@@ -11,7 +11,7 @@ use crate::meta::schema::{
 };
 use crate::metrics::MetaMemorySnapshot;
 use crate::space::extent::Extent;
-use crate::types::{CompressionAlgo, Lba, Pba, VolumeConfig, VolumeId, BLOCK_SIZE};
+use crate::types::{CompressionAlgo, Lba, Pba, VolumeConfig, VolumeId, VolumeUuid, BLOCK_SIZE};
 use onyx_metadb::VolumeOrdinal;
 
 /// Old physical metadata observed while replacing blockmap entries.
@@ -361,6 +361,10 @@ impl MetaStore {
 
     pub fn get_volume(&self, id: &VolumeId) -> OnyxResult<Option<VolumeConfig>> {
         self.backend.get_volume(id)
+    }
+
+    pub fn volume_uuid(&self, id: &VolumeId) -> OnyxResult<VolumeUuid> {
+        self.backend.volume_uuid(id)
     }
 
     pub fn volume_ordinal_str(&self, id: &str) -> OnyxResult<VolumeOrdinal> {

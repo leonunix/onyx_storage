@@ -8,13 +8,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::MetaConfig;
 use crate::error::{OnyxError, OnyxResult};
-use crate::types::VolumeConfig;
+use crate::types::{VolumeConfig, VolumeUuid};
 
 pub(super) const CATALOG_FILE: &str = "onyx-volume-catalog.bin";
 // v1: volumes only. v2: adds the snapshot registry (name → metadb SnapshotId).
-// v3: adds the deletions that have begun. Older files load with those
-// sets empty; persist always writes the current version.
-const CATALOG_VERSION: u32 = 3;
+// v3: adds the deletions that have begun. v4: adds the UUIDs of the volumes.
+// Older files load with those sets empty and new UUIDs; persist always writes
+// the current version.
+const CATALOG_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct VolumeCatalogFile {
@@ -24,12 +25,22 @@ pub(super) struct VolumeCatalogFile {
     deleting: Vec<Deletion>,
 }
 
+/// v3 on-disk shape (no UUIDs), kept for backward-compatible read.
+#[derive(Clone, Debug, Deserialize)]
+struct VolumeCatalogFileV3 {
+    #[allow(dead_code)]
+    version: u32,
+    volumes: Vec<VolumeCatalogEntryV3>,
+    snapshots: Vec<SnapshotCatalogEntry>,
+    deleting: Vec<Deletion>,
+}
+
 /// v2 on-disk shape (no deletions), kept for backward-compatible read.
 #[derive(Clone, Debug, Deserialize)]
 struct VolumeCatalogFileV2 {
     #[allow(dead_code)]
     version: u32,
-    volumes: Vec<VolumeCatalogEntry>,
+    volumes: Vec<VolumeCatalogEntryV3>,
     snapshots: Vec<SnapshotCatalogEntry>,
 }
 
@@ -38,13 +49,27 @@ struct VolumeCatalogFileV2 {
 struct VolumeCatalogFileV1 {
     #[allow(dead_code)]
     version: u32,
-    volumes: Vec<VolumeCatalogEntry>,
+    volumes: Vec<VolumeCatalogEntryV3>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct VolumeCatalogEntryV3 {
+    ordinal: VolumeOrdinal,
+    config: VolumeConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct VolumeCatalogEntry {
     pub(super) ordinal: VolumeOrdinal,
     pub(super) config: VolumeConfig,
+    pub(super) uuid: VolumeUuid,
+}
+
+impl VolumeCatalogEntry {
+    /// A volume that has just been made.
+    pub(super) fn new(ordinal: VolumeOrdinal, config: VolumeConfig) -> Self {
+        Self { ordinal, config, uuid: VolumeUuid::random() }
+    }
 }
 
 /// Something that is gone for the user and still being taken apart.
@@ -76,6 +101,8 @@ pub(super) struct VolumeCatalog {
     /// A deletion cut short by a crash, an error or a shutdown is finished
     /// after the next open.
     pub(super) deleting: Vec<Deletion>,
+    /// Read from an older version: the UUIDs are new and not written down yet.
+    pub(super) upgraded: bool,
 }
 impl VolumeCatalog {
     pub(super) fn load(path: &Path) -> OnyxResult<Self> {
@@ -97,18 +124,27 @@ impl VolumeCatalog {
             ));
         }
         let version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let with_uuids = |volumes: Vec<VolumeCatalogEntryV3>| -> Vec<_> {
+            let volumes = volumes.into_iter();
+            volumes.map(|volume| VolumeCatalogEntry::new(volume.ordinal, volume.config)).collect()
+        };
         let (volumes, snapshots, deleting) = match version {
             1 => {
                 let file: VolumeCatalogFileV1 =
                     bincode::deserialize(bytes).map_err(|e| OnyxError::Config(e.to_string()))?;
-                (file.volumes, Vec::new(), Vec::new())
+                (with_uuids(file.volumes), Vec::new(), Vec::new())
             }
             2 => {
                 let file: VolumeCatalogFileV2 =
                     bincode::deserialize(bytes).map_err(|e| OnyxError::Config(e.to_string()))?;
-                (file.volumes, file.snapshots, Vec::new())
+                (with_uuids(file.volumes), file.snapshots, Vec::new())
             }
             3 => {
+                let file: VolumeCatalogFileV3 =
+                    bincode::deserialize(bytes).map_err(|e| OnyxError::Config(e.to_string()))?;
+                (with_uuids(file.volumes), file.snapshots, file.deleting)
+            }
+            4 => {
                 let file: VolumeCatalogFile =
                     bincode::deserialize(bytes).map_err(|e| OnyxError::Config(e.to_string()))?;
                 (file.volumes, file.snapshots, file.deleting)
@@ -134,6 +170,7 @@ impl VolumeCatalog {
             by_id,
             snapshots,
             deleting,
+            upgraded: version < CATALOG_VERSION,
         })
     }
 

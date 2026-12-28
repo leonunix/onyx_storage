@@ -63,6 +63,23 @@ impl CompressionAlgo {
     }
 }
 
+/// Tells volumes apart for good. One that is deleted and made again under its old name gets
+/// another one, and so does a clone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VolumeUuid([u8; 16]);
+
+impl VolumeUuid {
+    pub(crate) fn random() -> Self {
+        Self(crate::io::superblock::generate_uuid_v4())
+    }
+}
+
+impl std::fmt::Display for VolumeUuid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::io::superblock::format_uuid(&self.0))
+    }
+}
+
 /// Volume configuration stored in metadb "volumes" CF
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeConfig {

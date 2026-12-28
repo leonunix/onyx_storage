@@ -34,9 +34,9 @@ fn volume_catalog_round_trips() {
     let mut catalog = VolumeCatalog::default();
     catalog.by_id.insert(
         "vol-a".to_string(),
-        VolumeCatalogEntry {
-            ordinal: 3,
-            config: VolumeConfig {
+        VolumeCatalogEntry::new(
+            3,
+            VolumeConfig {
                 id: VolumeId("vol-a".to_string()),
                 size_bytes: 4096,
                 block_size: 4096,
@@ -44,7 +44,7 @@ fn volume_catalog_round_trips() {
                 created_at: 10,
                 zone_count: 4,
             },
-        },
+        ),
     );
 
     catalog.deleting = vec![Deletion::Volume(7), Deletion::Snapshot(7)];
@@ -56,6 +56,69 @@ fn volume_catalog_round_trips() {
     assert_eq!(entry.ordinal, 3);
     assert_eq!(entry.config.size_bytes, 4096);
     assert_eq!(entry.config.compression, CompressionAlgo::Lz4);
+    assert_eq!(entry.uuid, catalog.by_id["vol-a"].uuid);
+    assert!(!loaded.upgraded);
+}
+
+/// What tells volumes apart stays with a volume, and no other one ever gets it.
+#[test]
+fn a_volume_keeps_its_uuid() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = MetaConfig {
+        path: Some(dir.path().to_path_buf()),
+        block_cache_mb: 8,
+        dedup_cuckoo_buckets: 1024,
+        ..Default::default()
+    };
+    let id = |name: &str| VolumeId(name.to_string());
+    let volume = |size_bytes| VolumeConfig {
+        id: id("v"),
+        size_bytes,
+        block_size: 4096,
+        compression: CompressionAlgo::None,
+        created_at: 1,
+        zone_count: 1,
+    };
+    let backend = MetadbBackend::open(&meta).unwrap();
+    backend.put_volume(&volume(1 << 20)).unwrap();
+    let first = backend.volume_uuid(&id("v")).unwrap();
+    backend.put_volume(&volume(1 << 21)).unwrap();
+    backend.create_snapshot(&id("v"), "s", 2).unwrap();
+    backend.restore_snapshot(&id("v"), "s").unwrap();
+    assert_eq!(backend.volume_uuid(&id("v")).unwrap(), first, "resized and restored");
+    backend.clone_snapshot(&id("v"), "s", "clone", 3).unwrap();
+    let clone = backend.volume_uuid(&id("clone")).unwrap();
+    assert_ne!(clone, first);
+    drop(backend);
+
+    // Catalogs of older versions have none.
+    let path = dir.path().join(CATALOG_FILE);
+    let saved = VolumeCatalog::load(&path).unwrap();
+    let volumes: Vec<_> = saved.by_id.values().map(|v| (v.ordinal, v.config.clone())).collect();
+    let snapshots = saved.snapshots.clone();
+    let deleting: Vec<Deletion> = Vec::new();
+    for old in [
+        bincode::serialize(&(1u32, &volumes)).unwrap(),
+        bincode::serialize(&(2u32, &volumes, &snapshots)).unwrap(),
+        bincode::serialize(&(3u32, &volumes, &snapshots, &deleting)).unwrap(),
+    ] {
+        std::fs::write(&path, old).unwrap();
+        let uuids: Vec<_> = (0..2)
+            .map(|_| {
+                let backend = MetadbBackend::open(&meta).unwrap();
+                (backend.volume_uuid(&id("v")).unwrap(), backend.volume_uuid(&id("clone")).unwrap())
+            })
+            .collect();
+        assert_eq!(uuids[0], uuids[1], "written down by the first open");
+        assert_ne!(uuids[0].0, uuids[0].1);
+    }
+
+    let backend = MetadbBackend::open(&meta).unwrap();
+    let before = backend.volume_uuid(&id("clone")).unwrap();
+    backend.begin_delete_volume(&id("clone")).unwrap();
+    assert!(backend.volume_uuid(&id("clone")).is_err());
+    backend.put_volume(&VolumeConfig { id: id("clone"), ..volume(1 << 20) }).unwrap();
+    assert_ne!(backend.volume_uuid(&id("clone")).unwrap(), before, "made again");
 }
 
 /// A deletion that stops half way takes the volume or snapshot away all the same,

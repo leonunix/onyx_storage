@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::mem::MaybeUninit;
 use std::os::fd::RawFd;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -22,9 +23,10 @@ use io_uring::{opcode, types};
 use crate::buffer::pool::BufferAppendTicket;
 use crate::config::UblkConfig;
 use crate::error::{OnyxError, OnyxResult};
-use crate::frontend::devices::Ready;
+use crate::frontend::devices::{Ready, LINKS};
+use crate::frontend::links;
 use crate::io::aligned::AlignedBuf;
-use crate::types::{Lba, VolumeConfig, BLOCK_SIZE, SECTOR_SIZE};
+use crate::types::{Lba, VolumeConfig, VolumeUuid, BLOCK_SIZE, SECTOR_SIZE};
 use crate::worker_queue::{group_sizes, LoadTicket, WorkerQueue};
 use crate::zone::manager::ZoneManager;
 
@@ -36,6 +38,7 @@ pub struct OnyxUblkTarget {
     vol_ord: VolumeOrdinal,
     device_size_bytes: u64,
     vol_created_at: u64,
+    uuid: VolumeUuid,
 }
 
 #[derive(Clone)]
@@ -1171,6 +1174,7 @@ impl OnyxUblkTarget {
         config: &UblkConfig,
         zone_manager: Arc<ZoneManager>,
         vol: &VolumeConfig,
+        uuid: VolumeUuid,
     ) -> OnyxResult<Self> {
         let vol_ord = zone_manager.volume_ordinal(&vol.id.0)?;
         Ok(Self {
@@ -1180,6 +1184,7 @@ impl OnyxUblkTarget {
             vol_ord,
             device_size_bytes: vol.size_bytes,
             vol_created_at: vol.created_at,
+            uuid,
         })
     }
 
@@ -1574,6 +1579,7 @@ impl OnyxUblkTarget {
             }
         };
 
+        let uuid = self.uuid;
         let dev_handler = move |ctrl: &UblkCtrl| {
             let id = ctrl.dev_info().dev_id;
             let flags = ctrl.dev_info().flags;
@@ -1583,12 +1589,20 @@ impl OnyxUblkTarget {
                 user_copy = flags & sys::UBLK_F_USER_COPY as u64 != 0,
                 "ublk device ready"
             );
+            if let Err(error) = links::make(Path::new(LINKS), uuid, id) {
+                tracing::warn!(dev_id = id, %uuid, %error, "the volume has no lasting path");
+            }
             ready(id);
         };
 
         let run_result = sess
             .run_target(tgt_init, q_handler, dev_handler)
             .map_err(|e| OnyxError::Ublk(format!("ublk run_target failed: {:?}", e)));
+        // `sess` still holds the number.
+        let id = sess.dev_info().dev_id;
+        if let Err(error) = links::remove(Path::new(LINKS), id) {
+            tracing::warn!(dev_id = id, %error, "the lasting path of a stopped device stays");
+        }
 
         // Every queue handler is finished, so the last request senders are gone
         // with the handler closure; draining the shared pools now is bounded.
