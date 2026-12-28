@@ -213,7 +213,12 @@ fn damage_disk(place: &Place, used: Range<usize>, rng: &mut Rng) -> std::io::Res
         // What another write left there.
         2 => {
             let other = Place { disk: place.disk.clone(), offset: place.offset ^ 4096, is_it: false, is_parity: false };
-            buf[..4096].copy_from_slice(&read_disk(&other)?);
+            let other = read_disk(&other)?;
+            if is_page_without_place(&other) {
+                buf[..4096].fill(0);
+            } else {
+                buf[..4096].copy_from_slice(&other);
+            }
         }
         _ => {
             for word in buf[..4096].chunks_exact_mut(8) {
@@ -227,6 +232,13 @@ fn damage_disk(place: &Place, used: Range<usize>, rng: &mut Rng) -> std::io::Res
     let file = OpenOptions::new().write(true).custom_flags(libc::O_DIRECT | libc::O_DSYNC).open(&place.disk)?;
     file.write_all_at(&buf[..4096], place.offset)?;
     Ok((had, buf[..4096].to_vec()))
+}
+
+/// A page of metadata that an engine from before 2026-12-28 wrote. It does not say where it
+/// belongs, so in another place nobody can tell that it is the wrong one: a pool that has such
+/// pages keeps this weakness for as long as they are not written again.
+fn is_page_without_place(block: &[u8]) -> bool {
+    block[..4] == *b"OXNP" && block[15] == 0
 }
 
 fn is_healthy(ctl: &Ctl) -> bool {
@@ -912,5 +924,20 @@ pub fn side_test(ctl: &Ctl, test: &SideTest, index: usize) {
         }
         let _ = fs::remove_dir_all(&dir);
         ctl.sleep(5.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_without_its_place_is_known_by_its_header() {
+        let mut page = vec![0; 4096];
+        assert!(!is_page_without_place(&page), "nothing written there");
+        page[..4].copy_from_slice(b"OXNP");
+        assert!(is_page_without_place(&page));
+        page[15] = 7;
+        assert!(!is_page_without_place(&page), "it says where it belongs");
     }
 }
