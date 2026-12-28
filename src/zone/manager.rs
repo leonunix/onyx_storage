@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::buffer::pool::{AppendPayload, BufferAppendTicket, WriteBufferPool};
+use crate::buffer::pool::{AppendPayload, BufferAppendTicket, Request, WriteBufferPool};
 use crate::error::OnyxResult;
 use crate::io::engine::IoEngine;
+use crate::io::repair::is_unit_good;
 use crate::io::read_pool::{ForegroundDst, ForegroundRead, ReadPool};
 use crate::mem::payload::Payload;
 use crate::mem::scratch::{recycle_vec, Scratch, ScratchSet};
@@ -628,6 +629,7 @@ impl ZoneManager {
     ) -> OnyxResult<()> {
         let bs = BLOCK_SIZE as usize;
         let foreground_io = self.metrics.begin_foreground_io();
+        let _request = Request::begin();
         let mut tickets = Vec::new();
         let mut done = 0usize;
         while done < data.len() {
@@ -636,10 +638,15 @@ impl ZoneManager {
             let offset_in_block = (cur % bs as u64) as usize;
             let len = (data.len() - done).min(bs - offset_in_block);
             let src = &data[done..done + len];
+            let volume = (vol_id, vol_created_at);
+            let room = self.buffer_pool.claim_room(volume, Lba(lba), 1, false)?;
             let block_lock = self.lock_blocks(lba, 1, false);
+            let append = |data: &[u8]| {
+                let data = AppendPayload::Borrowed(data);
+                self.buffer_pool.append_into(room, vol_id, Lba(lba), 1, data, vol_created_at)
+            };
             let mut ticket = if len == bs {
-                self.buffer_pool
-                    .append_deferred(vol_id, Lba(lba), 1, src, vol_created_at)?
+                append(src)?
             } else {
                 PARTIAL_BLOCK_WRITES.fetch_add(1, Ordering::Relaxed);
                 let mut block = self
@@ -647,8 +654,7 @@ impl ZoneManager {
                     .unwrap_or_default();
                 block.resize(bs, 0);
                 block[offset_in_block..offset_in_block + len].copy_from_slice(src);
-                self.buffer_pool
-                    .append_deferred(vol_id, Lba(lba), 1, &block, vol_created_at)?
+                append(&block)?
             };
             drop(block_lock);
             ticket.attach_foreground_io_lease(Arc::clone(&foreground_io));
@@ -739,6 +745,7 @@ impl ZoneManager {
         // the same Arc, so the gauge falls only after the last ticket is
         // completed, failed, or abandoned.
         let foreground_io = self.metrics.begin_foreground_io();
+        let _request = Request::begin();
         let lock_blocks = block_write_lock_enabled();
         let shared = block_write_lock_shared();
 
@@ -758,6 +765,8 @@ impl ZoneManager {
             let lbas_in_this_zone = remaining_lbas.min(zone_end_lba.saturating_sub(current_lba));
             let byte_len = lbas_in_this_zone as usize * block_size;
             let chunk = payload(data_offset, byte_len)?;
+            let (at, count) = (Lba(current_lba), lbas_in_this_zone as u32);
+            let room = self.buffer_pool.claim_room((vol_id, vol_created_at), at, count, false)?;
             // Held across the append only: once it returns the LBA index is
             // published, so a partial write that locks next reads these bytes.
             let blocks = if lock_blocks {
@@ -772,22 +781,8 @@ impl ZoneManager {
                 BLOCK_LOCK_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 Vec::new()
             };
-            let mut ticket = match chunk {
-                AppendPayload::Borrowed(bytes) => self.buffer_pool.append_deferred(
-                    vol_id,
-                    Lba(current_lba),
-                    lbas_in_this_zone as u32,
-                    bytes,
-                    vol_created_at,
-                )?,
-                AppendPayload::Owned(bytes) => self.buffer_pool.append_deferred_owned(
-                    vol_id,
-                    Lba(current_lba),
-                    lbas_in_this_zone as u32,
-                    bytes,
-                    vol_created_at,
-                )?,
-            };
+            let mut ticket =
+                self.buffer_pool.append_into(room, vol_id, at, count, chunk, vol_created_at)?;
             drop(blocks);
             ticket.attach_foreground_io_lease(Arc::clone(&foreground_io));
             tickets.push(ticket);
@@ -840,6 +835,32 @@ impl ZoneManager {
                 vol_created_at,
             )
         })
+    }
+
+    /// Read any range of bytes. By ordinal: after a deletion another volume may have the name.
+    pub fn read_bytes(
+        &self,
+        vol_id: &str,
+        ordinal: VolumeOrdinal,
+        offset: u64,
+        vol_created_at: u64,
+        out: &mut [u8],
+    ) -> OnyxResult<()> {
+        let bs = u64::from(BLOCK_SIZE);
+        let first = offset / bs;
+        let blocks = (offset + out.len() as u64).div_ceil(bs) - first;
+        let read = |out: &mut [u8]| {
+            let (first, blocks) = (Lba(first), blocks as u32);
+            self.submit_reads_with_ordinal(vol_id, Some(ordinal), first, blocks, vol_created_at, out)
+        };
+        if out.len() as u64 == blocks * bs {
+            return read(out);
+        }
+        let mut whole = vec![0; (blocks * bs) as usize];
+        read(&mut whole)?;
+        let begin = (offset % bs) as usize;
+        out.copy_from_slice(&whole[begin..begin + out.len()]);
+        Ok(())
     }
 
     /// Vectorized block-aligned read for a contiguous LBA range. Writes
@@ -1332,9 +1353,15 @@ impl ZoneManager {
                         break;
                     }
                 };
+                let mut raw_payload = raw_payload;
                 for (idx, mapping) in raw.mappings.iter().enumerate() {
                     let off = idx * bs;
-                    let block = &raw_payload[off..off + bs];
+                    let block = &mut raw_payload[off..off + bs];
+                    if crc32fast::hash(block) != mapping.crc32 {
+                        if let Some(right) = self.io_engine.reread_unit(mapping, &self.metrics) {
+                            block.copy_from_slice(right.data.as_slice());
+                        }
+                    }
                     let actual_crc = crc32fast::hash(block);
                     if actual_crc != mapping.crc32 {
                         self.metrics.read_crc_errors.fetch_add(1, Ordering::Relaxed);
@@ -1370,7 +1397,11 @@ impl ZoneManager {
                         break;
                     }
                 };
-                let payload = match read::decode_unit(&raw, &group.mapping, &self.metrics) {
+                let again = (!is_unit_good(&raw, &group.mapping))
+                    .then(|| self.io_engine.reread_unit(&group.mapping, &self.metrics))
+                    .flatten();
+                let raw = again.as_ref().map_or(&raw[..], |right| right.data.as_slice());
+                let payload = match read::decode_unit(raw, &group.mapping, &self.metrics) {
                     Ok(p) => p,
                     Err(e) => {
                         result = Err(e);
@@ -1520,16 +1551,12 @@ impl ZoneManager {
         if self.buffer_pool.defer_discard(vol_id, start_lba, lba_count) {
             return Ok(());
         }
-        Self::in_pieces(start_lba, lba_count, |start, lbas| {
-            // Reads see unmapped immediately.
-            self.buffer_pool.invalidate_lba_range(vol_id, start, lbas);
-            self.discard_piece(vol_id, start, lbas)
-        })
+        Self::in_pieces(start_lba, lba_count, |start, lbas| self.discard_piece(vol_id, start, lbas, false))
     }
 
-    /// [`Self::submit_discard`] for a range with newer writes in the buffer. They stay.
+    /// Do one of the discards that had to wait for a snapshot. Newer writes stay.
     pub(crate) fn discard_mappings(&self, vol_id: &str, start_lba: Lba, lbas: u64) -> OnyxResult<()> {
-        Self::in_pieces(start_lba, lbas, |start, lbas| self.discard_piece(vol_id, start, lbas))
+        Self::in_pieces(start_lba, lbas, |start, lbas| self.discard_piece(vol_id, start, lbas, true))
     }
 
     fn in_pieces(
@@ -1548,13 +1575,16 @@ impl ZoneManager {
         Ok(())
     }
 
-    fn discard_piece(&self, vol_id: &str, start_lba: Lba, lba_count: u32) -> OnyxResult<()> {
+    fn discard_piece(&self, vol_id: &str, start_lba: Lba, lbas: u32, spare_newer: bool) -> OnyxResult<()> {
+        let vol = VolumeId(vol_id.to_string());
+        self.buffer_pool.discard(vol_id, start_lba, lbas, spare_newer, |start, end| {
+            self.delete_mappings(&vol, start, end)
+        })
+    }
+
+    fn delete_mappings(&self, vol_id: &VolumeId, start: Lba, end: Lba) -> OnyxResult<()> {
         // Step 1: delete blockmap entries + decrement refcounts atomically
-        let vol_id_obj = VolumeId(vol_id.to_string());
-        let end_lba = Lba(start_lba.0 + lba_count as u64);
-        let freed = self
-            .meta
-            .delete_blockmap_range(&vol_id_obj, start_lba, end_lba)?;
+        let freed = self.meta.delete_blockmap_range(vol_id, start, end)?;
 
         // Step 2: return freed PBAs to allocator
         if let Some(pba_lifecycle) = &self.pba_lifecycle {

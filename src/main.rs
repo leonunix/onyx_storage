@@ -9,6 +9,8 @@ use onyx_storage::config_file::ConfigFile;
 use onyx_storage::engine::OnyxEngine;
 use onyx_storage::error::OnyxError;
 #[cfg(target_os = "linux")]
+use onyx_storage::frontend::control;
+#[cfg(target_os = "linux")]
 use onyx_storage::frontend::leftovers::remove_leftovers;
 use onyx_storage::pool_setup::{self, Wishes};
 use onyx_storage::service::{self, ServiceController};
@@ -698,7 +700,9 @@ enum Command {
     /// Offline refcount REPAIR: set every PBA's rc to the claims on it (one
     /// per live L2P mapping under `rc_authoritative`, one per dedup_index
     /// entry), publish it with a checkpoint, then re-audit. Refuses pools with
-    /// snapshots or clones. Offline-only; `--dry-run` only audits.
+    /// snapshots or clones. Offline-only; `--dry-run` only audits, those too:
+    /// it then finds counts that are too low, and blocks that count as free
+    /// while a snapshot or a clone has them.
     MetadbRcRepair {
         /// Audit and report what would change, without writing.
         #[arg(long)]
@@ -743,8 +747,8 @@ enum Command {
 enum ChunkletOp {
     /// Show pool topology + health as JSON (PDs, LDs, capacity, degraded state)
     Status,
-    /// Start a background scrub (parity verify + quarantine) of an LD; prints a
-    /// job id to poll with `chunklet job <id>`
+    /// Check all of an LD now, and repair what is wrong (LV3 is also checked all the time, see
+    /// `chunklet.scrub_lap_days`); prints a job id to poll with `chunklet job <id>`
     Scrub {
         /// Target LD id (as printed by `chunklet-init` / `chunklet status`)
         ld_id: String,
@@ -766,6 +770,20 @@ enum ChunkletOp {
     WriteIntents {
         /// `on` / `off`; omit to just read the current state
         state: Option<String>,
+    },
+    /// Print where on the disks a 4 KiB block of a volume is, with the rest of its stripes, as
+    /// JSON. For tests that damage it there
+    FindBlock {
+        volume: String,
+        /// Number of the block in the volume
+        lba: u64,
+    },
+    /// The same for the 4 KiB at an offset of an LD
+    Find {
+        /// Target LD id
+        ld_id: String,
+        /// In bytes
+        offset: u64,
     },
     /// Poll a background job by id, or list all jobs if no id is given
     Job {
@@ -1278,6 +1296,12 @@ fn make_pool(
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let [_, first, args @ ..] = &std::env::args().collect::<Vec<_>>()[..] {
+        if first == control::COMMAND {
+            return control::main(args).map_err(anyhow::Error::msg);
+        }
+    }
     let rust_log = std::env::var_os(tracing_subscriber::EnvFilter::DEFAULT_ENV);
     onyx_storage::logging::init(log_filter_from_rust_log(rust_log.as_deref())?);
 
@@ -1317,6 +1341,12 @@ fn main() -> anyhow::Result<()> {
         Command::Start { volume } => {
             onyx_storage::panics::install_hook();
             tracing::info!("starting onyx storage engine");
+            #[cfg(target_os = "linux")]
+            {
+                control::load_driver();
+                // Also right after the file was replaced by another version.
+                control::use_program("/proc/self/exe".into());
+            }
 
             let controller = ServiceController::new(config.clone(), cli.config.clone())?;
             let controller = Arc::new(controller);
@@ -1747,6 +1777,12 @@ fn main() -> anyhow::Result<()> {
             );
             for (pba, rc, claims) in &repair.before.samples {
                 println!("  mismatch pba={pba} rc={rc} claims={claims}");
+            }
+            if repair.before.has_snapshots {
+                println!(
+                    "there are snapshots or clones: what they hold may add to a count, so only \
+                     `under` says that something is wrong"
+                );
             }
             if dry_run {
                 println!("dry run: nothing written");
@@ -2763,6 +2799,8 @@ fn main() -> anyhow::Result<()> {
                     Some(state) => format!("chunklet-write-intents {state}"),
                     None => "chunklet-write-intents".to_string(),
                 },
+                ChunkletOp::FindBlock { volume, lba } => format!("chunklet-find-block {volume} {lba}"),
+                ChunkletOp::Find { ld_id, offset } => format!("chunklet-find {ld_id} {offset}"),
                 ChunkletOp::Job { id } => match id {
                     Some(i) => format!("chunklet-job {i}"),
                     None => "chunklet-job".to_string(),

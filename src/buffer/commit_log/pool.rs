@@ -5,7 +5,7 @@ mod layout;
 mod open;
 mod sync;
 
-struct AppendOrderGuardSet<'a> {
+pub(super) struct AppendOrderGuardSet<'a> {
     _guards: Vec<parking_lot::MutexGuard<'a, ()>>,
     #[cfg(any(test, feature = "diagnostic-metrics"))]
     metrics: Option<&'a EngineMetrics>,
@@ -61,7 +61,7 @@ impl WriteBufferPool {
     /// out, and the gc-runner stuck on this lock rather than on the ring: bounding
     /// only `reserve_append` was not enough (`ring_full_aborts` fired once and
     /// then `gc: cycles` froze again).
-    fn try_lock_append_order(
+    pub(super) fn try_lock_append_order(
         &self,
         vol_id: &str,
         start_lba: Lba,
@@ -118,7 +118,7 @@ impl WriteBufferPool {
         indices
     }
 
-    fn lock_append_order(
+    pub(super) fn lock_append_order(
         &self,
         vol_id: &str,
         start_lba: Lba,
@@ -416,24 +416,19 @@ impl WriteBufferPool {
         )
     }
 
-    /// [`Self::append_deferred`] with a payload the caller already owns: it
-    /// becomes the pending entry's payload as is, with no copy.
-    pub fn append_deferred_owned(
+    /// [`Self::append_deferred`] for a caller that has got `room` with
+    /// [`Self::claim_room`] before. A payload that it owns becomes the pending
+    /// entry's payload as is, with no copy.
+    pub(crate) fn append_into(
         &self,
+        room: Room<'_>,
         vol_id: &str,
         start_lba: Lba,
         lba_count: u32,
-        payload: Payload,
+        payload: AppendPayload<'_>,
         vol_created_at: u64,
     ) -> OnyxResult<BufferAppendTicket> {
-        self.append_deferred_inner(
-            vol_id,
-            start_lba,
-            lba_count,
-            AppendPayload::Owned(payload),
-            vol_created_at,
-            None,
-        )
+        self.append_deferred_inner(vol_id, start_lba, lba_count, payload, vol_created_at, Some(room))
     }
 
     /// Conditionally append a GC relocation while retaining its old physical
@@ -457,9 +452,14 @@ impl WriteBufferPool {
             lba_count,
             AppendPayload::Borrowed(payload),
             vol_created_at,
+            None,
             Some(relocation_source),
             validate,
         )
+        .or_else(|error| match error {
+            OnyxError::VolumeDeleted(_) => Ok(None),
+            error => Err(error),
+        })
     }
 
     fn append_deferred_inner(
@@ -469,7 +469,7 @@ impl WriteBufferPool {
         lba_count: u32,
         payload: AppendPayload<'_>,
         vol_created_at: u64,
-        relocation_source: Option<crate::space::extent::Extent>,
+        room: Option<Room<'_>>,
     ) -> OnyxResult<BufferAppendTicket> {
         Ok(self
             .append_deferred_inner_checked(
@@ -478,7 +478,8 @@ impl WriteBufferPool {
                 lba_count,
                 payload,
                 vol_created_at,
-                relocation_source,
+                room,
+                None,
                 || Ok(true),
             )?
             .expect("unconditional append validation always succeeds"))
@@ -491,6 +492,7 @@ impl WriteBufferPool {
         lba_count: u32,
         payload: AppendPayload<'_>,
         vol_created_at: u64,
+        room: Option<Room<'_>>,
         relocation_source: Option<crate::space::extent::Extent>,
         validate: impl FnOnce() -> OnyxResult<bool>,
     ) -> OnyxResult<Option<BufferAppendTicket>> {
@@ -509,6 +511,12 @@ impl WriteBufferPool {
         }
         #[cfg(any(test, feature = "diagnostic-metrics"))]
         let total_start = Instant::now();
+        // Until the entry is in the log.
+        let volume = (vol_id, vol_created_at);
+        let _room = match room {
+            Some(room) => room,
+            None => self.claim_room(volume, start_lba, lba_count, relocation_source.is_some())?,
+        };
         let shard_idx = self.shard_for_lba(start_lba);
         if relocation_source.is_some()
             && self.lbas_until_routing_boundary(start_lba, lba_count) != lba_count
@@ -590,6 +598,13 @@ impl WriteBufferPool {
             if let Some(reason) = shard.shard.stage_fault_reason() {
                 return Err(OnyxError::MetaFenced(reason.to_string()));
             }
+            let _moving = match relocation_source {
+                Some(_) => match self.enter_move(vol_id, start_lba, lba_count) {
+                    Some(moving) => Some(moving),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
             if !validate()? {
                 return Ok(None);
             }
@@ -598,6 +613,7 @@ impl WriteBufferPool {
             let (reservation, frontier_guard) = shard.shard.reserve_append(
                 &self.next_seq,
                 &self.frontier_gate,
+                (vol_id, vol_created_at),
                 prepared.slot_count,
                 relocation_cancel,
                 profile_append_detail,
@@ -1261,14 +1277,10 @@ impl WriteBufferPool {
         Ok(total)
     }
 
-    /// Invalidate buffer index entries for an LBA range across all shards.
-    /// After this call, reads to these LBAs will no longer find buffered data.
-    pub fn invalidate_lba_range(&self, vol_id: &str, start_lba: Lba, lba_count: u32) {
-        for shard in self.shards.iter() {
-            shard
-                .shard
-                .invalidate_lba_range(vol_id, start_lba, lba_count);
-        }
+    /// The volume is deleted: no more writes to it, whoever still has it open. There may be
+    /// another one with this name after that, of a later generation.
+    pub(crate) fn volume_is_gone(&self, vol_id: &str, vol_created_at: u64) {
+        self.frontier_gate.write().0.insert(vol_id.to_string(), vol_created_at);
     }
 
     pub fn discard_pending_seq_durable(&self, seq: u64) -> OnyxResult<bool> {

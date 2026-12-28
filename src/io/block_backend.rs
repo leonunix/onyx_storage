@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use onyx_chunklet::io::{with_io_class, IoClass as ChunkletIoClass};
 use onyx_chunklet::ld::LogicalDisk;
+pub use onyx_chunklet::pool::{CheckedRead, Settled};
 use onyx_chunklet::ChunkletError;
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
@@ -463,6 +464,34 @@ pub trait BlockBackend: Send + Sync {
         self.read_at(buf, offset)
     }
 
+    /// [`BlockBackend::read_at`] for a caller with a checksum that has found wrong bytes there:
+    /// read until `is_good`, with what the parity or the other copies say the wrong ones should
+    /// be, and write that back. 4 KiB-aligned, at most 1 MiB. Without redundancy this only reads
+    /// once more.
+    fn read_checked(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+        is_good: &dyn Fn(&[u8]) -> bool,
+    ) -> OnyxResult<CheckedRead> {
+        self.read_at(buf, offset)?;
+        Ok(if is_good(buf) { CheckedRead::Good } else { CheckedRead::Damaged })
+    }
+
+    /// Read all copies of the range while nobody writes to it, let `choose` pick the good one by
+    /// index (`None` = none is good), overwrite the copies that differ from it, and return its
+    /// content. `Ok(None)`: `choose` picked none, or there are no copies to choose from; then
+    /// nothing was changed. Copies on a disk that is missing, or known to have old data, are not
+    /// shown. 4 KiB-aligned, at most 1 MiB.
+    fn settle_copies(
+        &self,
+        _offset: u64,
+        _len: usize,
+        _choose: &mut dyn FnMut(&[&[u8]]) -> Option<usize>,
+    ) -> OnyxResult<Option<Settled>> {
+        Ok(None)
+    }
+
     /// Write several independent `(offset, buf)` pairs. The default loops
     /// `write_at`; a chunklet backend overrides this to fan the batch across
     /// PDs in one submit. Durability still requires a following `flush`.
@@ -688,6 +717,26 @@ impl BlockBackend for BackendSlice {
     fn read_copy(&self, copy: usize, buf: &mut [u8], offset: u64) -> OnyxResult<()> {
         let abs = self.translate(offset, buf.len())?;
         self.inner.read_copy(copy, buf, abs)
+    }
+
+    fn read_checked(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+        is_good: &dyn Fn(&[u8]) -> bool,
+    ) -> OnyxResult<CheckedRead> {
+        let abs = self.translate(offset, buf.len())?;
+        self.inner.read_checked(buf, abs, is_good)
+    }
+
+    fn settle_copies(
+        &self,
+        offset: u64,
+        len: usize,
+        choose: &mut dyn FnMut(&[&[u8]]) -> Option<usize>,
+    ) -> OnyxResult<Option<Settled>> {
+        let abs = self.translate(offset, len)?;
+        self.inner.settle_copies(abs, len, choose)
     }
 
     fn write_many_at(&self, ops: &[(u64, &[u8])]) -> OnyxResult<()> {
@@ -1051,6 +1100,24 @@ impl BlockBackend for ChunkletBackend {
 
     fn read_copy(&self, copy: usize, buf: &mut [u8], offset: u64) -> OnyxResult<()> {
         self.with_stale_retry("read_copy", |ld| ld.read_copy(copy, offset, buf))
+    }
+
+    fn read_checked(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+        is_good: &dyn Fn(&[u8]) -> bool,
+    ) -> OnyxResult<CheckedRead> {
+        self.with_stale_retry("read_checked", |ld| ld.read_checked(offset, buf, is_good))
+    }
+
+    fn settle_copies(
+        &self,
+        offset: u64,
+        len: usize,
+        choose: &mut dyn FnMut(&[&[u8]]) -> Option<usize>,
+    ) -> OnyxResult<Option<Settled>> {
+        self.with_stale_retry("settle_copies", |ld| ld.settle_copies(offset, len, choose))
     }
 
     fn write_many_at(&self, ops: &[(u64, &[u8])]) -> OnyxResult<()> {

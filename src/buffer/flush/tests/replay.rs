@@ -109,6 +109,39 @@ fn replay_drains_pending_entries_appended_before_flusher_start() {
 // is covered deterministically by
 // `drained_clean_helper_distinguishes_success_from_timeout` below.
 
+/// A volume was deleted and one with the same name made, before a crash. The log has writes of
+/// both, and those of the first are dropped, but nothing of the second.
+#[test]
+fn replay_keeps_writes_next_to_those_of_a_deleted_volume_with_the_same_name() {
+    let (meta, pool, lifecycle, allocator, io_engine, metrics, _meta_dir, _buf_tmp, _data_tmp) =
+        setup_flush_test_env();
+    let block = |fill: u8, lbas: usize| vec![fill; lbas * BLOCK_SIZE as usize];
+    pool.append("flush-race", Lba(0), 3, &block(0x11, 3), 99).unwrap();
+    pool.append("flush-race", Lba(6), 2, &block(0x11, 2), 99).unwrap();
+    pool.append("flush-race", Lba(3), 3, &block(0x22, 3), 1).unwrap();
+    for _ in 0..3 {
+        pool.recv_ready_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    let stats = super::super::replay_buffer_pending(
+        pool,
+        meta.clone(),
+        lifecycle,
+        allocator,
+        io_engine,
+        None,
+        &FlushConfig::default(),
+        &DedupConfig::default(),
+        metrics,
+        crate::buffer::flush::DrainBudget::fixed(Duration::from_secs(30)),
+    );
+    assert!(stats.drained_clean(), "{stats:?}");
+    let volume = VolumeId("flush-race".into());
+    let mapped: Vec<u64> =
+        (0..8).filter(|&lba| meta.get_mapping(&volume, Lba(lba)).unwrap().is_some()).collect();
+    assert_eq!(mapped, [3, 4, 5]);
+}
+
 #[test]
 fn drained_clean_helper_distinguishes_success_from_timeout() {
     // Belt-and-suspenders on the BufferReplayStats helper. No flusher
@@ -121,6 +154,7 @@ fn drained_clean_helper_distinguishes_success_from_timeout() {
         elapsed: Duration::from_millis(10),
         timed_out: false,
         stalled: false,
+        lacks_room: false,
     };
     assert!(ok.drained_clean());
 
@@ -130,6 +164,7 @@ fn drained_clean_helper_distinguishes_success_from_timeout() {
         elapsed: Duration::from_millis(100),
         timed_out: true,
         stalled: true,
+        lacks_room: false,
     };
     assert!(!timed_out.drained_clean());
 
@@ -141,6 +176,7 @@ fn drained_clean_helper_distinguishes_success_from_timeout() {
         elapsed: Duration::from_millis(100),
         timed_out: true,
         stalled: false,
+        lacks_room: false,
     };
     assert!(!weird.drained_clean());
 }

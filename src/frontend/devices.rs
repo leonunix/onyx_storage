@@ -157,7 +157,7 @@ impl BlockDevices {
 }
 
 impl Shared {
-    fn ready(&self, nr: u64, id: u32) {
+    fn ready(self: &Arc<Self>, nr: u64, id: u32) {
         let mut state = self.state.lock().unwrap();
         let Some(device) = state.devices.iter_mut().find(|d| d.nr == nr) else {
             return;
@@ -166,27 +166,38 @@ impl Shared {
         device.id = Some(id);
         // Could not be stopped before.
         if device.stopping {
-            self.stop_in_background(id);
+            self.stop_in_background(nr, id);
         }
         self.changed.notify_all();
     }
 
-    fn stop_where(&self, state: &mut State, which: impl Fn(&Device) -> bool) {
+    fn stop_where(self: &Arc<Self>, state: &mut State, which: impl Fn(&Device) -> bool) {
         for device in state.devices.iter_mut().filter(|d| !d.stopping && which(d)) {
             device.stopping = true;
             if let Some(id) = device.id {
-                self.stop_in_background(id);
+                self.stop_in_background(device.nr, id);
             }
         }
     }
 
+    fn has(&self, nr: u64) -> bool {
+        self.state.lock().unwrap().devices.iter().any(|d| d.nr == nr)
+    }
+
     /// Each on a thread of its own: one that has to wait must not keep the others going.
-    fn stop_in_background(&self, id: u32) {
-        let stop_device = self.stop_device;
+    fn stop_in_background(self: &Arc<Self>, nr: u64, id: u32) {
+        let shared = self.clone();
         let stop = move || {
             tracing::info!(dev_id = id, "stopping ublk device");
-            if let Err(error) = stop_device(id) {
-                tracing::warn!(dev_id = id, %error, "failed to stop ublk device");
+            let mut pause = Duration::from_millis(100);
+            while let Err(error) = (shared.stop_device)(id) {
+                std::thread::sleep(pause);
+                // Until it is gone the number is not given to another device.
+                if !shared.has(nr) {
+                    return;
+                }
+                tracing::warn!(dev_id = id, %error, "failed to stop ublk device, trying again");
+                pause = (pause * 2).min(Duration::from_secs(10));
             }
         };
         if let Err(error) = std::thread::Builder::new().name("ublk-stop".into()).spawn(stop) {

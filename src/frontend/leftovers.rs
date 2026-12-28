@@ -9,7 +9,7 @@ use libublk::ctrl::UblkCtrl;
 
 use crate::error::{OnyxError, OnyxResult};
 use crate::frontend::devices::LINKS;
-use crate::frontend::links;
+use crate::frontend::{control, links};
 use crate::frontend::ublk::DEVICE_NAME_PREFIX;
 
 const DEVICES: &str = "/sys/class/ublk-char";
@@ -24,17 +24,63 @@ pub struct Leftovers {
     pub failed: Vec<(u32, OnyxError)>,
 }
 
+/// "ox"
+const MARK: u64 = 0x6f78;
+/// Of Linux.
+const PID_BITS: u32 = 22;
+const START_BITS: u32 = 26;
+
+/// A process, also when another one has its number later on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Server {
+    pid: u32,
+    /// When it started, in ticks. As much of it as there is room for: a week.
+    started: u32,
+}
+
+impl Server {
+    /// `None` if there is no such process, or if it has ended.
+    fn find(pid: u32) -> Option<Self> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name before that can have anything in it.
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        let state = fields.next()?;
+        let started: u64 = fields.nth(18)?.parse().ok()?;
+        let started = (started & ((1 << START_BITS) - 1)) as u32;
+        (!["Z", "X"].contains(&state)).then_some(Self { pid, started })
+    }
+
+    fn mark(self) -> u64 {
+        MARK << 48 | u64::from(self.pid) << START_BITS | u64::from(self.started)
+    }
+
+    /// The one that serves a device with this mark. `None` if it is not one of ours.
+    fn in_mark(mark: u64) -> Option<Self> {
+        let pid = (mark >> START_BITS) as u32 & ((1 << PID_BITS) - 1);
+        let started = mark as u32 & ((1 << START_BITS) - 1);
+        (mark >> 48 == MARK).then_some(Self { pid, started })
+    }
+}
+
+/// The kernel keeps this number with a device, for whoever made it: that it is ours, and which
+/// process serves it.
+pub(super) fn mark() -> u64 {
+    let pid = std::process::id();
+    Server::find(pid).unwrap_or(Server { pid, started: 0 }).mark()
+}
+
 /// Delete the devices that no engine serves any more. The others are not touched.
 pub fn remove_leftovers() -> Leftovers {
     let mut leftovers = Leftovers::default();
     for id in device_ids(Path::new(DEVICES)) {
         let node = PathBuf::from(format!("/dev/ublkc{id}"));
-        // Where libublk writes down what it made.
+        // Where libublk writes down what it made. Our devices had no mark at first.
         let state = PathBuf::from(format!("{}/{id:04}.json", UblkCtrl::run_dir()));
-        let deleted = match look_at(&node, &state) {
+        let server = control::info(id).ok().and_then(|info| Server::in_mark(info.ublksrv_flags));
+        let deleted = match look_at(&node, server, &state) {
             Ok(Device::Left(_node)) => {
                 let unlinked = links::remove(Path::new(LINKS), id);
-                unlinked.map_err(OnyxError::from).and_then(|()| delete(id))
+                unlinked.map_err(OnyxError::from).and_then(|()| delete(id, &state))
             }
             Ok(Device::InUse) => {
                 leftovers.in_use += 1;
@@ -64,12 +110,16 @@ enum Device {
     Foreign,
 }
 
-fn look_at(node: &Path, state: &Path) -> OnyxResult<Device> {
-    if !is_ours(state) {
+fn look_at(node: &Path, server: Option<Server>, state: &Path) -> OnyxResult<Device> {
+    if server.is_none() && !is_ours(state) {
         return Ok(Device::Foreign);
     }
     // One process at a time can open it, and whoever serves a device has it open.
     match File::open(node) {
+        Ok(node) if server.is_some() => {
+            let lives = server.is_some_and(|server| Server::find(server.pid) == Some(server));
+            Ok(if lives { Device::Foreign } else { Device::Left(node) })
+        }
         // The state is written after the device was made. An older one is about an earlier
         // device with this number, and this one may be about to be served.
         Ok(node) if state.metadata()?.modified()? < node.metadata()?.modified()? => {
@@ -89,12 +139,9 @@ fn is_ours(state: &Path) -> bool {
     name.is_some_and(|name| name.starts_with(DEVICE_NAME_PREFIX))
 }
 
-fn delete(id: u32) -> OnyxResult<()> {
-    let failed = |error| OnyxError::Ublk(format!("cannot delete it: {error:?}"));
-    let ctrl = UblkCtrl::new_simple(id as i32).map_err(failed)?;
-    // The other way waits until the last user has closed the block device, and a file system
-    // may still be mounted on it.
-    ctrl.del_dev_async().map_err(failed)?;
+fn delete(id: u32, state: &Path) -> OnyxResult<()> {
+    control::delete(id)?;
+    let _ = std::fs::remove_file(state);
     if exists(id) {
         return Err(OnyxError::Ublk("it is still there after it was deleted".into()));
     }
@@ -126,7 +173,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (node, state) = (dir.path().join("ublkc3"), dir.path().join("0003.json"));
         std::fs::write(&node, "").unwrap();
-        assert!(matches!(look_at(&node, &state), Ok(Device::Foreign)), "no state");
+        assert!(matches!(look_at(&node, None, &state), Ok(Device::Foreign)), "no state");
         for (text, ours) in [
             ("", false),
             ("{}", false),
@@ -134,12 +181,38 @@ mod tests {
             (r#"{"target": {"tgt_type": "onyx-v"}}"#, true),
         ] {
             std::fs::write(&state, text).unwrap();
-            let device = look_at(&node, &state).unwrap();
+            let device = look_at(&node, None, &state).unwrap();
             assert_eq!(matches!(device, Device::Left(_)), ours, "{text}: {device:?}");
             assert_eq!(matches!(device, Device::Foreign), !ours, "{text}: {device:?}");
         }
         std::fs::remove_file(&node).unwrap();
-        assert!(look_at(&node, &state).is_err());
+        assert!(look_at(&node, None, &state).is_err());
+    }
+
+    #[test]
+    fn a_marked_device_is_left_when_its_process_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, state) = (dir.path().join("ublkc3"), dir.path().join("0003.json"));
+        std::fs::write(&node, "").unwrap();
+        assert_eq!(Server::in_mark(0), None);
+        assert_eq!(Server::in_mark(0xbeef), None);
+        let own = Server::in_mark(mark()).unwrap();
+        assert_eq!(own.pid, std::process::id());
+        let look = |server: Server| look_at(&node, Some(server), &state).unwrap();
+        assert!(matches!(look(own), Device::Foreign), "being made");
+        let mut process = std::process::Command::new("sleep").arg("100").spawn().unwrap();
+        let other = Server::find(process.id()).unwrap();
+        assert_eq!(Server::in_mark(other.mark()), Some(other));
+        assert!(matches!(look(other), Device::Foreign));
+        let earlier = Server { started: other.started.wrapping_sub(1), ..other };
+        assert!(matches!(look(earlier), Device::Left(_)), "another process has its number");
+        process.kill().unwrap();
+        // It has ended, but nobody has asked for its status yet.
+        while matches!(look(other), Device::Foreign) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        process.wait().unwrap();
+        assert!(matches!(look(other), Device::Left(_)));
     }
 
     #[test]
@@ -151,7 +224,7 @@ mod tests {
         let written = state.metadata().unwrap().modified().unwrap();
         for (later, being_made) in [(1, true), (0, false)] {
             made.set_modified(written + Duration::from_millis(later)).unwrap();
-            let device = look_at(&node, &state).unwrap();
+            let device = look_at(&node, None, &state).unwrap();
             assert_eq!(matches!(device, Device::Foreign), being_made, "{later}: {device:?}");
         }
     }

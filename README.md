@@ -20,6 +20,8 @@ For the current functional audit and PBA/dedup mechanism map, see [docs/onyx-fun
 - **Garbage collection** &mdash; background dead-block scanner and rewriter with back-pressure control
 - **Purpose-built metadata engine** &mdash; in-tree [onyx-metadb](metadb/) (paged COW radix L2P + paged-array refcount + cuckoo dedup_index) with group-commit transactions and per-shard apply lanes; recovery replays the LV2 write buffer (no separate metadb WAL)
 - **Userspace RAID backend** &mdash; in-tree [onyx-chunklet](chunklet/) carves RAID6/RAID10 logical disks from one pool over the raw NVMe; full-stripe writes avoid parity RMW, and metadb persists on its own mirrored meta LD (any single member disk can fail without losing metadata). A cross-process `flock` on the pool devices rejects a second opener
+- **Silent corruption** &mdash; a disk that returns wrong data without an error is noticed by a checksum, the right data is computed from the parity (LV3) or taken from the other copy (metadata, log), returned, and written back. All of LV3 and the metadata is read once in `chunklet.scrub_lap_days` (7), so that damage in data nobody reads is found while there is still redundancy
+- **Full pool** &mdash; a write is only accepted when LV3 has room for it; otherwise it waits up to `storage.no_space_wait_secs` (60) and fails with `ENOSPC`. What was accepted can always be stored, also after a crash
 - **Crash consistency** &mdash; LV2 write-buffer sync-before-ack; metadb commits publish L2P remaps and verified dedup promotes atomically, with checkpoint/watermark based ring release
 - **High-performance write path** &mdash; staging channel + write thread batch (encode/CRC off hot path), jemalloc, DashMap 256-shard indices, per-shard backpressure
 - **Retired PBA reclaim** &mdash; committed dead PBAs are retired first, then reclaimed only after refcount, hazard, and a fold-consistent blockmap/l2p-buffer confirmation scan plus a reclaim-age grace; metadb lineage `FreePbas` are surfaced as `rc == 0` candidates and routed through the same retire&rarr;reclaim path (not direct-freed), since the `rc == 0` proof does not cover rc-untracked packed/multi-LBA L2P sharing
@@ -61,6 +63,7 @@ onyx-metadb (in-tree; persists on a chunklet meta LD when [meta] backend = "chun
 ├── src/           Rust storage engine
 ├── config/        Engine configuration
 ├── tests/         Rust integration / correctness tests
+├── longrun/       Days of load on a running engine, every block compared (acceptance run)
 └── dashboard/     Control plane subproject
     ├── backend/   Go API, RBAC, audit, Onyx/dm/LVM adapters
     ├── frontend/  Vue 3 + Bootstrap management UI

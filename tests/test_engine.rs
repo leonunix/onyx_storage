@@ -908,6 +908,129 @@ fn blocks(engine: &OnyxEngine, vol: &str, lbas: &[u64]) -> Vec<u8> {
     lbas.iter().map(|lba| vol.read(lba * 4096, 4096).unwrap()[0]).collect()
 }
 
+/// The flusher has a write in hand when its block is discarded. It must not bring it back.
+#[test]
+#[serial]
+fn a_discard_takes_back_what_the_flusher_has_in_hand() {
+    use onyx_storage::buffer::flush::*;
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("hand", 64 * 4096, CompressionAlgo::Lz4).unwrap();
+    [0, 20].iter().for_each(|&lba| device_write(&engine, "hand", lba, 1));
+    assert!(wait_for_flush(engine.buffer_pool().unwrap(), 10_000));
+
+    // Not flushed at all yet.
+    let stage = FlushFailStage::BeforeIoWrite;
+    install_test_failpoint("hand", Lba(20), stage, None);
+    device_write(&engine, "hand", 20, 2);
+    thread::sleep(Duration::from_millis(100));
+    engine.zone_manager().unwrap().submit_discard("hand", Lba(20), 1).unwrap();
+    clear_test_failpoint("hand", Lba(20), stage);
+    assert_eq!(blocks(&engine, "hand", &[0, 20]), [1, 0]);
+    assert!(wait_for_flush(engine.buffer_pool().unwrap(), 10_000));
+    assert_eq!(blocks(&engine, "hand", &[0, 20]), [1, 0]);
+
+    // The flusher has seen that it is the latest, and is about to commit it.
+    let paused = install_test_packed_pause_hook("hand");
+    device_write(&engine, "hand", 0, 2);
+    assert!(wait_for_test_packed_pause_hit(&paused, Duration::from_secs(10)));
+    thread::scope(|scope| {
+        let zones = engine.zone_manager().unwrap();
+        let discard = scope.spawn(|| zones.submit_discard("hand", Lba(0), 1).unwrap());
+        thread::sleep(Duration::from_millis(200));
+        assert!(!discard.is_finished(), "the commit is still under way");
+        release_test_packed_pause_hook(&paused);
+    });
+    clear_test_packed_pause_hook();
+    assert_eq!(blocks(&engine, "hand", &[0]), [0]);
+    assert!(wait_for_flush(engine.buffer_pool().unwrap(), 10_000));
+    assert_eq!(blocks(&engine, "hand", &[0, 20]), [0, 0]);
+}
+
+/// Writes and discards in quick succession, of contents that repeat, with snapshots now and
+/// then. A block reads as its last write or discard at any time.
+#[test]
+fn what_was_discarded_stays_away() {
+    const THREADS: u64 = 6;
+    const BLOCKS: u64 = 40;
+    let (mut config, _md, _bf, _df) = make_config_with_buffer_shards(2);
+    config.dedup.rescan_interval_ms = 5;
+    config.dedup.cold_tail_max_per_cycle = 4096;
+    config.storage.read_pool_workers = 2;
+    config.gc.scan_interval_ms = 20;
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("v", THREADS * BLOCKS * 4096, CompressionAlgo::Lz4).unwrap();
+    let created_at = engine.list_volumes().unwrap()[0].created_at;
+    let snapshots = std::sync::atomic::AtomicBool::new(false);
+    let until = Instant::now() + Duration::from_secs(6);
+    let models: Vec<Vec<u8>> = thread::scope(|scope| {
+        let (engine, snapshots) = (&engine, &snapshots);
+        let writers: Vec<_> = (0..THREADS)
+            .map(|nr| {
+                scope.spawn(move || {
+                    let zones = engine.zone_manager().unwrap();
+                    let vol = engine.open_volume("v").unwrap();
+                    let mut random = 0x9E37_79B9 * (nr + 1);
+                    let mut next = |below: u64| {
+                        random ^= random << 13;
+                        random ^= random >> 7;
+                        random ^= random << 17;
+                        random % below
+                    };
+                    let mut model = vec![0u8; BLOCKS as usize];
+                    // Discards that had to wait for a snapshot: old data may still be there.
+                    let mut vague = vec![false; BLOCKS as usize];
+                    while Instant::now() < until {
+                        let from = next(BLOCKS);
+                        let lbas = (1 + next(8)).min(BLOCKS - from);
+                        let at = Lba(nr * BLOCKS + from);
+                        let range = from as usize..(from + lbas) as usize;
+                        if next(3) == 0 {
+                            let before = snapshots.load(Ordering::SeqCst);
+                            zones.submit_discard("v", at, lbas).unwrap();
+                            let waits = before || snapshots.load(Ordering::SeqCst);
+                            model[range.clone()].fill(0);
+                            vague[range.clone()].fill(waits);
+                        } else {
+                            let byte = 1 + next(5) as u8;
+                            let data = vec![byte; lbas as usize * 4096];
+                            zones.submit_write("v", at, lbas as u32, &data, created_at).unwrap();
+                            model[range.clone()].fill(byte);
+                            vague[range.clone()].fill(false);
+                        }
+                        let from = next(BLOCKS);
+                        let seen = vol.read((nr * BLOCKS + from) * 4096, 4096).unwrap()[0];
+                        let from = from as usize;
+                        assert!(seen == model[from] || vague[from], "{nr}/{from}: {seen}, not {}", model[from]);
+                        if next(50) == 0 {
+                            thread::sleep(Duration::from_millis(next(20)));
+                        }
+                    }
+                    model
+                })
+            })
+            .collect();
+        for nr in 0.. {
+            thread::sleep(Duration::from_millis(500));
+            if Instant::now() >= until {
+                break;
+            }
+            snapshots.store(true, Ordering::SeqCst);
+            engine.create_snapshot("v", &format!("s{nr}")).unwrap();
+            snapshots.store(false, Ordering::SeqCst);
+        }
+        writers.into_iter().map(|writer| writer.join().unwrap()).collect()
+    });
+    let expected = models.concat();
+    let all: Vec<u64> = (0..THREADS * BLOCKS).collect();
+    assert_eq!(blocks(&engine, "v", &all), expected);
+    assert!(wait_for_flush(engine.buffer_pool().unwrap(), 10_000));
+    assert_eq!(blocks(&engine, "v", &all), expected);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(blocks(&engine, "v", &all), expected);
+}
+
 /// A snapshot waits for the write buffer, and writes go on meanwhile. None of those may be
 /// in it: the flusher does not keep their order, so some would be without earlier ones.
 #[test]

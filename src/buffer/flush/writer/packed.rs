@@ -50,6 +50,7 @@ impl BufferFlusher {
 
         let locks: Vec<_> = vol_ids.iter().map(|vid| lifecycle.get_lock(vid)).collect();
         let _guards: Vec<_> = locks.iter().map(|l| l.read().unwrap()).collect();
+        let _under_way = pool.enter_commit();
 
         // Same-LBA concurrent commits are arbitrated by metadb's
         // per-LBA seq_guard CAS; no onyx-side stripe lock here.

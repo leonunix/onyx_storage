@@ -1546,6 +1546,7 @@ struct BufferShard {
     lba_index: DashMap<LbaKey, Arc<PendingEntry>, FastHasher>,
     latest_lba_seq: DashMap<LbaKey, (u64, u64), FastHasher>,
     write_holds: Arc<WriteHolds>,
+    room: Arc<room::Lv3Room>,
     /// The `latest_lba_seq` from before a hold, where there is a later one.
     before_hold: DashMap<LbaKey, (u64, u64), FastHasher>,
     pending_lba_buckets: DashMap<PendingBucketKey, AtomicU32, FastHasher>,
@@ -1654,6 +1655,19 @@ struct BufferShard {
     lv2_arena: OnceLock<Arc<SlabArena>>,
 }
 
+/// Deleted volumes since the engine started: the last generation of each name. A write to one
+/// of them may still be under way when a new volume has the name. It must not get a higher seq
+/// than the writes of that one: it would be taken for the newest, and then be dropped for its
+/// generation.
+#[derive(Default)]
+struct GoneVolumes(HashMap<String, u64>);
+
+impl GoneVolumes {
+    fn has(&self, vol_id: &str, vol_created_at: u64) -> bool {
+        self.0.get(vol_id).is_some_and(|last| vol_created_at <= *last)
+    }
+}
+
 pub struct WriteBufferPool {
     root_device: Arc<dyn BlockBackend>,
     shards: Vec<BufferShardHandle>,
@@ -1664,8 +1678,13 @@ pub struct WriteBufferPool {
     /// `publish_prepared`; frontier sampling takes the write side. This keeps
     /// concurrent appenders parallel while preventing a checkpoint from
     /// mistaking an allocated-but-not-yet-visible seq for an applied gap.
-    frontier_gate: parking_lot::RwLock<()>,
+    frontier_gate: parking_lot::RwLock<GoneVolumes>,
     write_holds: Arc<WriteHolds>,
+    /// See `trims`.
+    commits: trims::UnderWay,
+    moves: trims::UnderWay,
+    discarding: trims::Discarding,
+    room: Arc<room::Lv3Room>,
     append_order_stripes: Box<[AppendOrderStripe]>,
     routing_zone_size_blocks: u64,
     ready_rx: Receiver<u64>,
@@ -2067,8 +2086,12 @@ mod holds;
 pub(crate) use holds::WriteHold;
 mod pacing;
 mod pool;
+mod room;
+pub use room::RoomSnapshot;
+pub(crate) use room::{Request, Room};
 mod shard;
 mod staging;
+mod trims;
 
 #[cfg(test)]
 mod crash_model;

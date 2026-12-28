@@ -98,6 +98,19 @@ pub struct SnapshotRestoreStats {
     pub lbas_deleted: u64,
 }
 
+/// Result of [`MetaStore::check_meta_pages`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetaCheck {
+    /// Pages looked at.
+    pub checked: u64,
+    /// Of which a copy was damaged or out of date, and was overwritten with the good one.
+    pub repaired: u64,
+    /// What has no good copy, or several that differ and do not tell which one is right.
+    pub bad: Vec<String>,
+    /// Where to go on. `None`: that was all.
+    pub next: Option<u64>,
+}
+
 /// Result for each dedup hit in a batched `atomic_batch_dedup_hits` call.
 #[derive(Debug, Clone, Copy)]
 pub enum DedupHitResult {
@@ -882,6 +895,50 @@ impl MetaStore {
     /// blockmap entry references a PBA inside it.
     pub fn referenced_extents(&self, extents: &[(Pba, u32)]) -> OnyxResult<Vec<bool>> {
         self.backend.referenced_extents(extents)
+    }
+
+    /// Compare the copies that the meta LD keeps of all metadata, from metadb page `from` on,
+    /// and overwrite what is damaged or out of date with the good one. Looks at about `budget`
+    /// pages of 4 KiB; go on with [`MetaCheck::next`]. From 0 on it starts with what is not a
+    /// page: superblock, volume catalog, lifecycle journal.
+    ///
+    /// For a scrub in the background. Everything else can go on meanwhile, only writes to the
+    /// 64 pages that are just compared wait. With the file backend, or if the meta LD is not
+    /// a mirror, it finds damage but repairs nothing.
+    pub fn check_meta_pages(&self, from: u64, budget: usize) -> OnyxResult<MetaCheck> {
+        self.backend.check_meta_pages(from, budget)
+    }
+
+    /// Whether [`Self::check_meta_pages`] looks at the page at `offset` of the meta LD. `None`:
+    /// there is no page, but something else.
+    pub fn is_meta_page_in_use(&self, offset: u64) -> Option<bool> {
+        self.backend.is_meta_page_in_use(offset)
+    }
+
+    /// Pages of metadata of which one copy was damaged, or older than the other, and was
+    /// overwritten with the good one, since the start: when read, and by
+    /// [`Self::check_meta_pages`].
+    pub fn meta_pages_repaired(&self) -> u64 {
+        self.backend.meta_pages_repaired()
+    }
+
+    /// Pages of metadata that have no good copy, as far as somebody has looked.
+    pub fn meta_pages_bad(&self) -> usize {
+        self.backend.meta_pages_bad()
+    }
+
+    /// Every unit that a volume or a snapshot has in one of `extents`, once, as one of its
+    /// mappings. One scan of all mappings, from up to `threads` threads.
+    ///
+    /// By the time the caller looks at a unit it can be gone, and its blocks have something else,
+    /// unless they were pinned before this call.
+    pub fn units_on(
+        &self,
+        extents: &[(Pba, u32)],
+        threads: usize,
+        is_wanted: &(dyn Fn() -> bool + Sync),
+    ) -> OnyxResult<Vec<BlockmapValue>> {
+        self.backend.units_on(extents, threads, is_wanted)
     }
 
     pub fn count_blockmap_refs_for_pba(&self, target_pba: Pba) -> OnyxResult<u32> {

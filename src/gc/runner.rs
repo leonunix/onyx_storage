@@ -230,6 +230,7 @@ impl GcRunner {
             let pba_lifecycle = pba_lifecycle.clone();
             let config = config.clone();
             let running = running.clone();
+            let buffer_pool = buffer_pool.clone();
             let handle = thread::Builder::new()
                 .name(format!("gc-reclaim-{worker}"))
                 .spawn(move || {
@@ -244,6 +245,7 @@ impl GcRunner {
                         &meta,
                         &allocator,
                         &pba_lifecycle,
+                        &buffer_pool,
                         &config,
                         &running,
                     );
@@ -295,6 +297,7 @@ impl GcRunner {
         meta: &MetaStore,
         allocator: &SpaceAllocator,
         pba_lifecycle: &PbaLifecycle,
+        buffer_pool: &WriteBufferPool,
         config: &ArcSwap<GcConfig>,
         running: &AtomicBool,
     ) {
@@ -331,6 +334,9 @@ impl GcRunner {
                     && reclaim_parallel_enabled()
                 {
                     background::sleep(running, PARALLEL_RECLAIM_IDLE);
+                    if buffer_pool.waits_for_retired_blocks() {
+                        break;
+                    }
                 }
             }
         }
@@ -944,6 +950,7 @@ impl GcRunner {
                 meta,
                 lifecycle,
                 Some(&allocator.hazards()),
+                metrics,
             ) {
                 Ok(rewritten) => {
                     metrics

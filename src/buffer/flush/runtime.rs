@@ -99,6 +99,9 @@ impl DrainProgress {
 }
 
 impl BufferFlusher {
+    /// Nothing gives space back during a drain, and everything was tried again several times.
+    const GIVE_UP_WITHOUT_ROOM_AFTER: Duration = Duration::from_secs(5);
+
     /// Writer channel capacity — one full writer batch. Tests shrink it so the
     /// shared compress pool's lane inbox (`flush-compress-nonblocking`) is
     /// exercised end to end.
@@ -1141,7 +1144,13 @@ impl BufferFlusher {
             let pending = pool.pending_count();
             let now = std::time::Instant::now();
             let elapsed = now.saturating_duration_since(started_at);
-            match progress.observe(pending, now) {
+            let mut verdict = progress.observe(pending, now);
+            let lacks_room = progress.stall_elapsed(now) >= Self::GIVE_UP_WITHOUT_ROOM_AFTER
+                && pool.lacks_room();
+            if lacks_room && matches!(verdict, DrainVerdict::Continue | DrainVerdict::Log) {
+                verdict = DrainVerdict::Stalled;
+            }
+            match verdict {
                 DrainVerdict::Continue => {}
                 DrainVerdict::Log => {
                     let rate = if elapsed.as_secs_f64() > 0.0 {
@@ -1176,6 +1185,7 @@ impl BufferFlusher {
                         elapsed,
                         timed_out: false,
                         stalled: false,
+                        lacks_room: false,
                     };
                     self.running.store(false, Ordering::Relaxed);
                     self.join_lanes();
@@ -1187,6 +1197,7 @@ impl BufferFlusher {
                         pending,
                         pending_at_start,
                         stalled,
+                        lacks_room,
                         no_progress_ms = progress.stall_elapsed(now).as_millis() as u64,
                         stall_budget_ms = budget.stall.as_millis() as u64,
                         duration_ms = elapsed.as_millis() as u64,
@@ -1198,6 +1209,7 @@ impl BufferFlusher {
                         elapsed,
                         timed_out: true,
                         stalled,
+                        lacks_room,
                     };
                     self.running.store(false, Ordering::Relaxed);
                     self.join_lanes();

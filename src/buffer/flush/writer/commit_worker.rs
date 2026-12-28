@@ -815,7 +815,7 @@ impl BufferFlusher {
         }
 
         if !pending_dedup.is_empty() {
-            Self::dispatch_dedup_hit_jobs(pending_dedup, meta, lifecycle, metrics);
+            Self::dispatch_dedup_hit_jobs(pending_dedup, pool, meta, lifecycle, metrics);
         }
 
         if !pending_packed.is_empty() {
@@ -835,8 +835,48 @@ impl BufferFlusher {
         }
     }
 
+    /// Remap `hits` to the blocks they were found to repeat. A hit that is not the latest of
+    /// its block any more is left out: there was a later write, or a discard. It counts as
+    /// accepted, as nothing is left to do for it.
+    pub(in crate::buffer::flush) fn commit_latest_hits(
+        pool: &WriteBufferPool,
+        meta: &MetaStore,
+        (vol_id, vol_created_at): (&VolumeId, u64),
+        hits: &[(Lba, BlockmapValue, ContentHash)],
+        promote_entries: &[(ContentHash, DedupEntry)],
+        seqs: &[u64],
+    ) -> OnyxResult<(Vec<DedupHitResult>, HashMap<Pba, RemapCleanup>)> {
+        let _under_way = pool.enter_commit();
+        let is_latest: Vec<bool> = hits
+            .iter()
+            .zip(seqs)
+            .map(|((lba, ..), &seq)| pool.is_latest_lba_seq(&vol_id.0, *lba, seq, vol_created_at))
+            .collect();
+        if !is_latest.contains(&false) {
+            return meta.atomic_batch_dedup_hits_with_promote(vol_id, hits, promote_entries, seqs);
+        }
+        let (hits, seqs): (Vec<_>, Vec<_>) = hits
+            .iter()
+            .zip(seqs)
+            .zip(&is_latest)
+            .filter_map(|((&hit, &seq), latest)| latest.then_some((hit, seq)))
+            .unzip();
+        let (results, newly_zeroed) =
+            meta.atomic_batch_dedup_hits_with_promote(vol_id, &hits, promote_entries, &seqs)?;
+        let mut results = results.into_iter();
+        let results = is_latest
+            .into_iter()
+            .map(|latest| match latest {
+                true => results.next().unwrap_or(DedupHitResult::Rejected),
+                false => DedupHitResult::Accepted(None),
+            })
+            .collect();
+        Ok((results, newly_zeroed))
+    }
+
     pub(in crate::buffer::flush) fn dispatch_dedup_hit_jobs(
         jobs: Vec<DedupHitCommitJob>,
+        pool: &WriteBufferPool,
         meta: &MetaStore,
         lifecycle: &VolumeLifecycleManager,
         metrics: &EngineMetrics,
@@ -873,7 +913,8 @@ impl BufferFlusher {
                 if !generation_matches {
                     return Err(crate::error::OnyxError::VolumeDeleted(vol_id_str.clone()));
                 }
-                meta.atomic_batch_dedup_hits_with_promote(&vol_id, &hits, &promote_entries, &seqs)
+                let volume = (&vol_id, vol_created_at);
+                Self::commit_latest_hits(pool, meta, volume, &hits, &promote_entries, &seqs)
             });
             Self::record_elapsed(&metrics.dedup_hit_commit_ns, service_start);
             Self::record_commit_worker_service(metrics, service_start);

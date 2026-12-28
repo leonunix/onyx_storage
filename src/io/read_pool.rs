@@ -48,6 +48,7 @@ use crate::error::{OnyxError, OnyxResult};
 use crate::io::aligned::AlignedBuf;
 use crate::io::block_backend::BlockBackend;
 use crate::io::device::RawDevice;
+use crate::io::repair;
 use crate::io::uring::{IoUringSession, UringOp};
 use crate::mem::scratch::{recycle_vec, Scratch, ScratchSet};
 use crate::meta::schema::BlockmapValue;
@@ -147,6 +148,21 @@ impl ReadRequest {
 
     fn start_pba(&self) -> crate::types::Pba {
         self.mapping.pba
+    }
+
+    /// What `raw` should have been, with a wrong checksum in it. See [`repair`].
+    fn read_again(
+        &self,
+        device: &dyn BlockBackend,
+        offset: u64,
+        raw: &[u8],
+        metrics: &EngineMetrics,
+    ) -> Option<AlignedBuf> {
+        match &self.raw_extent {
+            Some(mappings) => repair::reread_raw_extent(device, offset, mappings, raw, metrics),
+            None => repair::reread_unit(device, offset, &self.mapping, metrics)
+                .map(|right| right.data),
+        }
     }
 
     fn read_size(&self, block_size: usize) -> usize {
@@ -683,6 +699,7 @@ impl ReadPool {
                     &bufs[i].as_slice()[..sizes[i]],
                     sizes[i] as u32,
                     ReadPoolClass::Foreground,
+                    Some((&*inline.backend, (req.start_pba().0 + inline.pba_offset) * bs as u64)),
                 );
                 let failed = result.is_err();
                 results.push(result);
@@ -870,7 +887,19 @@ impl ReadPool {
                     .fetch_add(s.sizes[i] as u64, Ordering::Relaxed);
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 let decode_start = Instant::now();
-                let result = decode_into(&self.metrics, req, staged, dst, bs);
+                let mut result = decode_into(&self.metrics, req, staged, dst, bs, false);
+                if let Err(OnyxError::CrcMismatch { .. }) = &result {
+                    let offset = (req.start_pba().0 + inline.pba_offset) * bs as u64;
+                    let again = match (staged, &*dst) {
+                        (Some(raw), _) => req.read_again(&*inline.backend, offset, raw, &self.metrics),
+                        (None, ForegroundDst::Whole(d)) => {
+                            req.read_again(&*inline.backend, offset, d, &self.metrics)
+                        }
+                        (None, ForegroundDst::Members(_)) => None,
+                    };
+                    let staged = again.as_ref().map(|buf| buf.as_slice()).or(staged);
+                    result = decode_into(&self.metrics, req, staged, dst, bs, true);
+                }
                 crate::diagnostic_metrics! {
                     self.metrics.record_read_pool_decode_ns(
                         ReadPoolClass::Foreground,
@@ -1316,6 +1345,7 @@ fn process_uring_submit(
             scratch.bufs[i].buf.as_slice(),
             exp_bytes,
             class,
+            None,
         );
     }
 }
@@ -1373,6 +1403,7 @@ fn process_backend_submit(
             scratch.bufs[i].buf.as_slice(),
             expected[i],
             class,
+            Some((&**backend, offsets[i])),
         );
     }
 }
@@ -1385,6 +1416,7 @@ fn finish_request(
     buf: &[u8],
     exp_bytes: u32,
     class: ReadPoolClass,
+    device: Option<(&dyn BlockBackend, u64)>,
 ) {
     req.respond(decode_request(
         &ctx.metrics,
@@ -1393,12 +1425,14 @@ fn finish_request(
         buf,
         exp_bytes,
         class,
+        device,
     ));
 }
 
 /// CRC + decompress for one successfully-read buffer, shared by the pool
 /// workers and the inline foreground path. `worker_idx` only labels logs
-/// (`INLINE_WORKER` for the inline path).
+/// (`INLINE_WORKER` for the inline path). `device` and the offset of the read
+/// there are for a unit that has a wrong checksum.
 fn decode_request(
     metrics: &EngineMetrics,
     worker_idx: usize,
@@ -1406,6 +1440,7 @@ fn decode_request(
     buf: &[u8],
     exp_bytes: u32,
     _class: ReadPoolClass,
+    device: Option<(&dyn BlockBackend, u64)>,
 ) -> OnyxResult<Vec<u8>> {
     metrics.lv3_read_ops.fetch_add(1, Ordering::Relaxed);
     metrics
@@ -1418,15 +1453,24 @@ fn decode_request(
     //                      fan out multiple LBAs from one IO.
     #[cfg(any(test, feature = "diagnostic-metrics"))]
     let decode_start = Instant::now();
-    let count_crc_error = counts_as_crc_error(req.purpose);
-    let result = if let Some(mappings) = req.raw_extent.as_ref() {
-        decode_raw_extent(buf, mappings, metrics)
-    } else if req.return_unit {
-        decode_unit_with_crc_accounting(buf, &req.mapping, metrics, count_crc_error)
-            .map(|payload| payload.into_owned())
-    } else {
-        extract_lba_from_compressed_with_crc_accounting(buf, &req.mapping, metrics, count_crc_error)
+    let decode = |buf: &[u8], count_crc_error: bool| {
+        if let Some(mappings) = req.raw_extent.as_ref() {
+            decode_raw_extent(buf, mappings, metrics, count_crc_error)
+        } else if req.return_unit {
+            decode_unit_with_crc_accounting(buf, &req.mapping, metrics, count_crc_error)
+                .map(|payload| payload.into_owned())
+        } else {
+            let mapping = &req.mapping;
+            extract_lba_from_compressed_with_crc_accounting(buf, mapping, metrics, count_crc_error)
+        }
     };
+    // The others look at blocks that may have been given to somebody else meanwhile.
+    let device = device.filter(|_| req.purpose.is_foreground());
+    let mut result = decode(buf, device.is_none() && counts_as_crc_error(req.purpose));
+    if let (Some((device, offset)), Err(OnyxError::CrcMismatch { .. })) = (device, &result) {
+        let again = req.read_again(device, offset, buf, metrics);
+        result = decode(again.as_ref().map_or(buf, |buf| buf.as_slice()), true);
+    }
     if let Err(OnyxError::CrcMismatch { expected, actual }) = &result {
         note_crc_mismatch(metrics, worker_idx, req, *expected, *actual);
     }
@@ -1439,13 +1483,15 @@ fn decode_request(
 /// CRC + decode of one inline foreground read into its host destination.
 /// `staged` is the scratch the device read into; `None` when it read straight
 /// into a whole `dst` (raw bytes, checked in place). Per-LBA hit metrics match
-/// `decode_raw_extent` + `ZoneManager::fan_out_unit`.
+/// `decode_raw_extent` + `ZoneManager::fan_out_unit`. `count_crc_error` as in
+/// [`verify_unit_crc`]: not while the unit may still be repaired.
 fn decode_into(
     metrics: &EngineMetrics,
     req: &ReadRequest,
     staged: Option<&[u8]>,
     dst: &mut ForegroundDst<'_>,
     bs: usize,
+    count_crc_error: bool,
 ) -> OnyxResult<()> {
     let record_lbas = |lbas: usize| {
         metrics
@@ -1459,9 +1505,9 @@ fn decode_into(
         (None, ForegroundDst::Whole(d)) => {
             DIRECT_DMA_READS.fetch_add(1, Ordering::Relaxed);
             match &req.raw_extent {
-                Some(mappings) => verify_raw_extent(d, mappings, metrics),
+                Some(mappings) => verify_raw_extent(d, mappings, metrics, count_crc_error),
                 None => {
-                    verify_unit_crc(d, &req.mapping, metrics, true)?;
+                    verify_unit_crc(d, &req.mapping, metrics, count_crc_error)?;
                     record_lbas(d.len() / bs);
                     Ok(())
                 }
@@ -1469,13 +1515,13 @@ fn decode_into(
         }
         (Some(raw), ForegroundDst::Whole(d)) => match &req.raw_extent {
             Some(mappings) => {
-                verify_raw_extent(raw, mappings, metrics)?;
+                verify_raw_extent(raw, mappings, metrics, count_crc_error)?;
                 STAGED_READS.fetch_add(1, Ordering::Relaxed);
                 d.copy_from_slice(&raw[..d.len()]);
                 Ok(())
             }
             None => {
-                let compressed = verify_unit_crc(raw, &req.mapping, metrics, true)?;
+                let compressed = verify_unit_crc(raw, &req.mapping, metrics, count_crc_error)?;
                 decode_verified_unit_into(compressed, &req.mapping, metrics, d)?;
                 if req.mapping.is_uncompressed() {
                     STAGED_READS.fetch_add(1, Ordering::Relaxed);
@@ -1488,7 +1534,7 @@ fn decode_into(
         },
         (Some(raw), ForegroundDst::Members(members)) => {
             STAGED_READS.fetch_add(1, Ordering::Relaxed);
-            let compressed = verify_unit_crc(raw, &req.mapping, metrics, true)?;
+            let compressed = verify_unit_crc(raw, &req.mapping, metrics, count_crc_error)?;
             let copy_members = |payload: &[u8], members: &mut Vec<(&mut [u8], u16)>| {
                 for (block, offset_in_unit) in members.iter_mut() {
                     let off = *offset_in_unit as usize * bs;
@@ -1667,8 +1713,9 @@ fn decode_raw_extent(
     raw: &[u8],
     mappings: &[BlockmapValue],
     metrics: &EngineMetrics,
+    count_crc_error: bool,
 ) -> OnyxResult<Vec<u8>> {
-    verify_raw_extent(raw, mappings, metrics)?;
+    verify_raw_extent(raw, mappings, metrics, count_crc_error)?;
     Ok(raw[..mappings.len() * BLOCK_SIZE as usize].to_vec())
 }
 
@@ -1678,6 +1725,7 @@ fn verify_raw_extent(
     raw: &[u8],
     mappings: &[BlockmapValue],
     metrics: &EngineMetrics,
+    count_crc_error: bool,
 ) -> OnyxResult<()> {
     let bs = BLOCK_SIZE as usize;
     let expected = mappings.len() * bs;
@@ -1694,7 +1742,9 @@ fn verify_raw_extent(
         let block = &raw[off..end];
         let actual_crc = crc32fast::hash(block);
         if actual_crc != mapping.crc32 {
-            metrics.read_crc_errors.fetch_add(1, Ordering::Relaxed);
+            if count_crc_error {
+                metrics.read_crc_errors.fetch_add(1, Ordering::Relaxed);
+            }
             return Err(OnyxError::CrcMismatch {
                 expected: mapping.crc32,
                 actual: actual_crc,

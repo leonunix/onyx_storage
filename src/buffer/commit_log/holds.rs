@@ -48,6 +48,8 @@ struct Hold {
     discards: Ranges,
     /// The part of them that is being done.
     under_way: Option<(u64, u64)>,
+    /// What has been written to that part since. The discard must leave it alone.
+    newer: Ranges,
 }
 
 /// Disjoint `[start, end)`, by start.
@@ -112,12 +114,29 @@ impl WriteHolds {
     /// A write to `[start, end)` is about to become visible. Returns the first seq of the
     /// volume that has to wait.
     pub(super) fn written(&self, vol_id: &str, start: u64, end: u64) -> Option<u64> {
-        let (from_seq, discarded) =
-            self.with(vol_id, |hold| (hold.from_seq, hold.discards.overlaps(start, end)))?;
+        let (from_seq, discarded) = self.with(vol_id, |hold| {
+            let under_way = hold.under_way.is_some_and(|(from, to)| start < to && from < end);
+            (hold.from_seq, under_way || hold.discards.overlaps(start, end))
+        })?;
         if discarded {
-            self.change(vol_id, |hold| hold.discards.remove(start, end));
+            self.change(vol_id, |hold| {
+                hold.discards.remove(start, end);
+                if hold.under_way.is_some() {
+                    hold.newer.add(start, end);
+                }
+            });
         }
         from_seq
+    }
+
+    /// The first seq of the volume that has to wait.
+    pub(super) fn from_seq(&self, vol_id: &str) -> Option<u64> {
+        self.with(vol_id, |hold| hold.from_seq).flatten()
+    }
+
+    /// Whether this block was written after the discard of it that is under way had come.
+    pub(super) fn is_newer(&self, vol_id: &str, lba: u64) -> bool {
+        self.with(vol_id, |hold| hold.newer.overlaps(lba, lba + 1)) == Some(true)
     }
 
     /// The volume is gone, or gets other contents.
@@ -145,6 +164,7 @@ impl WriteBufferPool {
             from_seq: Some(from_seq),
             discards: Ranges::default(),
             under_way: None,
+            newer: Ranges::default(),
         });
         self.write_holds.any.store(true, Ordering::Release);
         WriteHold { pool: self.clone(), vol_id: vol_id.to_string(), from_seq }
@@ -198,6 +218,7 @@ impl WriteHold {
         const MOST: u64 = 1 << 18;
         let piece = self.pool.write_holds.change(&self.vol_id, |hold| {
             hold.under_way = hold.discards.take(MOST);
+            hold.newer = Ranges::default();
             hold.under_way
         });
         piece.flatten().map(|(start, end)| (Lba(start), end - start))

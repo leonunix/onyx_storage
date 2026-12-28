@@ -8,7 +8,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{BufDescList, UblkDev, UblkIOCtx, UblkQueue};
@@ -20,15 +20,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crossbeam_channel::{Receiver, Sender};
 use io_uring::{opcode, types};
 
-use crate::buffer::pool::BufferAppendTicket;
+use crate::buffer::pool::{BufferAppendTicket, Request};
 use crate::config::UblkConfig;
 use crate::error::{OnyxError, OnyxResult};
 use crate::frontend::devices::{Ready, LINKS};
-use crate::frontend::links;
+use crate::frontend::{control, leftovers, links};
 use crate::io::aligned::AlignedBuf;
 use crate::metrics::VolumeMetrics;
 use crate::types::{Lba, VolumeConfig, VolumeUuid, BLOCK_SIZE, SECTOR_SIZE};
 use crate::worker_queue::{group_sizes, LoadTicket, WorkerQueue};
+use crate::volume::OnyxVolume;
 use crate::zone::manager::ZoneManager;
 
 /// ublk target that routes IO through the ZoneManager
@@ -39,6 +40,7 @@ pub struct OnyxUblkTarget {
     vol_ord: VolumeOrdinal,
     device_size_bytes: u64,
     vol_created_at: u64,
+    served: Arc<OnyxVolume>,
     uuid: VolumeUuid,
 }
 
@@ -48,6 +50,7 @@ struct IoWorkerContext {
     vol_id: String,
     vol_ord: VolumeOrdinal,
     vol_created_at: u64,
+    served: Arc<OnyxVolume>,
     vol_metrics: Arc<VolumeMetrics>,
     block_size: u64,
     sector_size: u64,
@@ -127,11 +130,13 @@ pub fn io_worker_jsq_stats() -> (u64, u64) {
     )
 }
 
-/// Runtime switch `io-write-pool`: every request that is not a READ goes to a
-/// separate pool of `ublk.write_io_workers` threads (`ublk-io-wr-<i>`) instead
-/// of the shared io worker pool, so a host read never queues behind a write.
-/// Off = one pool for both, as before. The write pool exists either way (shared
-/// mode only), so the switch can flip on a live device.
+/// Runtime switch `io-write-pool`: every WRITE goes to a separate pool of
+/// `ublk.write_io_workers` threads (`ublk-io-wr-<i>`) instead of the shared io
+/// worker pool, so a host read never queues behind a write. DISCARDs, which
+/// can take long too, have threads of their own (`ublk-io-trim-<i>`): when
+/// LV3 is full the write pool is full of writes that wait for the space which
+/// a discard gives back. Off = one pool for all, as before. The pools exist
+/// either way (shared mode only), so the switch can flip on a live device.
 ///
 /// Why: a WRITE runs on its io worker until its LV2 append is reserved, and a
 /// full shard ring parks it there (`reserve_append`, ring-space wait) — while
@@ -144,13 +149,14 @@ pub fn io_worker_jsq_stats() -> (u64, u64) {
 /// On by default since 2026-12-23: with the ring full, the longest read of a
 /// read-only client went from 2.2 s to 0.05 s and its p99.9 from 830 to 25 ms.
 static IO_WRITE_POOL: AtomicBool = AtomicBool::new(true);
-/// Requests sent to the write pool.
+/// Requests sent to the write pool or the one for DISCARDs.
 static WRITE_POOL_ROUTED: AtomicU64 = AtomicU64::new(0);
 
 /// Tells our devices from those of other programs (`leftovers.rs`).
 pub(super) const DEVICE_NAME_PREFIX: &str = "onyx-";
 
 const DEFAULT_WRITE_IO_WORKERS: usize = 8;
+const DISCARD_IO_WORKERS: usize = 2;
 
 pub fn io_write_pool_enabled() -> bool {
     IO_WRITE_POOL.load(Ordering::Relaxed)
@@ -169,9 +175,22 @@ pub fn io_write_pool_stats() -> (u64, u64) {
     )
 }
 
-/// Whether a request of `op` belongs on the write pool.
-fn routes_to_write_pool(op: u32, enabled: bool) -> bool {
-    enabled && op != sys::UBLK_IO_OP_READ
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoPool {
+    /// Requests that do not wait for others: READ, and FLUSH, which has nothing left to do.
+    Shared,
+    Write,
+    Discard,
+}
+
+/// Where a request of `op` belongs. `separate`: `io-write-pool` is on.
+fn pool_of(op: u32, separate: bool) -> IoPool {
+    match op {
+        sys::UBLK_IO_OP_READ | sys::UBLK_IO_OP_FLUSH => IoPool::Shared,
+        _ if !separate => IoPool::Shared,
+        sys::UBLK_IO_OP_WRITE => IoPool::Write,
+        _ => IoPool::Discard,
+    }
 }
 
 /// Runtime switch `io-workers-wide`: the shared io worker pool serves with all
@@ -435,13 +454,8 @@ impl IoWorkerContext {
                         tickets,
                     },
                     Err(err) => {
-                        tracing::error!(
-                            lba = start_lba.0,
-                            count = lba_count,
-                            error = %err,
-                            "deferred write failed"
-                        );
-                        IoWorkerResult::Complete(-libc::EIO)
+                        let place = (start_lba.0 * self.block_size, io_bytes);
+                        IoWorkerResult::Complete(write_failed(&err, place))
                     }
                 }
             }
@@ -512,73 +526,14 @@ impl IoWorkerContext {
     }
 
     fn handle_read(&self, offset_bytes: u64, io_bytes: u64, out: &mut [u8]) -> i32 {
-        if offset_bytes % self.block_size == 0 && io_bytes % self.block_size == 0 {
-            let start_lba = Lba(offset_bytes / self.block_size);
-            let lba_count = (io_bytes / self.block_size) as u32;
-            return match self.zone_manager.submit_reads_with_ordinal(
-                &self.vol_id,
-                Some(self.vol_ord),
-                start_lba,
-                lba_count,
-                self.vol_created_at,
-                out,
-            ) {
-                Ok(()) => io_bytes as i32,
-                Err(e) => {
-                    tracing::error!(
-                        start_lba = start_lba.0,
-                        lba_count,
-                        error = %e,
-                        "batched read failed"
-                    );
-                    -(libc::EIO as i32)
-                }
-            };
-        }
-
-        let mut buf_offset = 0usize;
-        let mut remaining = io_bytes;
-        let mut cur_offset = offset_bytes;
-        let mut status = io_bytes as i32;
-
-        while remaining > 0 {
-            let block_lba = Lba(cur_offset / self.block_size);
-            let offset_in_block = (cur_offset % self.block_size) as usize;
-            let avail_in_block = self.block_size as usize - offset_in_block;
-            let copy_len = (remaining as usize).min(avail_in_block);
-
-            match self.zone_manager.submit_read_with_generation(
-                &self.vol_id,
-                block_lba,
-                self.vol_created_at,
-            ) {
-                Ok(Some(data)) => {
-                    let src_end = (offset_in_block + copy_len).min(data.len());
-                    let actual_copy = src_end.saturating_sub(offset_in_block);
-                    if actual_copy > 0 {
-                        out[buf_offset..buf_offset + actual_copy]
-                            .copy_from_slice(&data[offset_in_block..offset_in_block + actual_copy]);
-                    }
-                    if actual_copy < copy_len {
-                        out[buf_offset + actual_copy..buf_offset + copy_len].fill(0);
-                    }
-                }
-                Ok(None) => {
-                    out[buf_offset..buf_offset + copy_len].fill(0);
-                }
-                Err(e) => {
-                    tracing::error!(lba = block_lba.0, error = %e, "read failed");
-                    status = -(libc::EIO as i32);
-                    break;
-                }
+        let (vol_id, generation) = (&self.vol_id, self.vol_created_at);
+        match self.zone_manager.read_bytes(vol_id, self.vol_ord, offset_bytes, generation, out) {
+            Ok(()) => io_bytes as i32,
+            Err(error) => {
+                tracing::error!(offset_bytes, io_bytes, %error, "read failed");
+                -libc::EIO
             }
-
-            buf_offset += copy_len;
-            cur_offset += copy_len as u64;
-            remaining -= copy_len as u64;
         }
-
-        status
     }
 
     fn handle_write(&self, offset_bytes: u64, io_bytes: u64, req: &[u8]) -> i32 {
@@ -592,13 +547,7 @@ impl IoWorkerContext {
                 req,
                 self.vol_created_at,
             ) {
-                tracing::error!(
-                    lba = start_lba.0,
-                    count = lba_count,
-                    error = %e,
-                    "write failed"
-                );
-                -(libc::EIO as i32)
+                write_failed(&e, (offset_bytes, io_bytes))
             } else {
                 io_bytes as i32
             };
@@ -612,36 +561,31 @@ impl IoWorkerContext {
             self.vol_created_at,
         ) {
             Ok(()) => io_bytes as i32,
-            Err(e) => {
-                tracing::error!(offset_bytes, io_bytes, error = %e, "partial write failed");
-                -libc::EIO
-            }
+            Err(e) => write_failed(&e, (offset_bytes, io_bytes)),
         }
     }
 
     fn handle_discard(&self, offset_bytes: u64, io_bytes: u64) -> i32 {
-        let start_lba = Lba(offset_bytes / self.block_size);
-        let lba_count = io_bytes / self.block_size;
-        if lba_count == 0 {
-            return 0;
-        }
-
-        match self
-            .zone_manager
-            .submit_discard(&self.vol_id, start_lba, lba_count)
-        {
+        // It goes by the name of the volume. The handle knows when that is another one's.
+        match self.served.discard(offset_bytes, io_bytes) {
             Ok(()) => io_bytes as i32,
-            Err(e) => {
-                tracing::error!(
-                    lba = start_lba.0,
-                    count = lba_count,
-                    error = %e,
-                    "discard failed"
-                );
-                -(libc::EIO as i32)
+            Err(error) => {
+                tracing::error!(offset_bytes, io_bytes, %error, "discard failed");
+                -libc::EIO
             }
         }
     }
+}
+
+/// What the kernel gets for a write that failed. File systems tell a full device from a
+/// broken one.
+fn write_failed(error: &OnyxError, (offset, bytes): (u64, u64)) -> i32 {
+    if matches!(error, OnyxError::SpaceExhausted) {
+        // The log says when that begins and ends. There can be thousands of these a second.
+        return -libc::ENOSPC;
+    }
+    tracing::error!(offset, bytes, %error, "write failed");
+    -libc::EIO
 }
 
 fn eventfd_write(fd: RawFd) {
@@ -810,7 +754,10 @@ fn spawn_io_workers(
                             front_wait
                                 .record_write_queue_wait(req.queued_at >= idle_since, queue_wait_ns);
                         }
-                        let result = ctx.handle_request(&req, &mut buf);
+                        let result = {
+                            let _request = Request::came_at(req.queued_at);
+                            ctx.handle_request(&req, &mut buf)
+                        };
                         // Free for the next item: what is left (durability
                         // handoff, completion send) does not block.
                         ticket.done();
@@ -1184,11 +1131,68 @@ fn ublk_durability_action(
     }
 }
 
+/// `UblkCtrl::run_target`, but another process starts the device (see [`control`]).
+fn run_target(
+    ctrl: &UblkCtrl,
+    init: impl FnOnce(&mut UblkDev) -> Result<(), UblkError>,
+    serve_queue: impl FnOnce(u16, &UblkDev) + Clone + Send + 'static,
+    is_ready: impl FnOnce(&UblkCtrl),
+) -> OnyxResult<()> {
+    let failed = |what: &str, error: UblkError| OnyxError::Ublk(format!("{what}: {error:?}"));
+    let dev = UblkDev::new(ctrl.get_name(), init, ctrl).map_err(|e| failed("cannot open the device", e))?;
+    let dev = Arc::new(dev);
+
+    let (started, starts) = std::sync::mpsc::channel();
+    let queues: Vec<_> = (0..dev.dev_info.nr_hw_queues)
+        .map(|queue| {
+            let (dev, serve_queue, started) = (dev.clone(), serve_queue.clone(), started.clone());
+            thread::spawn(move || {
+                let _ = started.send((queue, UblkCtrl::init_queue_thread()));
+                drop(started);
+                serve_queue(queue, &dev);
+            })
+        })
+        .collect();
+    drop((serve_queue, started));
+
+    let id = ctrl.dev_info().dev_id;
+    // The kernel waits for all of the queues before it starts the device.
+    let is_hopeless = || queues.iter().any(|queue| queue.is_finished());
+    let start = || {
+        for (queue, tid) in starts {
+            ctrl.set_thread_affinity(queue, tid);
+            ctrl.configure_queue(&dev, queue, tid).map_err(|e| failed("cannot set up a queue", e))?;
+        }
+        ctrl.set_params(&dev.tgt.params).map_err(|e| failed("cannot set the parameters", e))?;
+        control::start(id, &is_hopeless)
+    };
+    let result = start();
+    if result.is_ok() {
+        is_ready(ctrl);
+    } else {
+        // Ends the queues that wait for requests. One of them may only be about to.
+        while !queues.iter().all(|queue| queue.is_finished()) {
+            let _ = ctrl.stop_dev();
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    for queue in queues {
+        if queue.join().is_err() {
+            tracing::error!(dev_id = id, "a queue thread of the ublk device panicked");
+        }
+    }
+    // It may be gone already.
+    let _ = ctrl.stop_dev();
+    result
+}
+
 impl OnyxUblkTarget {
     pub fn new(
         config: &UblkConfig,
         zone_manager: Arc<ZoneManager>,
         vol: &VolumeConfig,
+        served: Arc<OnyxVolume>,
         uuid: VolumeUuid,
     ) -> OnyxResult<Self> {
         let vol_ord = zone_manager.volume_ordinal(&vol.id.0)?;
@@ -1199,19 +1203,15 @@ impl OnyxUblkTarget {
             vol_ord,
             device_size_bytes: vol.size_bytes,
             vol_created_at: vol.created_at,
+            served,
             uuid,
         })
     }
 
     /// Kill a running ublk device by its kernel device ID.
-    /// Safe to call from any thread — creates a temporary control handle.
+    /// Safe to call from any thread.
     pub fn kill_device(dev_id: u32) -> OnyxResult<()> {
-        let ctrl = UblkCtrl::new_simple(dev_id as i32).map_err(|e| {
-            OnyxError::Ublk(format!("failed to open ublk ctrl {}: {:?}", dev_id, e))
-        })?;
-        ctrl.kill_dev()
-            .map_err(|e| OnyxError::Ublk(format!("failed to kill ublk dev {}: {:?}", dev_id, e)))?;
-        Ok(())
+        control::stop(dev_id)
     }
 
     /// Start the ublk device. Blocks until the device is stopped.
@@ -1235,6 +1235,7 @@ impl OnyxUblkTarget {
             // 37 % of that serial thread's CPU on nvme-box, with the two queues
             // fio's CPUs map to at 93-95 % busy.
             .ctrl_flags(sys::UBLK_F_USER_COPY as u64)
+            .ctrl_target_flags(leftovers::mark())
             .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
             .build()
             .map_err(|e| OnyxError::Ublk(format!("failed to create ublk ctrl: {:?}", e)))?;
@@ -1272,6 +1273,7 @@ impl OnyxUblkTarget {
             vol_id: self.vol_id.clone(),
             vol_ord: self.vol_ord,
             vol_created_at: self.vol_created_at,
+            served: self.served.clone(),
             vol_metrics: self.zone_manager.metrics().get_volume_metrics(&self.vol_id),
             block_size: BLOCK_SIZE as u64,
             sector_size: SECTOR_SIZE as u64,
@@ -1316,8 +1318,16 @@ impl OnyxUblkTarget {
         };
         let shared_tx = shared_pool.as_ref().map(|(queue, _)| queue.clone());
 
-        // The write pool (shared mode only); `io-write-pool` decides per request
-        // whether a non-READ goes here or to the shared pool above.
+        // The pools for WRITEs and DISCARDs (shared mode only); `io-write-pool` decides per
+        // request whether it goes there or to the shared pool above.
+        let discard_pool = self.config.shared_io_workers.then(|| {
+            let (queue, receivers) =
+                WorkerQueue::<QueuedIo>::build_load_aware(DISCARD_IO_WORKERS, None);
+            let name = "ublk-io-trim-".to_string();
+            let handles = spawn_io_workers(name, shared_total, worker_ctx.clone(), receivers);
+            (Arc::new(queue), handles)
+        });
+        let discard_tx = discard_pool.as_ref().map(|(queue, _)| queue.clone());
         let write_pool = if self.config.shared_io_workers {
             let total = if self.config.write_io_workers > 0 {
                 self.config.write_io_workers
@@ -1336,7 +1346,7 @@ impl OnyxUblkTarget {
                 workers = total,
                 groups,
                 enabled = io_write_pool_enabled(),
-                "ublk write pool started (non-READ requests when io-write-pool is on)"
+                "ublk write pool started (WRITE requests when io-write-pool is on)"
             );
             Some((Arc::new(queue), handles))
         } else {
@@ -1441,6 +1451,7 @@ impl OnyxUblkTarget {
                 (None, None) => unreachable!("one of the two pools is always present"),
             };
             let write_submit_tx = write_tx.clone();
+            let discard_submit_tx = discard_tx.clone();
             let serves_shared_pool = private_tx.is_none();
             let sinks_for_io = sinks.clone();
             let io_handler = move |q: &UblkQueue, tag: u16, _io: &UblkIOCtx| {
@@ -1533,10 +1544,15 @@ impl OnyxUblkTarget {
                 // (queue, groups to route over, groups at or past which a route
                 // counts as widened). Only the shared pool is ever served
                 // narrower than it was spawned.
-                let (target, active, base) = match write_submit_tx.as_ref() {
-                    Some(write_queue) if routes_to_write_pool(op, io_write_pool_enabled()) => {
+                let own_pool = match pool_of(op, io_write_pool_enabled()) {
+                    IoPool::Shared => None,
+                    IoPool::Write => write_submit_tx.as_ref(),
+                    IoPool::Discard => discard_submit_tx.as_ref(),
+                };
+                let (target, active, base) = match own_pool {
+                    Some(queue) => {
                         WRITE_POOL_ROUTED.fetch_add(1, Ordering::Relaxed);
-                        (write_queue, usize::MAX, usize::MAX)
+                        (queue, usize::MAX, usize::MAX)
                     }
                     _ if serves_shared_pool => (
                         &submit_tx,
@@ -1611,9 +1627,7 @@ impl OnyxUblkTarget {
             ready(id);
         };
 
-        let run_result = sess
-            .run_target(tgt_init, q_handler, dev_handler)
-            .map_err(|e| OnyxError::Ublk(format!("ublk run_target failed: {:?}", e)));
+        let run_result = run_target(&sess, tgt_init, q_handler, dev_handler);
         // `sess` still holds the number.
         let id = sess.dev_info().dev_id;
         if let Err(error) = links::remove(Path::new(LINKS), id) {
@@ -1622,7 +1636,7 @@ impl OnyxUblkTarget {
 
         // Every queue handler is finished, so the last request senders are gone
         // with the handler closure; draining the shared pools now is bounded.
-        for pool in [shared_pool, write_pool].into_iter().flatten() {
+        for pool in [shared_pool, write_pool, discard_pool].into_iter().flatten() {
             let (tx, handles) = pool;
             drop(tx);
             for handle in handles {
@@ -1646,7 +1660,6 @@ mod tests {
     use super::*;
     use crate::buffer::pool::WriteBufferPool;
     use crate::io::device::RawDevice;
-    use std::time::Duration;
 
     /// One queue's sinks wired to a fresh dispatcher pool of `dispatchers`.
     fn durability_rig(
@@ -1671,21 +1684,19 @@ mod tests {
         (sinks, completion_rx, handles)
     }
 
-    /// `io-write-pool` moves everything but READs, and nothing while off: a
-    /// read must never land behind a write in the write pool.
+    /// Only writes wait for space in LV3. Nothing else may have to wait for their threads, least
+    /// of all a discard, which gives some back.
     #[test]
-    fn write_pool_takes_every_non_read_and_only_when_on() {
-        for op in [
-            sys::UBLK_IO_OP_WRITE,
-            sys::UBLK_IO_OP_FLUSH,
-            sys::UBLK_IO_OP_DISCARD,
-            sys::UBLK_IO_OP_WRITE_ZEROES,
+    fn only_writes_go_to_the_write_pool() {
+        for (op, pool) in [
+            (sys::UBLK_IO_OP_READ, IoPool::Shared),
+            (sys::UBLK_IO_OP_FLUSH, IoPool::Shared),
+            (sys::UBLK_IO_OP_WRITE, IoPool::Write),
+            (sys::UBLK_IO_OP_DISCARD, IoPool::Discard),
         ] {
-            assert!(routes_to_write_pool(op, true), "op {op} with the switch on");
-            assert!(!routes_to_write_pool(op, false), "op {op} with the switch off");
+            assert_eq!(pool_of(op, true), pool, "op {op}");
+            assert_eq!(pool_of(op, false), IoPool::Shared, "op {op} with the switch off");
         }
-        assert!(!routes_to_write_pool(sys::UBLK_IO_OP_READ, true));
-        assert!(!routes_to_write_pool(sys::UBLK_IO_OP_READ, false));
     }
 
     /// `io-workers-wide` serves the spawned width only when on, and never

@@ -37,6 +37,28 @@ impl VolumeLifecycleManager {
         f()
     }
 
+    /// `source` stays, and nobody makes or deletes `new` meanwhile.
+    pub fn with_clone_locks<T>(&self, source: &str, new: &str, f: impl FnOnce() -> T) -> T {
+        let (source_lock, new_lock) = (self.lock_for(source), self.lock_for(new));
+        // By name, as everyone does who takes several.
+        match source.cmp(new) {
+            std::cmp::Ordering::Less => {
+                let _source = source_lock.read().unwrap();
+                let _new = new_lock.write().unwrap();
+                f()
+            }
+            std::cmp::Ordering::Equal => {
+                let _both = source_lock.write().unwrap();
+                f()
+            }
+            std::cmp::Ordering::Greater => {
+                let _new = new_lock.write().unwrap();
+                let _source = source_lock.read().unwrap();
+                f()
+            }
+        }
+    }
+
     /// Get the underlying lock Arc for a volume, for callers that need
     /// to hold multiple read locks simultaneously across an operation.
     /// Caller must acquire the read guard and keep both the Arc and guard alive.

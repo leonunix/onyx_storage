@@ -41,7 +41,7 @@ pub struct ChunkletJobView {
     pub ld_id: String,
     /// "running" | "done" | "error".
     pub state: String,
-    /// Result summary when done, error message on failure, empty while running.
+    /// Result summary when done, error message on failure. While running: how far it is, or empty.
     pub detail: String,
 }
 
@@ -89,6 +89,41 @@ fn finish(id: u64, state: &str, detail: String) {
         tracing::error!(job = id, on = %ld_id, "chunklet {kind} job failed: {detail}");
     } else {
         tracing::info!(job = id, on = %ld_id, "chunklet {kind} job done: {detail}");
+    }
+}
+
+/// Of any kind but those in `but`.
+pub(crate) fn is_any_job_running(but: &[&str]) -> bool {
+    let jobs = registry().jobs.lock().unwrap();
+    jobs.values().any(|job| job.state == "running" && !but.contains(&job.kind.as_str()))
+}
+
+/// How far a job is, for as long as it runs.
+pub(crate) fn set_progress(id: u64, detail: String) {
+    if let Some(job) = registry().jobs.lock().unwrap().get_mut(&id) {
+        job.detail = detail;
+    }
+}
+
+/// Run `work` as a job on a thread of its own. It gets the id, and returns the result summary.
+pub(crate) fn spawn_job(
+    kind: &str,
+    target: &str,
+    work: impl FnOnce(u64) -> Result<String, String> + Send + 'static,
+) -> OnyxResult<(u64, std::thread::JoinHandle<()>)> {
+    let id = insert_running(kind, target);
+    let thread = std::thread::Builder::new().name(format!("ck-{kind}-{id}")).spawn(move || {
+        match work(id) {
+            Ok(detail) => finish(id, "done", detail),
+            Err(detail) => finish(id, "error", detail),
+        }
+    });
+    match thread {
+        Ok(thread) => Ok((id, thread)),
+        Err(e) => {
+            finish(id, "error", e.to_string());
+            Err(OnyxError::Io(e))
+        }
     }
 }
 
@@ -316,30 +351,23 @@ pub fn start_drain(pool: &Arc<Pool>, pd: &str) -> OnyxResult<u64> {
     Ok(id)
 }
 
-/// Spawn a background scrub (parity verify + quarantine) of `ld`. Returns the
-/// job id to poll.
+/// Spawn a background scrub of `ld` that only compares the strips. Returns the job id to poll.
+/// For LV3 there is [`crate::chunklet_scrub::ChunkletScrub::scrub_now`], which knows its content.
 pub fn start_scrub(pool: &Arc<Pool>, ld: &str) -> OnyxResult<u64> {
     let ld_id = onyx_chunklet::ops::parse_ld_id(ld)?;
-    let id = insert_running("scrub", ld);
     let pool = pool.clone();
-    std::thread::Builder::new()
-        .name(format!("ck-scrub-{id}"))
-        .spawn(move || {
-            match pool.scrub_ld(ld_id) {
-                Ok(r) => finish(
-                    id,
-                    "done",
-                    format!(
-                        "batches_checked={} mismatches={} marked_bad={} sets_skipped_degraded={}",
-                        r.batches_checked,
-                        r.mismatches.len(),
-                        r.marked_bad,
-                        r.sets_skipped_degraded
-                    ),
-                ),
-                Err(e) => finish(id, "error", e.to_string()),
-            }
-        })
-        .map_err(OnyxError::Io)?;
-    Ok(id)
+    let scrub = move |_| {
+        let r = pool.scrub_ld(ld_id).map_err(|e| e.to_string())?;
+        let undecided = r.mismatches.iter().filter(|m| !m.repaired).count();
+        Ok(format!(
+            "batches_checked={} mismatches={} undecided={undecided} blocks_repaired={} \
+             marked_bad={} sets_skipped_degraded={}",
+            r.batches_checked,
+            r.mismatches.len(),
+            r.repaired,
+            r.marked_bad,
+            r.sets_skipped_degraded
+        ))
+    };
+    spawn_job("scrub", ld, scrub).map(|(id, _)| id)
 }

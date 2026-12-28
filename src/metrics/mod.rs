@@ -564,6 +564,15 @@ pub struct EngineMetrics {
     pub read_crc_errors_foreground: AtomicU64,
     pub dedup_verify_mismatches: AtomicU64,
     pub read_crc_errors_dedup_scanner: AtomicU64,
+    /// Units in LV3 with a wrong checksum whose content was found with the parity.
+    pub lv3_units_repaired: AtomicU64,
+    /// The same without success: that data is lost. Once for every read that finds it.
+    pub lv3_units_damaged: AtomicU64,
+    /// Units that were right when they were read once more.
+    pub lv3_units_reread: AtomicU64,
+    /// Blocks, parity included, that were written again for that, and those that did not take it.
+    pub lv3_blocks_repaired: AtomicU64,
+    pub lv3_blocks_not_repaired: AtomicU64,
     pub read_decompress_errors: AtomicU64,
     /// `ZoneManager::submit_reads` timing breakdown. `*_calls` increments once
     /// per outer `submit_reads` invocation; the three `*_ns` counters split

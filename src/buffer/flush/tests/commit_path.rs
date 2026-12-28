@@ -627,7 +627,7 @@ fn commit_worker_publishes_candidates_before_post_commit() {
 
 #[test]
 fn commit_worker_batches_dedup_hit_jobs_and_splits_responses() {
-    let (meta, _pool, lifecycle, _allocator, _io, metrics, _meta_dir, _buf, _data) =
+    let (meta, pool, lifecycle, _allocator, _io, metrics, _meta_dir, _buf, _data) =
         setup_flush_test_env();
     let vol = VolumeId("flush-race".into());
     let vol_created_at = meta.get_volume(&vol).unwrap().unwrap().created_at;
@@ -644,37 +644,42 @@ fn commit_worker_batches_dedup_hit_jobs_and_splits_responses() {
     };
     meta.set_refcount(target.pba, 1).unwrap();
 
+    // 710 has a later write, and 711 was discarded.
+    for (lba, seq) in [(700, 1), (701, 2), (710, 9)] {
+        pool.note_latest_lba_seq_for_test(&vol.0, Lba(lba), seq, vol_created_at);
+    }
+
     let (response_tx_1, response_rx_1) = bounded(1);
     let (response_tx_2, response_rx_2) = bounded(1);
     let jobs = vec![
         super::writer::DedupHitCommitJob {
             vol_id: vol.clone(),
             vol_created_at,
-            hits: vec![(Lba(700), target, [1; 8])],
+            hits: vec![(Lba(710), target, [1; 8]), (Lba(700), target, [1; 8])],
             promote_entries: Vec::new(),
-            seqs: vec![1],
+            seqs: vec![1, 1],
             response_tx: response_tx_1,
             enqueued_at: Instant::now(),
         },
         super::writer::DedupHitCommitJob {
             vol_id: vol.clone(),
             vol_created_at,
-            hits: vec![(Lba(701), target, [2; 8])],
+            hits: vec![(Lba(701), target, [2; 8]), (Lba(711), target, [2; 8])],
             promote_entries: Vec::new(),
-            seqs: vec![2],
+            seqs: vec![2, 2],
             response_tx: response_tx_2,
             enqueued_at: Instant::now(),
         },
     ];
     let attempts_before = meta.memory_stats().unwrap().commit_attempts;
 
-    BufferFlusher::dispatch_dedup_hit_jobs(jobs, &meta, &lifecycle, &metrics);
+    BufferFlusher::dispatch_dedup_hit_jobs(jobs, &pool, &meta, &lifecycle, &metrics);
 
     for response in [response_rx_1.recv().unwrap(), response_rx_2.recv().unwrap()] {
         match response {
             super::writer::DedupHitCommitResponse::Committed { results, .. } => {
-                assert_eq!(results.len(), 1);
-                assert!(matches!(results[0], DedupHitResult::Accepted(_)));
+                assert_eq!(results.len(), 2);
+                assert!(results.iter().all(|result| matches!(result, DedupHitResult::Accepted(_))));
             }
             super::writer::DedupHitCommitResponse::Failed(error) => {
                 panic!("dedup hit batch failed: {error}")
@@ -694,11 +699,13 @@ fn commit_worker_batches_dedup_hit_jobs_and_splits_responses() {
         meta.get_mapping(&vol, Lba(701)).unwrap().unwrap().pba,
         target.pba
     );
+    assert!(meta.get_mapping(&vol, Lba(710)).unwrap().is_none());
+    assert!(meta.get_mapping(&vol, Lba(711)).unwrap().is_none());
 }
 
 #[test]
 fn commit_worker_rejects_stale_dedup_hit_generation() {
-    let (meta, _pool, lifecycle, _allocator, _io, metrics, _meta_dir, _buf, _data) =
+    let (meta, pool, lifecycle, _allocator, _io, metrics, _meta_dir, _buf, _data) =
         setup_flush_test_env();
     let vol = VolumeId("flush-race".into());
     let current_created_at = meta.get_volume(&vol).unwrap().unwrap().created_at;
@@ -726,6 +733,7 @@ fn commit_worker_rejects_stale_dedup_hit_generation() {
             response_tx,
             enqueued_at: Instant::now(),
         }],
+        &pool,
         &meta,
         &lifecycle,
         &metrics,

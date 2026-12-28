@@ -796,6 +796,7 @@ impl BufferFlusher {
                                     &vol_id,
                                     &vol_id_str,
                                     &mut pending,
+                                    pool,
                                     meta,
                                     metrics,
                                     cleanup_tx,
@@ -818,6 +819,7 @@ impl BufferFlusher {
                         &vol_id,
                         &vol_id_str,
                         &mut pending,
+                        pool,
                         meta,
                         metrics,
                         cleanup_tx,
@@ -855,6 +857,7 @@ impl BufferFlusher {
             let vol_id = VolumeId(vol_id_str.clone());
             let mut generation_cache: HashMap<u64, OnyxResult<bool>> = HashMap::new();
             lifecycle.with_read_lock(&vol_id_str, || {
+                let _under_way = pool.enter_commit();
                 // Same-LBA concurrent commits are arbitrated by
                 // metadb's per-LBA seq_guard CAS; no onyx-side
                 // stripe lock here.
@@ -960,6 +963,7 @@ impl BufferFlusher {
         vol_id: &VolumeId,
         vol_id_str: &str,
         pending: &mut Vec<(usize, usize, Lba, BlockmapValue, ContentHash)>,
+        pool: &WriteBufferPool,
         meta: &MetaStore,
         metrics: &EngineMetrics,
         _cleanup_tx: &Sender<CleanupBatch>,
@@ -1045,13 +1049,15 @@ impl BufferFlusher {
         let (response_tx, response_rx) = bounded(1);
         if commit_worker_txs.is_empty() {
             let hit_commit_start = Instant::now();
-            let result = meta
-                .atomic_batch_dedup_hits_with_promote(
-                    vol_id,
-                    &batch_input,
-                    &promote_entries,
-                    &batch_seqs,
-                )
+            let volume = (vol_id, vol_created_at);
+            let result = Self::commit_latest_hits(
+                pool,
+                meta,
+                volume,
+                &batch_input,
+                &promote_entries,
+                &batch_seqs,
+            )
                 .map(
                     |(results, newly_zeroed)| writer::DedupHitCommitResponse::Committed {
                         results,

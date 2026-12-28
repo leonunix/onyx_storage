@@ -232,10 +232,15 @@ impl DurabilityWatermarkHandle {
                     let space_trigger = pending_checkpoint.is_none()
                         && Self::checkpoint_needed(captured, last_checkpoint_request_seq)
                         && buffer_pool_thread.needs_checkpoint_for_space();
+                    // Writes wait for LV3 space that was given back, but not durably.
+                    let room_trigger = pending_checkpoint.is_none()
+                        && last_checkpoint.elapsed() >= Self::CHECKPOINT_FOR_ROOM_EVERY
+                        && buffer_pool_thread.waits_for_retired_blocks();
 
                     if !early_trigger
                         && !ring_trigger
                         && !space_trigger
+                        && !room_trigger
                         && last_checkpoint.elapsed() < checkpoint_interval
                     {
                         continue;
@@ -259,6 +264,8 @@ impl DurabilityWatermarkHandle {
                         "ring_fill"
                     } else if space_trigger {
                         "ring_space"
+                    } else if room_trigger {
+                        "lv3_space"
                     } else if log_moved {
                         "interval"
                     } else {
@@ -359,6 +366,9 @@ impl DurabilityWatermarkHandle {
     /// The pool needs a few seconds to take a dead disk out of use. After this long the log
     /// can only fill up.
     const FLUSH_FENCE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// While writes wait for space in LV3.
+    const CHECKPOINT_FOR_ROOM_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
     fn flush_retry_interval(failing_for: std::time::Duration) -> std::time::Duration {
         if failing_for < Self::FLUSH_FENCE_AFTER {

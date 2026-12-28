@@ -1,3 +1,4 @@
+use super::super::room::Lv3Room;
 use super::*;
 
 impl WriteBufferPool {
@@ -282,6 +283,7 @@ impl WriteBufferPool {
         let metrics = Arc::new(OnceLock::new());
         let persistence_fence = Arc::new(OnceLock::new());
         let write_holds = Arc::new(WriteHolds::default());
+        let room = Arc::new(Lv3Room::default());
         let payload_bytes_in_memory = Arc::new(AtomicU64::new(0));
         // Durability-watermark atomics shared with every shard. `max_flushed_seq`
         // is bumped in free_seq_allocation; `durable_seq` is advanced by the
@@ -324,6 +326,7 @@ impl WriteBufferPool {
                         let lv2 = lv2_durability_per_shard[idx].clone();
                         let fence = persistence_fence.clone();
                         let holds = write_holds.clone();
+                        let room = room.clone();
                         let rtx = ready_tx.clone();
                         let srtx = shard_ready_txs_for_open[idx].clone();
                         s.spawn(move || {
@@ -343,6 +346,7 @@ impl WriteBufferPool {
                                 lv2,
                                 fence,
                                 holds,
+                                room,
                                 rtx,
                                 srtx,
                             )
@@ -376,6 +380,7 @@ impl WriteBufferPool {
                         lv2_durability_per_shard[idx].clone(),
                         persistence_fence.clone(),
                         write_holds.clone(),
+                        room.clone(),
                         ready_tx.clone(),
                         shard_ready_txs_for_open[idx].clone(),
                     )
@@ -563,8 +568,12 @@ impl WriteBufferPool {
             root_device: device,
             shards,
             next_seq: AtomicU64::new(max_seq + 1 + LOST_SEQ_ROOM),
-            frontier_gate: parking_lot::RwLock::new(()),
+            frontier_gate: Default::default(),
             write_holds,
+            commits: Default::default(),
+            moves: Default::default(),
+            discarding: Default::default(),
+            room,
             append_order_stripes: (0..APPEND_ORDER_STRIPES)
                 .map(|_| AppendOrderStripe::default())
                 .collect(),

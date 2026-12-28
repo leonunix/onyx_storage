@@ -6,6 +6,7 @@ use crate::io::engine::IoEngine;
 use crate::lifecycle::VolumeLifecycleManager;
 use crate::meta::schema::BlockmapValue;
 use crate::meta::store::MetaStore;
+use crate::metrics::EngineMetrics;
 use crate::space::extent::Extent;
 use crate::space::hazard::PbaHazards;
 use crate::types::{CompressionAlgo, BLOCK_SIZE};
@@ -73,6 +74,7 @@ pub fn rewrite_candidate(
     meta: &MetaStore,
     lifecycle: &VolumeLifecycleManager,
     hazards: Option<&PbaHazards>,
+    metrics: &EngineMetrics,
 ) -> OnyxResult<u32> {
     // Get volume config for created_at epoch
     let vol_created_at = lifecycle.with_read_lock(&candidate.vol_id.0, || {
@@ -151,7 +153,7 @@ pub fn rewrite_candidate(
     };
 
     // Read the compressed unit from LV3
-    let compressed_data = if candidate.slot_offset > 0 {
+    let mut compressed_data = if candidate.slot_offset > 0 {
         let slot_data = io_engine.read_blocks(candidate.pba, BLOCK_SIZE as usize)?;
         let start = candidate.slot_offset as usize;
         let end = start + candidate.unit_compressed_size as usize;
@@ -193,10 +195,14 @@ pub fn rewrite_candidate(
             );
             return Ok(0);
         }
-        return Err(crate::error::OnyxError::CrcMismatch {
-            expected: candidate.crc32,
-            actual: actual_crc,
-        });
+        let Some(right) = io_engine.reread_unit(&candidate_mapping, metrics) else {
+            return Err(crate::error::OnyxError::CrcMismatch {
+                expected: candidate.crc32,
+                actual: actual_crc,
+            });
+        };
+        let (start, end) = candidate_mapping.compressed_slice_range();
+        compressed_data = right.data.as_slice()[start..end].to_vec();
     }
 
     // Decompress

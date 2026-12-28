@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::error::{OnyxError, OnyxResult};
 use crate::io::aligned::AlignedBuf;
-use crate::io::block_backend::BlockBackend;
+use crate::io::block_backend::{BlockBackend, CheckedRead};
 use crate::io::uring::{IoUringSession, UringOp};
 use crate::types::{BLOCK_SIZE, RESERVED_BLOCKS};
 
@@ -384,7 +384,28 @@ pub fn read_superblock(device: &dyn BlockBackend) -> OnyxResult<Option<DataSuper
 
     let mut buf = [0u8; 4096];
     device.read_at(&mut buf, 0)?;
-    Ok(DataSuperblock::from_bytes(&buf))
+    if let Some(superblock) = DataSuperblock::from_bytes(&buf) {
+        return Ok(Some(superblock));
+    }
+    // Maybe a disk does not give it back as it was written.
+    Ok(repair_superblock(device)?.map(|(superblock, _)| superblock))
+}
+
+/// Read the superblock, compute it from the parity or take another copy if it is wrong, and have
+/// it right on all disks after that. `None` if there is none. Also returns how many blocks are
+/// still wrong on a disk, as it did not take the right ones.
+pub(crate) fn repair_superblock(
+    device: &dyn BlockBackend,
+) -> OnyxResult<Option<(DataSuperblock, usize)>> {
+    let decode = |raw: &[u8]| DataSuperblock::from_bytes(raw.try_into().ok()?);
+    let mut buf = AlignedBuf::new(BLOCK_SIZE as usize, false)?;
+    let read = device.read_checked(buf.as_mut_slice(), 0, &|raw| decode(raw).is_some())?;
+    let mut still_wrong = 0;
+    if let CheckedRead::Repaired { blocks, failed } = read {
+        tracing::warn!(blocks, failed, "the superblock of LV3 was damaged on a disk");
+        still_wrong = failed;
+    }
+    Ok(decode(buf.as_slice()).map(|superblock| (superblock, still_wrong)))
 }
 
 /// Write a DataSuperblock to block 0.

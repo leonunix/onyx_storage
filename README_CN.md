@@ -20,6 +20,8 @@ Onyx 是一个高性能块存储引擎，设计灵感来自 Red Hat VDO。使用
 - **垃圾回收** &mdash; 后台 dead block 扫描与回写，带背压控制
 - **定制元数据引擎** &mdash; in-tree [onyx-metadb](metadb/)（paged COW radix L2P + paged-array refcount + cuckoo dedup_index），group-commit 事务 + per-shard apply lane；恢复靠重放 LV2 写缓冲（无独立 metadb WAL）
 - **用户态 RAID 后端** &mdash; in-tree [onyx-chunklet](chunklet/) 在一个池子上切出 RAID6/RAID10 逻辑盘；full-stripe 写消除 parity RMW，metadb 落在自己的镜像 meta LD 上（任意单成员盘故障不丢元数据）。池设备上的跨进程 `flock` 拒绝二次打开
+- **静默损坏** &mdash; 盘不报错却返回错误数据时，靠校验和发现；正确的数据从校验算出来（LV3）或取自另一份拷贝（元数据、日志），返回给用户并写回盘上。整个 LV3 和元数据每 `chunklet.scrub_lap_days`（7）天读一遍，没人读的数据坏了，也能在还有冗余的时候发现
+- **写满** &mdash; LV3 放得下才收写入；放不下先等，最多 `storage.no_space_wait_secs`（60）秒，然后返回 `ENOSPC`。收下的写入一定存得下，崩溃之后也一样
 - **崩溃一致性** &mdash; 写缓冲 sync 后才 ack；metadb 提交原子发布 L2P remap 与 verified dedup promote，配合 checkpoint/watermark 释放环形日志
 - **高性能写路径** &mdash; staging channel + write thread batch（encode/CRC 移出热路径）、jemalloc、DashMap 256 分片索引、per-shard 背压
 - **Retired PBA 回收** &mdash; committed dead PBA 先 retire，再在 refcount、hazard、fold-consistent 引用扫描和 reclaim-age grace 全部通过后才回收；metadb lineage `FreePbas` 也走同一条 retire→reclaim 路径

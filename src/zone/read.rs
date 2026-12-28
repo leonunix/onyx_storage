@@ -99,7 +99,13 @@ fn inline_lv3_read(
     }
     let read_size = mapping.compressed_read_size(BLOCK_SIZE as usize);
     let raw = io_engine.read_blocks(mapping.pba, read_size)?;
-    extract_lba_from_compressed(&raw, &mapping, metrics).map(Some)
+    match extract_lba_from_compressed_with_crc_accounting(&raw, &mapping, metrics, false) {
+        Err(OnyxError::CrcMismatch { .. }) => {}
+        result => return result.map(Some),
+    }
+    let again = io_engine.reread_unit(&mapping, metrics);
+    let raw = again.as_ref().map_or(&raw[..], |right| right.data.as_slice());
+    extract_lba_from_compressed(raw, &mapping, metrics).map(Some)
 }
 
 /// Decoded compression-unit payload. Either a borrowed slice of the raw LV3

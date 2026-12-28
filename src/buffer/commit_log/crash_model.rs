@@ -384,7 +384,12 @@ impl Chain {
             if self.random.below(every) != 0 {
                 continue;
             }
-            let from = self.random.below((self.copies[copy].len() / BLOCK) as u64) as usize;
+            // Another block that went here: any, or one close by, which looks right the most.
+            let blocks = self.copies[copy].len() / BLOCK;
+            let from = match self.random.below(2) {
+                0 => self.random.below(blocks as u64) as usize,
+                _ => (block + blocks - 3 + self.random.below(7) as usize) % blocks,
+            };
             let kind = self.random.below(3);
             let byte = block * BLOCK + self.random.below(BLOCK as u64) as usize;
             match kind {

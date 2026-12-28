@@ -467,6 +467,10 @@ fn block_payload(payload: &Payload, offset: usize, bs: usize) -> Payload {
 ///
 /// Multi-LBA entries are expanded into per-LBA slices for dedup, then
 /// contiguous same-volume LBAs are merged up to the configured limits.
+/// Same volume means same generation too: after a crash the log can still have
+/// writes of a deleted volume next to those of a new one with its name (or of
+/// before and after a snapshot was restored). A unit that is of the old
+/// generation is thrown away as a whole.
 ///
 /// `vol_compression` returns the compression algorithm for a given volume ID.
 /// If the volume is not found (e.g., deleted while entries were pending),
@@ -620,6 +624,7 @@ fn coalesce_slices(
     for ds in sorted {
         let should_extend = if let Some(ref cur) = current {
             cur.vol_id == ds.latest.vol_id
+                && cur.vol_created_at == ds.latest.vol_created_at
                 && ds.latest.lba.0 == cur.start_lba.0 + cur.lba_count as u64
                 && ((cur.raw_len() + bs <= max_raw_bytes && cur.lba_count < max_lbas)
                     || (cur.lba_count < compressed_run_lbas
@@ -946,6 +951,23 @@ mod tests {
         ];
         let units = coalesce(&entries, 131072, 32, &|_| CompressionAlgo::None);
         assert_eq!(units.len(), 2);
+    }
+
+    #[test]
+    fn coalesce_keeps_generations_of_a_volume_apart() {
+        let of_generation = |generation, start, lbas, seq| BufferEntry {
+            vol_created_at: generation,
+            ..make_entry("vol-a", start, lbas, seq, seq as u8)
+        };
+        let entries = [
+            of_generation(7, 0, 4, 1),
+            of_generation(9, 3, 3, 2),
+            of_generation(7, 6, 2, 1),
+        ];
+        let units = coalesce(&entries, 1 << 20, 32, &|_| CompressionAlgo::None);
+        let got: Vec<_> =
+            units.iter().map(|unit| (unit.vol_created_at, unit.start_lba.0, unit.lba_count)).collect();
+        assert_eq!(got, [(7, 0, 3), (9, 3, 3), (7, 6, 2)]);
     }
 
     #[test]

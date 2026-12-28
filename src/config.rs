@@ -451,6 +451,12 @@ impl OnyxConfig {
     }
 
     pub fn validate(&self) -> OnyxResult<()> {
+        if !(0.0..=365.0).contains(&self.chunklet.scrub_lap_days) {
+            return Err(OnyxError::Config(format!(
+                "chunklet.scrub_lap_days is {}, has to be from 0 (off) to 365",
+                self.chunklet.scrub_lap_days
+            )));
+        }
         let unit_lbas = (self.flush.coalesce_max_raw_bytes / BLOCK_SIZE as usize)
             .min(self.flush.coalesce_max_lbas as usize);
         if unit_lbas > MAX_UNIT_LBAS {
@@ -1722,6 +1728,12 @@ pub struct ChunkletConfig {
     /// that is computed from it is wrong. Runtime switch `chunklet write-intents on|off`.
     #[serde(default = "default_true")]
     pub write_intents: bool,
+    /// Read all of LV3 once in this many days, also what nobody asks for, and repair what the
+    /// disks do not give back as it was written ([`crate::chunklet_scrub`]). `0`: only when an
+    /// operator starts it (`chunklet scrub <ld_id>`). 7 days are 100 MiB per second for 55 TiB
+    /// on the disks, parity included.
+    #[serde(default = "default_scrub_lap_days")]
+    pub scrub_lap_days: f64,
     /// The metadata LD's batch writes exclude each other by exact range instead
     /// of by hashed bucket, and its reads take no range lock at all
     /// (`onyx_chunklet::Pool::{set_exact_key_locks, set_unlocked_reads}`). Safe
@@ -1951,6 +1963,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_scrub_lap_days() -> f64 {
+    7.0
+}
+
 impl Default for ChunkletConfig {
     fn default() -> Self {
         Self {
@@ -1965,6 +1981,7 @@ impl Default for ChunkletConfig {
             discard_unused: true,
             discard_free_space: true,
             write_intents: true,
+            scrub_lap_days: default_scrub_lap_days(),
             meta_exact_locks: true,
             uring_write_chunk_ops: 0,
             uring_write_window_sqes: default_uring_write_window_sqes(),
@@ -2258,6 +2275,12 @@ pub struct BufferConfig {
     /// `log-pacing`.
     #[serde(default = "default_pace_log_space")]
     pub pace_log_space: bool,
+    /// Seconds that a write waits when LV3 is full, for what is being deleted or overwritten
+    /// to become free. That takes `gc.reclaim_grace_secs` and a checkpoint, so less than a
+    /// minute makes writes fail although there would be space. Afterwards writes fail with
+    /// "no space" (`ENOSPC`) at once, until there is some.
+    #[serde(default = "default_no_space_wait_secs")]
+    pub no_space_wait_secs: u64,
     /// Prepared-batch channel depth for each LV2 global root-write lane.
     /// Smaller values propagate a slow root write back to shard staging sooner,
     /// allowing later entries to coalesce before encoding. 0 preserves the
@@ -2353,6 +2376,7 @@ impl Default for BufferConfig {
             lv2_checkpoint_epoch_interval: 0,
             compress_log: default_compress_log(),
             pace_log_space: default_pace_log_space(),
+            no_space_wait_secs: default_no_space_wait_secs(),
             prewait_ring_space_outside_order: false,
             throttle_min_pct: 0,
             throttle_max_pct: 0,
@@ -3098,6 +3122,9 @@ fn default_compress_log() -> bool {
 }
 fn default_pace_log_space() -> bool {
     true
+}
+fn default_no_space_wait_secs() -> u64 {
+    60
 }
 fn default_group_commit_wait_us() -> u64 {
     // Under load the next batch builds up while the lane writes; at low load a

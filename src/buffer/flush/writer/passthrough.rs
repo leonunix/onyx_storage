@@ -377,6 +377,16 @@ fn allocate_stripe_bundles(
     plan
 }
 
+fn no_space_log_is_due() -> bool {
+    static LAST: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+    let mut last = LAST.lock();
+    let due = last.is_none_or(|last| last.elapsed() >= Duration::from_secs(10));
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
+}
+
 /// Stripes to ask for at group `gi`: the length of the maximal run of
 /// consecutive exactly-full groups starting there, capped by `max_stripes`.
 ///
@@ -598,6 +608,7 @@ impl BufferFlusher {
                 Committed(Vec<usize>, HashMap<Pba, RemapCleanup>),
             }
             let commit = (|| -> OnyxResult<UnitDisposition> {
+                let _under_way = pool.enter_commit();
                 let live_positions = Self::live_positions_for_unit(unit, pool)?;
                 if live_positions.is_empty() {
                     return Ok(UnitDisposition::Stale);
@@ -1195,7 +1206,8 @@ impl BufferFlusher {
                         no_run_from = no_run_from.min(blocks);
                         no_run[m] = blocks > 1 && raw_split_enabled();
                     }
-                    if !no_run[m] {
+                    // One comes every second for each, for as long as space is short.
+                    if !no_run[m] && no_space_log_is_due() {
                         tracing::error!(
                             vol = %units[m].vol_id,
                             start_lba = units[m].start_lba.0,

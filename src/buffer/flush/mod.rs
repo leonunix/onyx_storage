@@ -300,6 +300,9 @@ pub struct BufferReplayStats {
     /// stuck", which is actionable; an exhausted cap only means "the
     /// budget was smaller than the backlog".
     pub stalled: bool,
+    /// Set with `stalled` when LV3 has no room for the rest. It has to wait in the log until
+    /// something is deleted.
+    pub lacks_room: bool,
 }
 
 impl BufferReplayStats {

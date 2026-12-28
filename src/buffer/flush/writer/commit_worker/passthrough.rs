@@ -113,6 +113,7 @@ impl BufferFlusher {
         // across the whole job so delete/create cannot interleave.
         let lifecycle_lock = lifecycle.get_lock(&vol_id.0);
         let _guard = lifecycle_lock.read().unwrap();
+        let _under_way = pool.enter_commit();
 
         // Volume-generation discard set (per-unit). A unit may have
         // been built before a delete + recreate; commit_worker is the

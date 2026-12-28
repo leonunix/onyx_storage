@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::buffer::flush::BufferFlusher;
 use crate::buffer::pool::{BufferRuntimeLimits, ThrottleSettings, WriteBufferPool, WriteHold};
 use crate::chunklet_discard::{ChunkletDiscard, FreeSpace};
+use crate::chunklet_scrub::{ChunkletScrub, Lv3};
 use crate::chunklet_watchdog::{ChunkletWatchdog, WatchdogConfig};
 use crate::config::{IoBackend as IoBackendConfig, OnyxConfig, StorageConfig};
 use crate::dedup::scanner::DedupScanner;
+use crate::disk_health::DiskHealthMonitor;
 use crate::error::{OnyxError, OnyxResult};
 use crate::gc::defrag_runner::DefragRunner;
 use crate::gc::runner::GcRunner;
@@ -19,13 +21,14 @@ use crate::io::read_pool::ReadPool;
 use crate::io::superblock::{self, HeartbeatWriter};
 use crate::io::uring::IoUringSession;
 use crate::lifecycle::VolumeLifecycleManager;
+use crate::meta::schema::BlockmapValue;
 use crate::meta::store::{MetaStore, SnapshotInfo};
 use crate::metrics::{
     ChunkletLockContentionSnapshot, ChunkletRecoverySnapshot, EngineMetrics,
     EngineMetricsSnapshot, EngineStatusSnapshot,
 };
 use crate::space::allocator::SpaceAllocator;
-use crate::types::{CompressionAlgo, VolumeConfig, VolumeId, VolumeUuid};
+use crate::types::{CompressionAlgo, Lba, VolumeConfig, VolumeId, VolumeUuid};
 use crate::volume::OnyxVolume;
 use crate::zone::manager::ZoneManager;
 
@@ -125,6 +128,9 @@ pub struct OnyxEngine {
     chunklet_isolation: Mutex<Option<crate::chunklet_isolation::ChunkletIsolationReactor>>,
     /// `Some` with a chunklet backend and `[chunklet].discard_unused`.
     chunklet_discard: Mutex<Option<ChunkletDiscard>>,
+    /// `Some` with LV3 on a chunklet LD.
+    chunklet_scrub: Option<ChunkletScrub>,
+    disk_health: DiskHealthMonitor,
     heartbeat_writer: Mutex<Option<HeartbeatWriter>>,
     /// Background thread that periodically syncs metadata, then advances
     /// the buffer pool's `durable_seq` watermark so ring reclaim can safely
@@ -345,6 +351,57 @@ impl OnyxEngine {
         let pool = chunklet_pool.clone().filter(|_| config.chunklet.discard_unused)?;
         let free_space = config.chunklet.discard_free_space.then_some(free_space);
         Some(ChunkletDiscard::start(pool, free_space))
+    }
+
+    fn start_scrub_of_lv3(
+        chunklet_pool: &Option<Arc<onyx_chunklet::Pool>>,
+        config: &OnyxConfig,
+        lv3: impl FnOnce(&Arc<onyx_chunklet::Pool>, onyx_chunklet::LdId) -> Lv3,
+    ) -> OnyxResult<Option<ChunkletScrub>> {
+        let Some(pool) = chunklet_pool.as_ref().filter(|_| config.chunklet.enabled) else {
+            return Ok(None);
+        };
+        let ld_id = config.chunklet.lv3_ld_id.as_deref().unwrap_or_default();
+        let lv3 = lv3(pool, onyx_chunklet::ops::parse_ld_id(ld_id)?);
+        let meta_ld = match config.meta.backend {
+            crate::config::MetaBackendKind::Chunklet => config.chunklet.meta_ld_id.as_deref(),
+            _ => None,
+        };
+        let meta_ld = meta_ld.map(onyx_chunklet::ops::parse_ld_id).transpose()?;
+        let lap = std::time::Duration::from_secs_f64(config.chunklet.scrub_lap_days * 86400.0);
+        Ok(Some(ChunkletScrub::start(lv3, meta_ld, lap)))
+    }
+
+    /// Check all of an LD now, as a job whose id this returns.
+    pub fn start_scrub(&self, ld: &str) -> OnyxResult<u64> {
+        let ld_id = onyx_chunklet::ops::parse_ld_id(ld)?;
+        if let Some(scrub) = &self.chunklet_scrub {
+            if let Some(job) = scrub.scrub_now(ld_id)? {
+                return Ok(job);
+            }
+        }
+        match self.chunklet_pool() {
+            Some(pool) => crate::chunklet_ops::start_scrub(&pool, ld),
+            None => Err(OnyxError::Config("chunklet backend not enabled".into())),
+        }
+    }
+
+    /// Where on the disks a block of a volume is (`chunklet find-block`), for tests that damage it
+    /// there. Out of date as soon as the block is written again or a disk is replaced.
+    pub fn find_block(&self, volume: &str, lba: u64) -> OnyxResult<serde_json::Value> {
+        let scrub = self.chunklet_scrub.as_ref();
+        scrub.ok_or_else(|| OnyxError::Config("LV3 is not on chunklet".into()))?.find_block(volume, lba)
+    }
+
+    /// The same for 4 KiB at `offset` of an LD. `in_use` for pages of the metadata.
+    pub fn find_in_ld(&self, ld: &str, offset: u64) -> OnyxResult<serde_json::Value> {
+        let ld_id = onyx_chunklet::ops::parse_ld_id(ld)?;
+        let pool = self.chunklet_pool();
+        let pool = pool.ok_or_else(|| OnyxError::Config("chunklet backend not enabled".into()))?;
+        let blocks = crate::chunklet_scrub::find_on_disks(&pool, ld_id, offset, 1)?;
+        let scrub = self.chunklet_scrub.as_ref();
+        let in_use = scrub.and_then(|scrub| scrub.is_meta_page_in_use(ld_id, offset));
+        Ok(serde_json::json!({ "blocks": blocks, "in_use": in_use }))
     }
 
     /// Start the Phase-4d PD-health watchdog when a chunklet pool is live and
@@ -850,6 +907,15 @@ impl OnyxEngine {
         }
         pool.settle_recovery(durable_manifest_seq)?;
         pool.attach_metrics(metrics.clone());
+        let mappings = meta.clone();
+        let is_mapped = move |vol_id: &str, start: Lba, blocks: u32| {
+            let lbas: Vec<Lba> = (0..u64::from(blocks)).map(|i| Lba(start.0 + i)).collect();
+            let has_blocks = |m: &Option<BlockmapValue>| m.is_some_and(|m| !m.is_zero());
+            let mapped = mappings.multi_get_mappings_str(vol_id, &lbas);
+            mapped.is_ok_and(|mapped| mapped.iter().all(has_blocks))
+        };
+        let wait = std::time::Duration::from_secs(config.buffer.no_space_wait_secs);
+        pool.limit_to_room(allocator.clone(), is_mapped, wait);
 
         // --- Fast recovery: zero per-block IO ---
         // Pending entries are already in pending_entries + lba_index + ready_tx
@@ -1173,7 +1239,15 @@ impl OnyxEngine {
             metrics.clone(),
             recovery_budget,
         );
-        if recovery_stats.timed_out {
+        if recovery_stats.lacks_room {
+            // Without the engine nobody could make room. Reads find the rest in the log, as
+            // they do for every write until it is flushed.
+            tracing::error!(
+                pending = recovery_stats.pending_at_exit,
+                "LV3 has no room for what is left in the log: it stays there until something is \
+                 deleted, and writes fail until then"
+            );
+        } else if recovery_stats.timed_out {
             let rate = recovery_stats
                 .entries_per_sec()
                 .map(|r| format!("{r:.0} entries/s"))
@@ -1201,7 +1275,7 @@ impl OnyxEngine {
                 )
             }));
         }
-        if recovery_stats.pending_at_start > 0 {
+        if recovery_stats.pending_at_start > 0 && recovery_stats.drained_clean() {
             tracing::info!(
                 pending_at_start = recovery_stats.pending_at_start,
                 elapsed_ms = recovery_stats.elapsed.as_millis() as u64,
@@ -1358,6 +1432,16 @@ impl OnyxEngine {
             metrics: metrics.clone(),
         };
         let chunklet_discard = Self::start_discard(&chunklet_pool, config, free_space);
+        let disk_health = DiskHealthMonitor::start(chunklet_pool.as_ref());
+        let lv3 = |pool: &Arc<onyx_chunklet::Pool>, ld_id| Lv3 {
+            pool: pool.clone(),
+            ld_id,
+            meta: meta.clone(),
+            allocator: allocator.clone(),
+            io: io_engine.clone(),
+            metrics: metrics.clone(),
+        };
+        let chunklet_scrub = Self::start_scrub_of_lv3(&chunklet_pool, config, lv3)?;
 
         Ok(Self {
             meta,
@@ -1371,6 +1455,8 @@ impl OnyxEngine {
             chunklet_watchdog: Mutex::new(chunklet_watchdog),
             chunklet_isolation: Mutex::new(chunklet_isolation),
             chunklet_discard: Mutex::new(chunklet_discard),
+            chunklet_scrub,
+            disk_health,
             heartbeat_writer: Mutex::new(heartbeat_writer),
             durability_watermark: Mutex::new(Some(watermark)),
             lineage_drain: Mutex::new(Some(lineage_drain)),
@@ -1431,6 +1517,8 @@ impl OnyxEngine {
             chunklet_watchdog: Mutex::new(None),
             chunklet_isolation: Mutex::new(None),
             chunklet_discard: Mutex::new(None),
+            chunklet_scrub: None,
+            disk_health: DiskHealthMonitor::default(),
             heartbeat_writer: Mutex::new(None),
             durability_watermark: Mutex::new(None),
             lineage_drain: Mutex::new(None),
@@ -1495,15 +1583,16 @@ impl OnyxEngine {
     /// to matter to the flusher lanes that take this lock. If the engine stops
     /// meanwhile, the next start goes on.
     pub fn delete_volume(&self, name: &str) -> OnyxResult<usize> {
-        self.delete_volume_with(name, || {})
+        self.delete_volume_with(name, || || {})
     }
 
-    /// The same. `disappeared` runs once there is no such volume any more, before what it
+    /// The same. `disappeared` runs once there is no such volume any more, and before there can
+    /// be another one of that name. What it returns runs after that, before what the volume
     /// holds is given up.
-    pub(crate) fn delete_volume_with(
+    pub(crate) fn delete_volume_with<Then: FnOnce()>(
         &self,
         name: &str,
-        disappeared: impl FnOnce(),
+        disappeared: impl FnOnce() -> Then,
     ) -> OnyxResult<usize> {
         let begun = self.lifecycle.with_write_lock(name, || {
             let vol_id = VolumeId(name.to_string());
@@ -1518,17 +1607,20 @@ impl OnyxEngine {
             }
             let deletion = self.meta.begin_delete_volume(&vol_id)?;
             self.invalidate_live_handles(name);
+            if let Some(pool) = &self.buffer_pool {
+                pool.volume_is_gone(name, volume.created_at);
+            }
             self.metrics.remove_volume_metrics(name);
             self.usage_cache.remove(name);
             self.metrics
                 .volume_delete_ops
                 .fetch_add(1, Ordering::Relaxed);
-            Ok::<_, OnyxError>(deletion.map(|deletion| (deletion, volume.created_at)))
+            Ok::<_, OnyxError>(deletion.map(|deletion| (deletion, volume.created_at, disappeared())))
         })?;
-        let Some((deletion, generation)) = begun else {
+        let Some((deletion, generation, then)) = begun else {
             return Ok(0);
         };
-        disappeared();
+        then();
 
         if let Some(flusher) = self.flusher.lock().unwrap().as_ref() {
             let timeout = std::time::Duration::from_secs(60);
@@ -1774,8 +1866,8 @@ impl OnyxEngine {
         snap_name: &str,
         new_name: &str,
     ) -> OnyxResult<VolumeConfig> {
-        // The source must stay; the new name appears at once and needs no lock.
-        self.lifecycle.with_read_lock(volume, || {
+        // The source must stay. A volume that has the new name may just be going.
+        self.lifecycle.with_clone_locks(volume, new_name, || {
             let created_at = self.next_volume_generation();
             let cfg = self.meta.clone_snapshot(
                 &VolumeId(volume.to_string()),
@@ -1890,6 +1982,15 @@ impl OnyxEngine {
 
     /// Open a volume for IO. Requires full engine mode.
     pub fn open_volume(&self, name: &str) -> OnyxResult<OnyxVolume> {
+        self.with_open_volume(name, |_, volume| Ok(volume))
+    }
+
+    /// Open a volume and give it to `serve`, before anybody can delete it.
+    pub(crate) fn with_open_volume<T>(
+        &self,
+        name: &str,
+        serve: impl FnOnce(&VolumeConfig, OnyxVolume) -> OnyxResult<T>,
+    ) -> OnyxResult<T> {
         self.lifecycle.with_read_lock(name, || {
             // The restore ends the generation that the handle would write with.
             if self.restoring.lock().unwrap().contains(name) {
@@ -1914,7 +2015,7 @@ impl OnyxEngine {
             self.metrics.volume_open_ops.fetch_add(1, Ordering::Relaxed);
 
             let vol_lock = self.lifecycle.get_lock(name);
-            Ok(OnyxVolume::new(
+            let volume = OnyxVolume::new(
                 name.to_string(),
                 vol_ord,
                 vol_config.size_bytes,
@@ -1923,7 +2024,8 @@ impl OnyxEngine {
                 alive,
                 vol_lock,
                 self.metrics.clone(),
-            ))
+            );
+            serve(&vol_config, volume)
         })
     }
 
@@ -1958,6 +2060,10 @@ impl OnyxEngine {
         if let Some(mut discard) = self.chunklet_discard.lock().unwrap().take() {
             discard.stop();
         }
+        if let Some(scrub) = &self.chunklet_scrub {
+            scrub.stop();
+        }
+        self.disk_health.stop();
 
         // Stop heartbeat writer first
         if let Some(mut hb) = self.heartbeat_writer.lock().unwrap().take() {
@@ -2031,7 +2137,9 @@ impl OnyxEngine {
                 stats.pending_at_exit,
                 stats.pending_at_start,
                 stats.elapsed.as_millis(),
-                if stats.stalled {
+                if stats.lacks_room {
+                    "LV3 has no room for them"
+                } else if stats.stalled {
                     "the drain STALLED — entries are stuck"
                 } else {
                     "the absolute engine.shutdown_drain_timeout_ms cap expired while still \
@@ -2173,6 +2281,13 @@ impl OnyxEngine {
                 Err(e) => {
                     tracing::error!(error = %e, "reading LV3 superblock failed at shutdown");
                 }
+            }
+        }
+
+        // With LV3 on a pool there is a scrub, also if metadb is not on it.
+        if let Some(scrub) = &self.chunklet_scrub {
+            if let Err(e) = scrub.pool().note_writes_done() {
+                tracing::warn!("the next open will check the parity of the last writes: {e}");
             }
         }
 
@@ -2459,6 +2574,16 @@ impl OnyxEngine {
             metrics: metrics.clone(),
         };
         let chunklet_discard = Self::start_discard(&chunklet_pool, config, free_space);
+        let disk_health = DiskHealthMonitor::start(chunklet_pool.as_ref());
+        let lv3 = |pool: &Arc<onyx_chunklet::Pool>, ld_id| Lv3 {
+            pool: pool.clone(),
+            ld_id,
+            meta: meta.clone(),
+            allocator: allocator.clone(),
+            io: io_engine.clone(),
+            metrics: metrics.clone(),
+        };
+        let chunklet_scrub = Self::start_scrub_of_lv3(&chunklet_pool, config, lv3)?;
 
         Ok(Self {
             meta,
@@ -2472,6 +2597,8 @@ impl OnyxEngine {
             chunklet_watchdog: Mutex::new(chunklet_watchdog),
             chunklet_isolation: Mutex::new(chunklet_isolation),
             chunklet_discard: Mutex::new(chunklet_discard),
+            chunklet_scrub,
+            disk_health,
             heartbeat_writer: Mutex::new(heartbeat_writer),
             durability_watermark: Mutex::new(Some(watermark)),
             lineage_drain: Mutex::new(Some(lineage_drain)),
@@ -2813,6 +2940,9 @@ impl OnyxEngine {
             chunklet_recovery: chunklet_pool
                 .as_ref()
                 .map(|pool| ChunkletRecoverySnapshot::of(pool)),
+            chunklet_scrub: self.chunklet_scrub.as_ref().map(ChunkletScrub::snapshot),
+            lv3_room: self.buffer_pool.as_ref().and_then(|pool| pool.room_snapshot()),
+            disk_health: self.disk_health.snapshot(),
             metadb_memory: self.meta.memory_stats().ok(),
             buffer_shards: self
                 .buffer_pool
@@ -3067,5 +3197,111 @@ mod tests {
         invalidate_live_handles_in(&mut handles, "bench");
         assert!(!active.load(Ordering::Acquire));
         assert!(other.load(Ordering::Acquire));
+    }
+
+    /// A volume "source" with the snapshot "s", which has 7 in its first block, and an empty "v".
+    fn small_engine() -> (tempfile::TempDir, OnyxEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, size: u64| {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+            Some(path)
+        };
+        let mut config = default_config();
+        config.meta.path = Some(dir.path().join("meta"));
+        config.storage.data_device = file("data", 64 << 20);
+        config.buffer.device = file("log", 4096 + (16 << 20));
+        config.buffer.capacity_mb = 16;
+        config.buffer.shards = 1;
+        config.gc.enabled = false;
+        let engine = OnyxEngine::open(&config).unwrap();
+        for name in ["source", "v"] {
+            engine.create_volume(name, 1 << 20, CompressionAlgo::None).unwrap();
+        }
+        engine.open_volume("source").unwrap().write(0, &[7; 4096]).unwrap();
+        engine.create_snapshot("source", "s").unwrap();
+        (dir, engine)
+    }
+
+    /// The old device goes by the name, so it must have been told to stop by then.
+    #[test]
+    fn nobody_gets_the_name_of_a_deleted_volume_before_its_device_is_stopping() {
+        let (_dir, engine) = small_engine();
+        let engine = &engine;
+        let create = || engine.create_volume("v", 1 << 20, CompressionAlgo::None).map(|_| ());
+        let clone = || engine.clone_snapshot("source", "s", "v").map(|_| ());
+        for take_name in [&create as &(dyn Fn() -> OnyxResult<()> + Sync), &clone] {
+            std::thread::scope(|scope| {
+                let (done, taken) = std::sync::mpsc::channel();
+                let deleted = engine.delete_volume_with("v", || {
+                    scope.spawn(move || done.send(take_name()).unwrap());
+                    let early = taken.recv_timeout(std::time::Duration::from_millis(200));
+                    assert!(early.is_err(), "{early:?}");
+                    move || taken.recv().unwrap().unwrap()
+                });
+                deleted.unwrap();
+            });
+        }
+        assert!(engine.clone_snapshot("source", "s", "source").is_err());
+        engine.shutdown().unwrap();
+    }
+
+    /// Discards wait for a snapshot that is being made. Those of a volume that is deleted
+    /// meanwhile must not be done on the next one with its name.
+    #[test]
+    fn a_discard_that_waits_for_a_snapshot_goes_with_its_volume() {
+        let (_dir, engine) = small_engine();
+        let old = engine.open_volume("v").unwrap();
+        let hold = engine.buffer_pool().unwrap().hold_writes("v");
+        old.discard(0, 1 << 20).unwrap();
+        engine.delete_volume("v").unwrap();
+        let late = old.discard(0, 1 << 20);
+        assert!(matches!(late, Err(OnyxError::VolumeDeleted(_))), "{late:?}");
+        engine.clone_snapshot("source", "s", "v").unwrap();
+        hold.release_writes();
+        engine.discard_after_snapshot("v", &hold);
+        drop(hold);
+        let clone = engine.open_volume("v").unwrap();
+        assert_eq!(clone.read(0, 4096).unwrap(), [7; 4096]);
+        engine.shutdown().unwrap();
+    }
+
+    /// A deletion that comes while a volume gets its device has to find that device.
+    #[test]
+    fn a_volume_stays_until_its_device_is_registered() {
+        let (_dir, engine) = small_engine();
+        let engine = &engine;
+        std::thread::scope(|scope| {
+            let (done, deleted) = std::sync::mpsc::channel();
+            let opened = engine.with_open_volume("v", |config, _| {
+                assert_eq!(config.id.0, "v");
+                scope.spawn(move || done.send(engine.delete_volume("v")).unwrap());
+                let early = deleted.recv_timeout(std::time::Duration::from_millis(200));
+                assert!(early.is_err(), "{early:?}");
+                Ok(())
+            });
+            opened.unwrap();
+            deleted.recv().unwrap().unwrap();
+        });
+        engine.shutdown().unwrap();
+    }
+
+    /// One that is smaller than a block as well as one of whole blocks.
+    #[test]
+    fn a_late_read_of_a_deleted_volume_gets_nothing_of_the_next_one() {
+        let (_dir, engine) = small_engine();
+        let old = engine.meta().get_volume(&VolumeId("v".into())).unwrap().unwrap();
+        let ordinal = engine.meta().volume_ordinal_str("v").unwrap();
+        engine.delete_volume("v").unwrap();
+        engine.clone_snapshot("source", "s", "v").unwrap();
+        let zones = engine.zone_manager().unwrap();
+        for (offset, len) in [(0, 4096), (512, 512), (1024, 8192)] {
+            let mut data = vec![0; len];
+            let _ = zones.read_bytes("v", ordinal, offset, old.created_at, &mut data);
+            assert!(data.iter().all(|byte| *byte == 0), "{len} bytes at {offset}");
+        }
+        let clone = engine.open_volume("v").unwrap();
+        assert_eq!(clone.read(3584, 1024).unwrap(), [[7; 512], [0; 512]].concat());
+        engine.shutdown().unwrap();
     }
 }

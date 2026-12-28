@@ -240,6 +240,7 @@ impl DedupScanner {
                     meta,
                     io_engine,
                     lifecycle,
+                    buffer_pool,
                     candidate,
                     pba_lifecycle,
                     &mut skipped_sweep,
@@ -288,6 +289,7 @@ impl DedupScanner {
                     Self::cold_tail_drain(
                         meta,
                         lifecycle,
+                        buffer_pool,
                         candidate,
                         pba_lifecycle,
                         read_pool,
@@ -298,6 +300,7 @@ impl DedupScanner {
                     Self::cold_tail_rescan(
                         meta,
                         lifecycle,
+                        buffer_pool,
                         candidate,
                         pba_lifecycle,
                         read_pool,
@@ -540,6 +543,7 @@ impl DedupScanner {
         meta: &MetaStore,
         io_engine: &IoEngine,
         lifecycle: &VolumeLifecycleManager,
+        buffer_pool: &WriteBufferPool,
         candidate: &CandidateCache,
         pba_lifecycle: &PbaLifecycle,
         sweep: &mut SkippedSweep,
@@ -561,6 +565,9 @@ impl DedupScanner {
             }
 
             let result = lifecycle.with_read_lock(&vol_id.0, || -> OnyxResult<bool> {
+                let Some(_moving) = buffer_pool.enter_move(&vol_id.0, *lba, 1) else {
+                    return Ok(false);
+                };
                 // Same-LBA concurrent commits are arbitrated by
                 // metadb's per-LBA seq_guard CAS; no onyx-side
                 // stripe lock here. The re-check below guards the
@@ -739,6 +746,7 @@ impl DedupScanner {
     fn cold_tail_rescan(
         meta: &MetaStore,
         lifecycle: &VolumeLifecycleManager,
+        buffer_pool: &WriteBufferPool,
         candidate: &CandidateCache,
         pba_lifecycle: &PbaLifecycle,
         read_pool: Option<&ReadPool>,
@@ -847,6 +855,7 @@ impl DedupScanner {
             Self::process_cold_tail_targets(
                 meta,
                 lifecycle,
+                buffer_pool,
                 candidate,
                 pba_lifecycle,
                 pool,
@@ -874,6 +883,7 @@ impl DedupScanner {
     fn process_cold_tail_targets(
         meta: &MetaStore,
         lifecycle: &VolumeLifecycleManager,
+        buffer_pool: &WriteBufferPool,
         candidate: &CandidateCache,
         pba_lifecycle: &PbaLifecycle,
         pool: &ReadPool,
@@ -1039,6 +1049,9 @@ impl DedupScanner {
                 // `metadb_seq0_in_l2p_remap_bypasses_guard_and_clobbers_newer_write`
                 // regression test).
                 let outcome = lifecycle.with_read_lock(&vol_id.0, || -> OnyxResult<u8> {
+                    let Some(_moving) = buffer_pool.enter_move(&vol_id.0, *lba, 1) else {
+                        return Ok(0); // being discarded
+                    };
                     let Some((current, observed_seq)) = meta.get_mapping_with_seq(vol_id, *lba)?
                     else {
                         return Ok(0); // gone
@@ -1126,6 +1139,7 @@ impl DedupScanner {
     fn cold_tail_drain(
         meta: &MetaStore,
         lifecycle: &VolumeLifecycleManager,
+        buffer_pool: &WriteBufferPool,
         candidate: &CandidateCache,
         pba_lifecycle: &PbaLifecycle,
         read_pool: Option<&ReadPool>,
@@ -1169,6 +1183,7 @@ impl DedupScanner {
             Self::process_cold_tail_targets(
                 meta,
                 lifecycle,
+                buffer_pool,
                 candidate,
                 pba_lifecycle,
                 pool,

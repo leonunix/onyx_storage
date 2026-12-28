@@ -460,6 +460,10 @@ pub struct EngineStatusSnapshot {
     /// Why batched exclusive lock acquisitions waited, per LD role and table.
     pub chunklet_lock_contention: Vec<ChunkletLockContentionSnapshot>,
     pub chunklet_recovery: Option<ChunkletRecoverySnapshot>,
+    pub chunklet_scrub: Option<crate::chunklet_scrub::ScrubSnapshot>,
+    pub lv3_room: Option<crate::buffer::pool::RoomSnapshot>,
+    /// What each disk of the pool said about itself last.
+    pub disk_health: Vec<crate::disk_health::DiskHealth>,
     pub metadb_memory: Option<MetaMemorySnapshot>,
     pub buffer_shards: Vec<BufferShardSnapshot>,
     pub allocator_free_blocks: Option<u64>,
@@ -562,6 +566,24 @@ impl EngineStatusSnapshot {
                 out,
                 "LV2_WRITES_LOST: at least {lost} acknowledged writes were damaged in every copy of \
                  LV2 when the engine started; their blocks have older data (see the log)"
+            );
+        }
+        let metrics = &self.metrics;
+        if metrics.lv3_units_damaged > 0 {
+            let _ = writeln!(
+                out,
+                "DATA_DAMAGED: {} times data in LV3 was damaged and could not be repaired; reads \
+                 of it fail (see the log)",
+                metrics.lv3_units_damaged
+            );
+        }
+        if metrics.lv3_units_repaired > 0 {
+            let _ = writeln!(
+                out,
+                "DATA_REPAIRED: {} times a disk gave back other data than was written; it was \
+                 repaired from the rest of the stripe, {} blocks in all ({} did not take it). See \
+                 the log for the disk",
+                metrics.lv3_units_repaired, metrics.lv3_blocks_repaired, metrics.lv3_blocks_not_repaired
             );
         }
         let restored = in_shards(|shard| shard.restored_entries);
@@ -683,6 +705,13 @@ impl EngineStatusSnapshot {
         if let Some(recovery) = &self.chunklet_recovery {
             recovery.render(&mut out);
         }
+        if let Some(scrub) = &self.chunklet_scrub {
+            scrub.render(&mut out);
+        }
+        if let Some(room) = &self.lv3_room {
+            room.render(&mut out);
+        }
+        crate::disk_health::render(&self.disk_health, &mut out);
         if let Some(wp) = &self.chunklet_write_path {
             // The wrapper ABOVE the per-level ledger. `total - inner` is what
             // `chunklet_r6_batch` structurally cannot see, and `keys/calls` is the

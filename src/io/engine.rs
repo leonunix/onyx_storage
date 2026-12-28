@@ -1889,6 +1889,16 @@ impl IoEngine {
         &self.device
     }
 
+    /// See [`crate::io::repair::reread_unit`].
+    pub(crate) fn reread_unit(
+        &self,
+        mapping: &crate::meta::schema::BlockmapValue,
+        metrics: &EngineMetrics,
+    ) -> Option<super::repair::Reread> {
+        let offset = self.pba_to_offset(mapping.pba);
+        super::repair::reread_unit(&*self.device, offset, mapping, metrics)
+    }
+
     /// Tell the disks that `extents` are free, see [`BlockBackend::discard_many`].
     pub fn discard(&self, extents: &[Extent]) -> OnyxResult<bool> {
         let bytes = |blocks: u32| u64::from(blocks) * self.block_size as u64;

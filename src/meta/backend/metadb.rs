@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -15,7 +15,9 @@ use serde::Serialize;
 use crate::config::MetaConfig;
 use crate::error::{OnyxError, OnyxResult};
 use crate::meta::schema::{BlockmapValue, ContentHash, DedupEntry, FLAG_DEDUP_SKIPPED};
-use crate::meta::store::{DedupHitResult, RemapCleanup, SnapshotInfo, SnapshotRestoreStats};
+use crate::meta::store::{
+    DedupHitResult, MetaCheck, RemapCleanup, SnapshotInfo, SnapshotRestoreStats,
+};
 use crate::metrics::MetaMemorySnapshot;
 use crate::space::extent::Extent;
 use crate::types::{Lba, Pba, VolumeConfig, VolumeId, VolumeUuid};
@@ -65,6 +67,9 @@ pub(crate) struct MetadbBackend {
     /// on the file backend. Drives `swap_ld` + OMET superblock rewrite + metadb
     /// device ceiling widen when the meta LD is extended online.
     meta_grower: Option<meta_ld::MetaLdGrower>,
+    /// Damaged copies of the superblock and the volume catalog on the meta LD that were
+    /// repaired. The others metadb counts.
+    meta_ld_repaired: AtomicU64,
     // Lineage GC freed-PBA signal channel.
     //
     // `metadb` invokes `freed_pbas_sink` synchronously on its GC driver
@@ -421,6 +426,7 @@ impl MetadbBackend {
             Some(pool),
             Some(meta_ld.grower),
         )
+        .inspect(|this| this.meta_ld_repaired.store(meta_ld.repaired, Ordering::Relaxed))
     }
 
     /// Propagate an online meta-LD extend: swap the freshly-opened extended LD
@@ -438,6 +444,42 @@ impl MetadbBackend {
                 "meta backend is not on a growable chunklet LD".into(),
             )),
         }
+    }
+
+    /// See [`MetaStore::check_meta_pages`](crate::meta::store::MetaStore::check_meta_pages).
+    pub(crate) fn check_meta_pages(&self, from: u64, budget: usize) -> OnyxResult<MetaCheck> {
+        let mut repaired = 0;
+        if from == 0 {
+            if let Some(grower) = &self.meta_grower {
+                repaired += u64::from(grower.check_superblock()?);
+            }
+            if let CatalogStore::Ld(slots) = &self.catalog_store {
+                repaired += slots.check(&self.catalog.lock().unwrap())?;
+            }
+            self.meta_ld_repaired.fetch_add(repaired, Ordering::Relaxed);
+        }
+        let check = self.db.check_pages(from, budget)?;
+        let pages = check.bad.iter().map(|page_id| format!("page {page_id}"));
+        let records = check.bad_journal_records.iter().map(|seq| format!("journal record {seq}"));
+        Ok(MetaCheck {
+            checked: check.checked,
+            repaired: repaired + check.repaired,
+            bad: pages.chain(records).collect(),
+            next: check.next,
+        })
+    }
+
+    pub(crate) fn is_meta_page_in_use(&self, offset: u64) -> Option<bool> {
+        let page = self.meta_grower.as_ref()?.page_at(offset)?;
+        Some(self.db.is_page_in_use(page))
+    }
+
+    pub(crate) fn meta_pages_repaired(&self) -> u64 {
+        self.meta_ld_repaired.load(Ordering::Relaxed) + self.db.meta_pages_repaired()
+    }
+
+    pub(crate) fn meta_pages_bad(&self) -> usize {
+        self.db.meta_pages_bad()
     }
 
     /// Shared tail of both open paths: validate the catalog against the store,
@@ -503,6 +545,7 @@ impl MetadbBackend {
             catalog_store,
             chunklet_pool,
             meta_grower,
+            meta_ld_repaired: AtomicU64::new(0),
             lineage_freed_pbas_tx,
             lineage_freed_pbas_rx,
             rc_freed_rx,
@@ -1728,6 +1771,50 @@ impl MetadbBackend {
             scan?;
         }
         Ok(referenced.into_iter().map(AtomicBool::into_inner).collect())
+    }
+
+    /// Every unit that a volume or a snapshot has in one of `extents`, once, as one of its
+    /// mappings. One scan of all mappings, from up to `threads` threads.
+    ///
+    /// By the time the caller looks at a unit it can be gone, and its blocks have something else,
+    /// unless they were pinned before this call. An error as soon as `is_wanted` says no.
+    pub(crate) fn units_on(
+        &self,
+        extents: &[(Pba, u32)],
+        threads: usize,
+        is_wanted: &(dyn Fn() -> bool + Sync),
+    ) -> OnyxResult<Vec<BlockmapValue>> {
+        let mut sorted: Vec<(u64, u64)> =
+            extents.iter().map(|(start, count)| (start.0, start.0 + u64::from(*count))).collect();
+        sorted.sort_unstable();
+        // Apart from each other, so that only the last one that starts early enough can match.
+        let mut parts: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in sorted.into_iter().filter(|(start, end)| start < end) {
+            match parts.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => parts.push((start, end)),
+            }
+        }
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let units = Mutex::new(HashMap::new());
+        self.db.scan_l2p_reachable_parallel(threads, |value| {
+            if !is_wanted() {
+                return Err(onyx_metadb::MetaDbError::Stopped);
+            }
+            let unit = decode_l2p_value(value)
+                .map_err(|err| onyx_metadb::MetaDbError::Corruption(err.to_string()))?;
+            let start = unit.pba.0;
+            let end = start + u64::from(unit.physical_blocks(crate::types::BLOCK_SIZE));
+            let before = parts.partition_point(|part| part.0 < end);
+            if start < end && before > 0 && parts[before - 1].1 > start {
+                let id = (start, unit.slot_offset, unit.unit_compressed_size, unit.crc32);
+                units.lock().unwrap().insert(id, unit);
+            }
+            Ok(())
+        })?;
+        Ok(units.into_inner().unwrap().into_values().collect())
     }
 
     pub(crate) fn iter_refcounts(&self) -> OnyxResult<Vec<(Pba, u32)>> {
@@ -3008,10 +3095,9 @@ pub fn rebuild_free_list_offline(
         .path()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("<meta-ld>"));
-    let mut db_config = metadb_config_for_offline_audit(&label, config);
-    db_config.device_free_list_scan_on_open = true;
-    db_config.reclaim_orphans_on_open = true;
-    let db = meta_ld::open_for_offline_audit(meta_backend, db_config, config.page_write_workers)?;
+    let db_config = metadb_config_for_offline_audit(&label, config);
+    let (workers, find) = (config.page_write_workers, meta_ld::FreePages::Find);
+    let db = meta_ld::open_for_offline_audit(meta_backend, db_config, workers, find)?;
     // A forced flush selects every shard, so it always publishes a manifest
     // and with it a bitmap carrying the rebuilt list.
     db.flush()?;
@@ -3091,7 +3177,8 @@ fn open_meta_ld_for_offline_audit(
         .cloned()
         .unwrap_or_else(|| PathBuf::from("<meta-ld>"));
     let db_config = metadb_config_for_offline_audit(&label, config);
-    meta_ld::open_for_offline_audit(meta_backend, db_config, config.page_write_workers)
+    let (workers, listed) = (config.page_write_workers, meta_ld::FreePages::AsListed);
+    meta_ld::open_for_offline_audit(meta_backend, db_config, workers, listed)
 }
 
 fn metadb_config_for_offline_audit(path: &Path, config: &MetaConfig) -> MetaDbConfig {

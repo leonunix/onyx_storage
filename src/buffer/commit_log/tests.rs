@@ -5379,6 +5379,152 @@ fn acknowledged_writes_survive_crashes_of_a_wrapping_ring() {
                 unflushed.insert(entry.seq, entry.start_lba.0 / 16);
             }
         }
-        assert!(full > 100, "{path:?}: the ring was full {full} times");
+        // That it comes to that at all. With any other seed it may be less.
+        let usual = std::env::var_os("CRASH_SEED").is_none();
+        assert!(!usual || full > 100, "{path:?}: the ring was full {full} times");
     }
+}
+
+/// A discard that had to wait for a snapshot is for what was written before it. What comes in
+/// while it is done stays.
+#[test]
+fn a_discard_forgets_pending_writes_but_not_newer_ones() {
+    let (pool, _file) = create_pool(4096 * 512, Duration::ZERO);
+    let pool = Arc::new(pool);
+    let write = |lba: u64| pool.append("v", Lba(lba), 1, &[7; 4096], 1).unwrap();
+    let latest = |lba: u64, seq: u64| {
+        let found = pool.lookup("v", Lba(lba)).unwrap().is_some_and(|entry| entry.seq == seq);
+        assert_eq!(found, pool.is_latest_lba_seq("v", Lba(lba), seq, 1));
+        found
+    };
+    let hold = pool.hold_writes("v");
+    let old: Vec<u64> = (0..6).map(write).collect();
+    assert!(pool.defer_discard("v", Lba(1), 4));
+    // Takes this block out of it.
+    let after = write(2);
+    hold.release_writes();
+    let mut newer = 0;
+    let mut deleted = Vec::new();
+    while let Some((start, lbas)) = hold.next_discard() {
+        let delete = |from: Lba, to: Lba| {
+            if from.0 == 3 && newer == 0 {
+                newer = write(4);
+            }
+            deleted.push(from.0..to.0);
+            Ok(())
+        };
+        pool.discard("v", start, lbas as u32, true, delete).unwrap();
+    }
+    assert_eq!(deleted, [1..2, 1..2, 3..5, 3..5]);
+    let there: Vec<bool> = (0..6).map(|lba| latest(lba, old[lba as usize])).collect();
+    assert_eq!(there, [true, false, false, false, false, true]);
+    assert!(latest(2, after) && latest(4, newer));
+
+    // One that does not have to wait takes everything, and looks no further without pending
+    // writes.
+    drop(hold);
+    let mut deleted = Vec::new();
+    pool.discard("v", Lba(0), 5, false, |from, to| Ok(deleted.push(from.0..to.0))).unwrap();
+    pool.discard("v", Lba(1000), 5, false, |from, to| Ok(deleted.push(from.0..to.0))).unwrap();
+    assert_eq!(deleted, [0..5, 0..5, 1000..1005]);
+    assert!(!latest(0, old[0]) && !latest(2, after) && !latest(4, newer) && latest(5, old[5]));
+}
+
+fn move_block(pool: &WriteBufferPool, lba: u64) -> OnyxResult<bool> {
+    let source = crate::space::extent::Extent::new(crate::types::Pba(4096), 1);
+    let moved =
+        pool.append_relocation_deferred_checked("v", Lba(lba), 1, &[9; 4096], 1, source, || Ok(true));
+    moved.map(|ticket| ticket.is_some())
+}
+
+/// Appends wait for space as long as it takes, and hold their blocks meanwhile. A discard must
+/// not wait for them: the log may have no space until it is done.
+#[test]
+fn a_discard_does_not_wait_for_an_append_that_waits_for_space() {
+    // For two entries.
+    let file = NamedTempFile::new().unwrap();
+    let size = 4096 + 4096 + 2 * 8192 + 4096;
+    file.as_file().set_len(size).unwrap();
+    let pool = WriteBufferPool::open_with_options_full_and_limits(
+        Arc::new(NoUringCountingBackend::open(file.path(), size, 0)),
+        Duration::ZERO,
+        1,
+        1,
+        Duration::MAX,
+        64 * 1024 * 1024,
+        None,
+        BufferRuntimeLimits::default(),
+    );
+    let pool = Arc::new(pool.unwrap());
+    let write = |vol: &str, lba: u64| pool.append(vol, Lba(lba), 1, &[7; 4096], 1).unwrap();
+    // The log cannot give up the first one until the discard is done.
+    let hold = pool.hold_writes("v");
+    let seq = write("v", 5);
+    write("w", 0);
+    assert!(pool.defer_discard("v", Lba(5), 1));
+    hold.release_writes();
+    let (start, lbas) = hold.next_discard().unwrap();
+    assert!(pool.is_held("v", seq, start, 1));
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| pool.append("v", Lba(5), 1, &[8; 4096], 1));
+        while pool.try_lock_append_order("v", Lba(5), 1, Duration::ZERO).is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let discard =
+            scope.spawn(|| pool.discard("v", start, lbas as u32, true, |_, _| Ok(())).unwrap());
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !discard.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let in_time = discard.is_finished() && !waiting.is_finished();
+        pool.fence_meta("the test is over");
+        waiting.join().unwrap().unwrap_err();
+        assert!(in_time);
+    });
+    assert!(!pool.is_latest_lba_seq("v", Lba(5), seq, 1));
+    assert!(hold.next_discard().is_none());
+}
+
+/// What GC moves is no newer write, whenever it comes.
+#[test]
+fn a_discard_takes_what_was_moved_as_well() {
+    let (pool, _file) = create_pool(4096 * 512, Duration::ZERO);
+    let pool = Arc::new(pool);
+    let there = |lba: u64| pool.lookup("v", Lba(lba)).unwrap().is_some();
+    let hold = pool.hold_writes("v");
+    assert!(pool.defer_discard("v", Lba(0), 4));
+    assert!(move_block(&pool, 1).unwrap() && there(1));
+    hold.release_writes();
+    let (start, lbas) = hold.next_discard().unwrap();
+    assert_eq!((start, lbas), (Lba(0), 4));
+    assert!(move_block(&pool, 2).unwrap() && there(2));
+    let mut deleted = Vec::new();
+    let delete = |from: Lba, to: Lba| {
+        // Too late to be found by the discard. So it is not moved at all.
+        assert!(!move_block(&pool, 3).unwrap() && move_block(&pool, 4).unwrap());
+        assert!(pool.enter_move("v", Lba(0), 1).is_none() && pool.enter_move("w", Lba(0), 1).is_some());
+        deleted.push(from.0..to.0);
+        Ok(())
+    };
+    pool.discard("v", start, lbas as u32, true, delete).unwrap();
+    assert_eq!(deleted, [0..4, 0..4]);
+    assert_eq!((0..5).map(there).collect::<Vec<_>>(), [false, false, false, false, true]);
+    assert!(move_block(&pool, 3).unwrap());
+}
+
+/// One that is under way has seen the mapping, and comes first.
+#[test]
+fn a_discard_waits_for_moves_that_have_begun() {
+    let (pool, _file) = create_pool(4096 * 512, Duration::ZERO);
+    let moving = pool.enter_move("v", Lba(7), 1).unwrap();
+    std::thread::scope(|scope| {
+        let discard = scope.spawn(|| pool.discard("v", Lba(0), 10, false, |_, _| Ok(())).unwrap());
+        while pool.enter_move("v", Lba(9), 1).is_some() {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!discard.is_finished());
+        drop(moving);
+    });
+    assert!(pool.enter_move("v", Lba(9), 1).is_some());
 }

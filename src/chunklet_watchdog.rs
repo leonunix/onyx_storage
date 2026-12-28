@@ -38,6 +38,8 @@ use std::time::Duration;
 use onyx_chunklet::pool::PdHealth;
 use onyx_chunklet::{PdId, Pool, RaidLevel};
 
+use crate::chunklet_ops::is_any_job_running;
+
 /// How often the loop wakes to check the stop flag. The configured probe
 /// interval is rounded up to a whole number of these ticks.
 const STOP_CHECK_TICK: Duration = Duration::from_millis(500);
@@ -277,7 +279,7 @@ fn resume_failover(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepStat
         return;
     };
     // A rebuild ends a rebalance, but cannot run next to another one.
-    if any_job_running(&["scrub", "rebalance"]) || !state.failover.due(cfg.fail_threshold) {
+    if is_any_job_running(&["scrub", "rebalance"]) || !state.failover.due(cfg.fail_threshold) {
         return;
     }
     match crate::chunklet_ops::start_auto_failover(pool, &pd_id.to_string()) {
@@ -304,7 +306,7 @@ fn auto_reintegrate(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepSta
     };
     let failed: HashSet<PdId> = pool.failed_pds().into_iter().collect();
     state.reintegrate.retain(|pd_id, _| failed.contains(pd_id));
-    if failed.is_empty() || any_job_running(&["scrub", "rebalance"]) {
+    if failed.is_empty() || is_any_job_running(&["scrub", "rebalance"]) {
         return;
     }
     for (path, old_pd) in crate::chunklet_pool::find_returned_pool_disks(glob, pool) {
@@ -330,7 +332,7 @@ fn auto_reintegrate(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepSta
 /// the reason: a disk that is back or new, a rebuild, or a rebalance that a rebuild ended.
 /// If there is still something left after it, it failed and waits longer each time.
 fn auto_rebalance(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepState) {
-    if any_job_running(&["scrub"]) || lost_member(pool).is_some() {
+    if is_any_job_running(&["scrub"]) || lost_member(pool).is_some() {
         return;
     }
     let target = cfg.rebalance_target_skew_pct;
@@ -355,12 +357,6 @@ fn auto_rebalance(pool: &Arc<Pool>, cfg: &WatchdogConfig, state: &mut SweepState
             "chunklet watchdog: cannot tell whether data has to be moved, will retry next sweep"
         ),
     }
-}
-
-/// Of any kind but those in `but`.
-fn any_job_running(but: &[&str]) -> bool {
-    let jobs = crate::chunklet_ops::all_jobs();
-    jobs.iter().any(|job| job.state == "running" && !but.contains(&job.kind.as_str()))
 }
 
 #[cfg(test)]

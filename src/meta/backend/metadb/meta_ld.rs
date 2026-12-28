@@ -14,6 +14,13 @@
 //! `onyx` owns the superblock + catalog slots; metadb only ever sees the two
 //! windows (page window, journal ring), addressed from 0. All device IO on this
 //! path is synchronous batched writes + `flush` — io_uring lives inside chunklet.
+//!
+//! # Copies
+//!
+//! The LD is a mirror, and which of its copies a read gets nobody knows: if one is
+//! damaged, the other one is good. So whatever has a checksum looks at all of them
+//! and makes them the same: metadb for its windows, this module for the superblock
+//! and the catalog slots.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -22,9 +29,10 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
+use onyx_metadb::copies::Versions;
 use onyx_metadb::{
-    BlockPageDevice, Config as MetaDbConfig, Db, JournalDevice, MetaDbError, PageBlockIo,
-    PageDevice, RING_BLOCK_SIZE,
+    BlockPageDevice, ChooseCopy, Config as MetaDbConfig, Db, JournalDevice, MetaDbError,
+    PageBlockIo, PageDevice, Settled, RING_BLOCK_SIZE,
 };
 
 use onyx_chunklet::ld::LogicalDisk;
@@ -88,6 +96,60 @@ fn meta_err(e: OnyxError) -> MetaDbError {
 
 fn onyx_err(e: MetaDbError) -> OnyxError {
     OnyxError::MetaDb(e)
+}
+
+/// `BlockBackend::settle_copies` as metadb wants it.
+fn settle_copies(
+    device: &dyn BlockBackend,
+    offset: u64,
+    len: usize,
+    choose: &mut ChooseCopy<'_>,
+) -> Result<Option<Settled>, MetaDbError> {
+    let settled = device.settle_copies(offset, len, &mut |copies| choose(copies));
+    Ok(settled.map_err(meta_err)?.map(|settled| Settled {
+        data: settled.data,
+        rewritten: settled.rewritten,
+    }))
+}
+
+/// What all copies have there, or what there is if there is only one.
+fn read_versions(device: &dyn BlockBackend, offset: u64, len: usize) -> OnyxResult<Versions> {
+    if device.copies() > 1 {
+        let settle = |offset: u64, len: usize, choose: &mut ChooseCopy<'_>| {
+            settle_copies(device, offset, len, choose)
+        };
+        if let Some(versions) = Versions::read(&settle, offset, len).map_err(onyx_err)? {
+            return Ok(versions);
+        }
+    }
+    let mut data = vec![0u8; len];
+    device.read_at(&mut data, offset)?;
+    Ok(Versions::single(data))
+}
+
+fn is_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&byte| byte == 0)
+}
+
+/// Set to go on without metadata that is damaged in all copies, see
+/// `Config::accept_metadata_loss` of metadb. Not in the configuration file, since it is
+/// for one start.
+const ACCEPT_LOSS: &str = "ONYX_ACCEPT_METADATA_LOSS";
+
+fn accepts_loss() -> bool {
+    std::env::var(ACCEPT_LOSS).is_ok_and(|value| value == "1")
+}
+
+/// Open metadb, and say how to go on if it refuses to lose something.
+fn open_db(mut config: MetaDbConfig, parts: &MetaDeviceParts) -> OnyxResult<Arc<Db>> {
+    config.accept_metadata_loss = accepts_loss();
+    let (pages, journal) = (parts.page_device.clone(), parts.journal_device.clone());
+    Db::open_on_device(config, pages, journal).map_err(|error| match error {
+        MetaDbError::Corruption(text) => onyx_err(MetaDbError::Corruption(
+            text.replace("Config::accept_metadata_loss", &format!("to start with {ACCEPT_LOSS}=1")),
+        )),
+        error => onyx_err(error),
+    })
 }
 
 // ─────────────────────────── OMET superblock ───────────────────────────
@@ -350,6 +412,19 @@ impl PageBlockIo for MetaWindow {
         // LD, so the page-window slice can now widen up to the new device size.
         self.slice.grow_len(new_bytes).map_err(meta_err)
     }
+
+    fn settle_copies(
+        &self,
+        offset: u64,
+        len: usize,
+        choose: &mut ChooseCopy<'_>,
+    ) -> Result<Option<Settled>, MetaDbError> {
+        settle_copies(&self.slice, offset, len, choose)
+    }
+
+    fn copies(&self) -> usize {
+        self.slice.copies()
+    }
 }
 
 fn write_batch_ranges(ops: &[(u64, &[u8])]) -> Vec<std::ops::Range<usize>> {
@@ -413,6 +488,20 @@ impl JournalDevice for JournalWindow {
     fn flush(&self) -> Result<(), MetaDbError> {
         self.slice.flush().map_err(meta_err)
     }
+
+    fn settle_copies(
+        &self,
+        idx: u64,
+        count: u64,
+        choose: &mut ChooseCopy<'_>,
+    ) -> Result<Option<Settled>, MetaDbError> {
+        let block = RING_BLOCK_SIZE as u64;
+        settle_copies(&self.slice, idx * block, (count * block) as usize, choose)
+    }
+
+    fn copies(&self) -> usize {
+        self.slice.copies()
+    }
 }
 
 // ─────────────────────────── volume-catalog A/B slots ───────────────────────────
@@ -429,35 +518,109 @@ pub(super) struct MetaLdCatalog {
     slot_bytes: u64,
     /// `(current_generation, next_write_targets_slot_a)`.
     state: Mutex<(u64, bool)>,
+    /// Slots of which a copy was damaged when they were loaded.
+    pub(super) repaired: u64,
+}
+
+/// What a catalog slot has.
+#[derive(Debug, PartialEq, Eq)]
+enum Slot {
+    Empty,
+    /// No copy has it whole. `generation`: which it was, `u64::MAX` if that is not to be
+    /// read any more. `one_block`: it was not larger, so no crash leaves half of it.
+    Damaged { generation: u64, one_block: bool },
+    /// `differed`: not all copies had this. `damaged`: and that was no crash.
+    Whole { generation: u64, payload: Vec<u8>, differed: bool, damaged: bool },
+}
+
+/// What follows the payload of a slot if there is room in its last block: that the header
+/// is right, which the checksum in there does not cover. Older versions leave zeros.
+fn header_check(header: &[u8]) -> [u8; 8] {
+    let crc = crc32fast::hash(&header[..CATALOG_SLOT_HEADER]);
+    (u64::from(crc) << 32 | u64::from(u32::from_le_bytes(*b"HEAD"))).to_le_bytes()
+}
+
+/// Generation and length of the payload.
+fn slot_header(content: &[u8]) -> (u64, usize) {
+    let generation = u64::from_le_bytes(content[0..8].try_into().unwrap());
+    let len = u32::from_le_bytes(content[8..12].try_into().unwrap());
+    (generation, len as usize)
+}
+
+fn slot_is_whole(content: &[u8]) -> bool {
+    let end = CATALOG_SLOT_HEADER + slot_header(content).1;
+    let crc = u32::from_le_bytes(content[12..16].try_into().unwrap());
+    let payload = content.get(CATALOG_SLOT_HEADER..end);
+    let check = content.get(end..end + 8);
+    payload.is_some_and(|payload| crc32fast::hash(payload) == crc)
+        && check.is_none_or(|check| is_zero(check) || check == header_check(content))
 }
 
 impl MetaLdCatalog {
-    fn read_slot(&self, off: u64) -> OnyxResult<Option<(u64, Vec<u8>)>> {
+    /// The newest that a copy has of the slot at `off`, which all of them have afterwards.
+    fn read_slot(&self, off: u64) -> OnyxResult<Slot> {
+        let device = self.backend.as_ref();
         // Read just enough to cover the header, then (if a payload is present)
         // the aligned span holding it. Fresh slots read back all-zero → gen 0.
-        let mut head = vec![0u8; SB_BYTES as usize];
-        self.backend.read_at(&mut head, off)?;
-        let gen = u64::from_le_bytes(head[0..8].try_into().unwrap());
-        if gen == 0 {
-            return Ok(None);
+        let head = read_versions(device, off, SB_BYTES as usize)?;
+        let mut headers: Vec<_> = head.of_block(0).map(slot_header).collect();
+        headers.sort_unstable_by(|a, b| b.cmp(a));
+        headers.dedup();
+        for &(generation, len) in &headers {
+            if generation == 0 || CATALOG_SLOT_HEADER + len > self.slot_bytes as usize {
+                continue;
+            }
+            let span = align_up((CATALOG_SLOT_HEADER + len) as u64, SB_BYTES) as usize;
+            let versions = if span == SB_BYTES as usize {
+                head.clone()
+            } else {
+                read_versions(device, off, span)?
+            };
+            let blocks = 0..versions.blocks();
+            let found = versions.find(blocks.clone(), &mut |content: &[u8]| {
+                slot_header(content) == (generation, len) && slot_is_whole(content)
+            });
+            let Some(content) = found else {
+                continue; // torn, or damaged in all copies
+            };
+            let differed = !versions.same(blocks);
+            // One block is written or not: a crash leaves this one, an older one or none.
+            let by_crash = |copy: &[u8]| {
+                copy == content || is_zero(copy) || slot_is_whole(copy) && slot_header(copy).0 < generation
+            };
+            let damaged = span == SB_BYTES as usize && !head.of_block(0).all(by_crash);
+            if differed {
+                let settle = |offset: u64, len: usize, choose: &mut ChooseCopy<'_>| {
+                    settle_copies(device, offset, len, choose)
+                };
+                versions.settle(&settle, off, 0, &content).map_err(onyx_err)?;
+                self.backend.flush()?;
+                tracing::warn!(
+                    offset = off,
+                    generation,
+                    damaged,
+                    "the copies of a volume-catalog slot differed, all have the newest one now"
+                );
+            }
+            return Ok(Slot::Whole {
+                generation,
+                payload: content[CATALOG_SLOT_HEADER..CATALOG_SLOT_HEADER + len].to_vec(),
+                differed,
+                damaged,
+            });
         }
-        let len = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(head[12..16].try_into().unwrap());
-        if CATALOG_SLOT_HEADER + len > self.slot_bytes as usize {
-            return Ok(None);
-        }
-        let span = align_up((CATALOG_SLOT_HEADER + len) as u64, SB_BYTES);
-        let payload = if span as usize <= head.len() {
-            head[CATALOG_SLOT_HEADER..CATALOG_SLOT_HEADER + len].to_vec()
-        } else {
-            let mut buf = vec![0u8; span as usize];
-            self.backend.read_at(&mut buf, off)?;
-            buf[CATALOG_SLOT_HEADER..CATALOG_SLOT_HEADER + len].to_vec()
-        };
-        if crc32fast::hash(&payload) != crc {
-            return Ok(None); // torn slot
-        }
-        Ok(Some((gen, payload)))
+        let written = head.of_block(0).filter(|copy| !is_zero(copy)).map(|copy| {
+            let (generation, len) = slot_header(copy);
+            let is_header = generation > 0 && CATALOG_SLOT_HEADER + len <= self.slot_bytes as usize;
+            (if is_header { generation } else { u64::MAX }, len)
+        });
+        Ok(match written.max() {
+            None => Slot::Empty,
+            Some((generation, len)) => Slot::Damaged {
+                generation,
+                one_block: CATALOG_SLOT_HEADER + len <= SB_BYTES as usize,
+            },
+        })
     }
 
     /// Load whichever slot won and return the catalog alongside the handle.
@@ -465,34 +628,102 @@ impl MetaLdCatalog {
         backend: Arc<dyn BlockBackend>,
         sb: &MetaSuperblock,
     ) -> OnyxResult<(Self, VolumeCatalog)> {
-        let this = Self {
+        let mut this = Self {
             backend,
             a_off: sb.catalog_a_off,
             b_off: sb.catalog_b_off,
             slot_bytes: sb.catalog_slot_bytes,
             state: Mutex::new((0, true)),
+            repaired: 0,
         };
-        let a = this.read_slot(this.a_off)?;
-        let b = this.read_slot(this.b_off)?;
-        let (gen, payload, winner_is_a) = match (a, b) {
-            (None, None) => (0u64, None, false),
-            (Some((ga, pa)), None) => (ga, Some(pa), true),
-            (None, Some((gb, pb))) => (gb, Some(pb), false),
-            (Some((ga, pa)), Some((gb, pb))) => {
-                if ga >= gb {
-                    (ga, Some(pa), true)
-                } else {
-                    (gb, Some(pb), false)
+        let mut newest = (0u64, None, false);
+        let mut damaged = Vec::new();
+        for (off, is_a) in [(this.a_off, true), (this.b_off, false)] {
+            let slot = match this.read_slot(off) {
+                Err(error) if accepts_loss() => {
+                    tracing::error!(offset = off, %error, "cannot read a volume-catalog slot");
+                    Slot::Damaged {
+                        generation: u64::MAX,
+                        one_block: true,
+                    }
+                }
+                slot => slot?,
+            };
+            match slot {
+                Slot::Empty => {}
+                Slot::Damaged {
+                    generation,
+                    one_block,
+                } => damaged.push((generation, one_block)),
+                Slot::Whole {
+                    generation,
+                    payload,
+                    damaged,
+                    ..
+                } => {
+                    this.repaired += u64::from(damaged);
+                    if generation > newest.0 {
+                        newest = (generation, Some(payload), is_a);
+                    }
                 }
             }
-        };
+        }
+        let (gen, payload, winner_is_a) = newest;
+        for &(generation, one_block) in &damaged {
+            // The write that was going on when the engine stopped, or an older one.
+            if generation < gen || generation == gen + 1 && !one_block {
+                tracing::warn!(generation, "a volume-catalog slot is not whole, {gen} is used");
+            } else if accepts_loss() {
+                tracing::error!("a newer volume catalog than {gen} is damaged, {gen} is used");
+            } else {
+                return Err(OnyxError::Config(format!(
+                    "the volume catalog is damaged in all copies. {ACCEPT_LOSS}=1 starts with \
+                     what it was before the last change, if there is that"
+                )));
+            }
+        }
         let catalog = match payload {
             Some(p) => VolumeCatalog::decode(&p)?,
             None => VolumeCatalog::default(),
         };
         // Next write targets the OTHER slot from the winner (fresh → slot A).
         *this.state.lock() = (gen, !winner_is_a);
+        if !damaged.is_empty() {
+            // Nobody has to wonder what was there the next time.
+            this.persist(&catalog)?;
+        }
         Ok((this, catalog))
+    }
+
+    /// Compare the copies of both slots and make them the same; `catalog` is what the newer
+    /// one holds. A slot without a good copy is written again. Returns how many were not good.
+    pub(super) fn check(&self, catalog: &VolumeCatalog) -> OnyxResult<u64> {
+        let (gen, next_is_a) = *self.state.lock();
+        let (newest, older) = match next_is_a {
+            true => (self.b_off, self.a_off),
+            false => (self.a_off, self.b_off),
+        };
+        let mut repaired = 0;
+        for (off, writes) in [(newest, 2), (older, 1)] {
+            match self.read_slot(off) {
+                Ok(Slot::Empty) if gen == 0 || gen == 1 && off == older => {}
+                Ok(Slot::Whole {
+                    generation,
+                    differed,
+                    ..
+                }) if generation == gen || off == older => repaired += u64::from(differed),
+                // Or no disk can read it.
+                _ => {
+                    tracing::error!(offset = off, "a volume-catalog slot had no good copy, written again");
+                    // It goes to the other slot first.
+                    for _ in 0..writes {
+                        self.persist(catalog)?;
+                    }
+                    return Ok(repaired + 1);
+                }
+            }
+        }
+        Ok(repaired)
     }
 
     /// Persist `catalog` to the non-current slot, flush, then flip.
@@ -511,10 +742,15 @@ impl MetaLdCatalog {
         let off = if write_a { self.a_off } else { self.b_off };
         let total = align_up((CATALOG_SLOT_HEADER + payload.len()) as u64, SB_BYTES) as usize;
         let mut buf = vec![0u8; total];
+        let end = CATALOG_SLOT_HEADER + payload.len();
         buf[0..8].copy_from_slice(&new_gen.to_le_bytes());
         buf[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         buf[12..16].copy_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-        buf[CATALOG_SLOT_HEADER..CATALOG_SLOT_HEADER + payload.len()].copy_from_slice(&payload);
+        buf[CATALOG_SLOT_HEADER..end].copy_from_slice(&payload);
+        let check = header_check(&buf);
+        if let Some(behind) = buf.get_mut(end..end + check.len()) {
+            behind.copy_from_slice(&check);
+        }
         self.backend.write_at(&buf, off)?;
         self.backend.flush()?;
         *st = (new_gen, !write_a);
@@ -533,6 +769,18 @@ pub(super) struct MetaLdGrower {
 }
 
 impl MetaLdGrower {
+    /// Have all copies of the superblock be what it is. Returns whether one was not.
+    pub(super) fn check_superblock(&self) -> OnyxResult<bool> {
+        check_superblock(self.backend.as_ref(), &self.sb.lock())
+    }
+
+    /// The metadb page at this offset of the LD.
+    pub(super) fn page_at(&self, offset: u64) -> Option<u64> {
+        let sb = self.sb.lock();
+        let at = offset.checked_sub(sb.pages_off).filter(|at| *at < sb.pages_bytes)?;
+        Some(at / onyx_metadb::PAGE_SIZE as u64)
+    }
+
     pub(super) fn io_scheduler(
         &self,
     ) -> Option<Arc<crate::io::block_backend::ChunkletIoScheduler>> {
@@ -580,6 +828,8 @@ pub(super) struct MetaLd {
     pub(super) catalog_store: MetaLdCatalog,
     pub(super) catalog: VolumeCatalog,
     pub(super) grower: MetaLdGrower,
+    /// How many of the superblock and the catalog slots had a damaged copy.
+    pub(super) repaired: u64,
 }
 
 /// The superblock plus the two device-generic windows metadb ever sees,
@@ -588,6 +838,8 @@ pub(super) struct MetaLd {
 struct MetaDeviceParts {
     sb: MetaSuperblock,
     fresh: bool,
+    /// A copy of the superblock was damaged.
+    repaired: bool,
     backend_dyn: Arc<dyn BlockBackend>,
     page_device: Arc<dyn PageDevice>,
     journal_device: Arc<dyn JournalDevice>,
@@ -599,7 +851,7 @@ struct MetaDeviceParts {
 /// never initialised is reported as "nothing to audit", never silently
 /// stamped with a fresh superblock.
 fn open_device_parts(
-    backend: &Arc<ChunkletBackend>,
+    backend: Arc<dyn BlockBackend>,
     create_if_missing: bool,
     page_write_workers: usize,
 ) -> OnyxResult<MetaDeviceParts> {
@@ -610,9 +862,8 @@ fn open_device_parts(
         )));
     }
 
-    let mut sb_buf = vec![0u8; SB_BYTES as usize];
-    backend.read_at(&mut sb_buf, 0)?;
-    let (sb, fresh) = match MetaSuperblock::from_block(&sb_buf) {
+    let (sb, repaired) = read_superblock(backend.as_ref())?;
+    let (sb, fresh) = match sb {
         Some(sb) if sb.flags & FLAG_METADB_INIT != 0 => (sb, false),
         _ if create_if_missing => {
             let sb = MetaSuperblock::new_fresh(capacity)?;
@@ -634,9 +885,9 @@ fn open_device_parts(
         }
     };
 
-    // Upcast clones for the byte-window slices + catalog; the grower keeps the
-    // concrete `Arc<ChunkletBackend>` so an online extend can `swap_ld` it.
-    let backend_dyn: Arc<dyn BlockBackend> = backend.clone();
+    // The grower keeps the concrete `Arc<ChunkletBackend>` so an online extend
+    // can `swap_ld` it.
+    let backend_dyn = backend;
     let pages_slice = BackendSlice::new(backend_dyn.clone(), sb.pages_off, sb.pages_bytes)?;
     let journal_slice = BackendSlice::new(backend_dyn.clone(), sb.journal_off, sb.journal_bytes)?;
     let page_io: Arc<dyn PageBlockIo> = Arc::new(MetaWindow::new(pages_slice, page_write_workers)?);
@@ -647,10 +898,69 @@ fn open_device_parts(
     Ok(MetaDeviceParts {
         sb,
         fresh,
+        repaired,
         backend_dyn,
         page_device,
         journal_device,
     })
+}
+
+/// The superblock, from any copy that has it, and whether one was damaged. `None`: there
+/// never was one. All copies have the same afterwards.
+fn read_superblock(device: &dyn BlockBackend) -> OnyxResult<(Option<MetaSuperblock>, bool)> {
+    let versions = read_versions(device, 0, SB_BYTES as usize)?;
+    let size = |copy: &[u8]| MetaSuperblock::from_block(copy).map(|sb| sb.pages_bytes);
+    // Two that are whole: it was growing when the engine stopped, and the LD is as large.
+    let newest = versions.of_block(0).max_by_key(|copy| size(copy)).expect("one at least");
+    let Some(sb) = MetaSuperblock::from_block(newest) else {
+        // Nothing but zeros is how a new LD starts. Else there is a database, or was, and a
+        // new one would write over it.
+        let is_used = |off: u64| -> OnyxResult<bool> {
+            let head = read_versions(device, off, SB_BYTES as usize)?;
+            let used = head.of_block(0).any(|copy| slot_header(copy).0 != 0 && slot_is_whole(copy));
+            Ok(used)
+        };
+        if !versions.of_block(0).all(is_zero) || is_used(CATALOG_A_OFF)? || is_used(CATALOG_B_OFF)? {
+            return Err(OnyxError::Config(
+                "the superblock of the metadata is damaged in all copies. If there is nothing \
+                 to keep, make the pool again (chunklet-init --force)"
+                    .into(),
+            ));
+        }
+        return Ok((None, false));
+    };
+    let damaged = versions.of_block(0).any(|copy| size(copy).is_none());
+    if !versions.same(0..1) {
+        put_block(device, 0, newest)?;
+        tracing::warn!(damaged, "the copies of the metadata superblock differed, repaired");
+    }
+    Ok((Some(sb), damaged))
+}
+
+fn check_superblock(device: &dyn BlockBackend, sb: &MetaSuperblock) -> OnyxResult<bool> {
+    let block = sb.to_block();
+    match read_versions(device, 0, block.len()) {
+        Ok(versions) if versions.of_block(0).all(|copy| copy == block) => return Ok(false),
+        Ok(_) => put_block(device, 0, &block)?,
+        // No disk can read it, but it may be possible to write it.
+        Err(_) => {
+            device.write_at(&block, 0)?;
+            device.flush()?;
+        }
+    }
+    tracing::warn!("a copy of the metadata superblock was damaged, written again");
+    Ok(true)
+}
+
+/// Have all copies hold `block`, and nothing else be there after a crash.
+fn put_block(device: &dyn BlockBackend, offset: u64, block: &[u8]) -> OnyxResult<()> {
+    let settled = device.settle_copies(offset, block.len(), &mut |copies| {
+        copies.iter().position(|copy| *copy == block)
+    })?;
+    if settled.is_none() {
+        device.write_at(block, offset)?;
+    }
+    device.flush()
 }
 
 /// Open (or first-time create) metadb on the meta LD `backend` (the concrete
@@ -668,16 +978,17 @@ pub(super) fn open_or_create(
         configured = configured_page_write_workers,
         "metadb meta-LD page-write pool sized"
     );
-    let parts = open_device_parts(&backend, true, workers)?;
+    let parts = open_device_parts(backend.clone(), true, workers)?;
 
     let db = if parts.fresh {
-        Db::create_on_device(db_config, parts.page_device, parts.journal_device)
+        Db::create_on_device(db_config, parts.page_device.clone(), parts.journal_device.clone())
             .map_err(onyx_err)?
     } else {
-        Db::open_on_device(db_config, parts.page_device, parts.journal_device).map_err(onyx_err)?
+        open_db(db_config, &parts)?
     };
 
     let (catalog_store, catalog) = MetaLdCatalog::load(parts.backend_dyn, &parts.sb)?;
+    let repaired = catalog_store.repaired + u64::from(parts.repaired);
     let grower = MetaLdGrower {
         backend,
         sb: Mutex::new(parts.sb),
@@ -687,7 +998,17 @@ pub(super) fn open_or_create(
         catalog_store,
         catalog,
         grower,
+        repaired,
     })
+}
+
+/// Which pages an offline open takes for free.
+#[derive(Clone, Copy)]
+pub(super) enum FreePages {
+    /// Those the last checkpoint listed.
+    AsListed,
+    /// All that nothing leads to, which means reading everything.
+    Find,
 }
 
 /// Open metadb on the meta LD `backend` for an offline audit. This never stamps
@@ -704,13 +1025,17 @@ pub(super) fn open_for_offline_audit(
     backend: Arc<ChunkletBackend>,
     mut db_config: MetaDbConfig,
     configured_page_write_workers: usize,
+    free_pages: FreePages,
 ) -> OnyxResult<Arc<Db>> {
     // Defend this lowest audit-only entry point as well as its current callers:
     // a future tool cannot accidentally pass production background-worker
     // settings and mutate the store for the lifetime of a point query.
     super::sanitize_offline_audit_config(&mut db_config);
+    let find = matches!(free_pages, FreePages::Find);
+    db_config.device_free_list_scan_on_open = find;
+    db_config.reclaim_orphans_on_open = find;
     let parts = open_device_parts(
-        &backend,
+        backend,
         false,
         page_write_workers(configured_page_write_workers),
     )?;
@@ -718,7 +1043,7 @@ pub(super) fn open_for_offline_audit(
         !parts.fresh,
         "open_device_parts(create_if_missing=false) never returns fresh"
     );
-    Db::open_on_device(db_config, parts.page_device, parts.journal_device).map_err(onyx_err)
+    open_db(db_config, &parts)
 }
 
 #[cfg(test)]
@@ -963,5 +1288,362 @@ mod tests {
         let calls = backend.calls.load(Ordering::Relaxed);
         assert!((1..=BATCH_COUNT).contains(&calls));
         assert_eq!(backend.in_flight.load(Ordering::Relaxed), 0);
+    }
+
+    /// The meta LD as a mirror in memory of which each copy can be damaged by itself.
+    mod two_copies {
+        use super::super::super::catalog::VolumeCatalogEntry;
+        use super::super::super::metadb_config_from_onyx;
+        use super::*;
+        use crate::types::{CompressionAlgo, VolumeConfig, VolumeId};
+        use onyx_metadb::testing::two_copies::{Damage, TwoCopies, Window};
+
+        const BLOCK: usize = 4096;
+        const BLOCKS: usize = (JOURNAL_OFF + MIN_JOURNAL_BYTES) as usize / BLOCK + 3000;
+        const SLOTS: [u64; 2] = [CATALOG_A_OFF, CATALOG_B_OFF];
+        const DAMAGES: [Damage; 4] = [
+            Damage::Bit,
+            Damage::Garbage,
+            Damage::Zeros,
+            // Of the page window.
+            Damage::Other(BLOCKS - 1),
+        ];
+
+        struct Mirror(Arc<Window>);
+
+        impl BlockBackend for Mirror {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> OnyxResult<()> {
+                PageBlockIo::read_at(self.0.as_ref(), offset, buf).map_err(onyx_err)
+            }
+
+            fn write_at(&self, buf: &[u8], offset: u64) -> OnyxResult<()> {
+                PageBlockIo::write_at(self.0.as_ref(), offset, buf).map_err(onyx_err)
+            }
+
+            fn flush(&self) -> OnyxResult<()> {
+                PageBlockIo::flush(self.0.as_ref()).map_err(onyx_err)
+            }
+
+            fn size(&self) -> u64 {
+                (BLOCKS * BLOCK) as u64
+            }
+
+            fn copies(&self) -> usize {
+                2
+            }
+
+            fn settle_copies(
+                &self,
+                offset: u64,
+                len: usize,
+                choose: &mut dyn FnMut(&[&[u8]]) -> Option<usize>,
+            ) -> OnyxResult<Option<crate::io::block_backend::Settled>> {
+                let settled = PageBlockIo::settle_copies(self.0.as_ref(), offset, len, choose);
+                let settled = settled.map_err(onyx_err)?;
+                Ok(settled.map(|settled| crate::io::block_backend::Settled {
+                    data: settled.data,
+                    rewritten: settled.rewritten,
+                }))
+            }
+        }
+
+        fn backend(device: &Arc<TwoCopies>) -> Arc<dyn BlockBackend> {
+            Arc::new(Mirror(device.window(0, BLOCKS)))
+        }
+
+        fn superblock() -> MetaSuperblock {
+            MetaSuperblock::new_fresh((BLOCKS * BLOCK) as u64).unwrap()
+        }
+
+        fn load(device: &Arc<TwoCopies>) -> OnyxResult<(MetaLdCatalog, VolumeCatalog)> {
+            MetaLdCatalog::load(backend(device), &superblock())
+        }
+
+        fn volume(name: String, ordinal: u16) -> (String, VolumeCatalogEntry) {
+            let config = VolumeConfig {
+                id: VolumeId(name.clone()),
+                size_bytes: 1 << 30,
+                block_size: 4096,
+                compression: CompressionAlgo::Lz4,
+                created_at: 1,
+                zone_count: 1,
+            };
+            (name, VolumeCatalogEntry::new(ordinal, config))
+        }
+
+        fn catalog(volumes: usize) -> VolumeCatalog {
+            VolumeCatalog {
+                by_id: (0..volumes).map(|n| volume(format!("vol-{n}"), n as u16)).collect(),
+                ..Default::default()
+            }
+        }
+
+        fn count(device: &Arc<TwoCopies>) -> usize {
+            load(device).unwrap().1.by_id.len()
+        }
+
+        fn slot_block(off: u64) -> usize {
+            off as usize / BLOCK
+        }
+
+        /// Catalogs with that many volumes, one after the other.
+        fn persisted(counts: &[usize]) -> Arc<TwoCopies> {
+            let device = TwoCopies::new(BLOCKS, 1);
+            for copy in 0..2 {
+                device.put(copy, BLOCKS - 1, &[0x5C; BLOCK]);
+            }
+            let slots = load(&device).unwrap().0;
+            counts.iter().for_each(|&count| slots.persist(&catalog(count)).unwrap());
+            device
+        }
+
+        #[test]
+        fn a_catalog_damaged_in_one_copy_is_taken_from_the_other() {
+            // One block, and several.
+            for newest in [5, 300] {
+                let whole = persisted(&[3, 4, newest]);
+                let blocks = catalog(newest).encode().unwrap().len().div_ceil(BLOCK);
+                for damage in DAMAGES {
+                    for (copy, block) in (0..blocks).flat_map(|block| [(0, block), (1, block)]) {
+                        let device = whole.fork();
+                        // The newest of three is in the first slot.
+                        device.damage(copy, slot_block(CATALOG_A_OFF) + block, damage);
+                        device.damage(1 - copy, slot_block(CATALOG_B_OFF), damage);
+                        let (slots, found) = load(&device).unwrap();
+                        assert_eq!(found.by_id.len(), newest, "{damage:?} {copy} {block}");
+                        if blocks == 1 && damage != Damage::Zeros {
+                            assert_eq!(slots.repaired, 2, "{damage:?}");
+                        }
+                        assert!((0..BLOCKS).all(|block| device.is_same(block)));
+                        // It goes on behind that.
+                        slots.persist(&catalog(7)).unwrap();
+                        slots.persist(&catalog(8)).unwrap();
+                        assert_eq!(count(&device), 8);
+                    }
+                }
+                // Every block in another copy.
+                let device = whole.fork();
+                for block in 0..blocks {
+                    device.damage(block % 2, slot_block(CATALOG_A_OFF) + block, Damage::Garbage);
+                }
+                assert_eq!(count(&device), newest);
+            }
+        }
+
+        /// The checksum of the payload does not cover it, and a slot with a larger one wins.
+        #[test]
+        fn a_damaged_generation_is_noticed() {
+            let whole = persisted(&[3, 4, 5]);
+            for bit in 0..64 {
+                for (off, copy) in SLOTS.into_iter().flat_map(|off| [(off, 0), (off, 1)]) {
+                    let device = whole.fork();
+                    let mut damaged = device.block(copy, slot_block(off));
+                    damaged[bit / 8] ^= 1 << (bit % 8);
+                    device.put(copy, slot_block(off), &damaged);
+                    assert_eq!(count(&device), 5, "{off} {copy} {bit}");
+                    assert!(device.is_same(slot_block(off)));
+                }
+            }
+        }
+
+        #[test]
+        fn a_crash_leaves_the_last_catalog_or_the_one_before_and_that_stays() {
+            for counts in [[0, 0, 3], [0, 3, 5], [2, 3, 5], [2, 300, 299], [0, 0, 300]] {
+                for seed in 0..40 {
+                    let counts: Vec<usize> = counts.into_iter().filter(|&n| n > 0).collect();
+                    let (last, before) = counts.split_last().unwrap();
+                    let device = persisted(before);
+                    let slots = load(&device).unwrap().0;
+                    device.crash_after(seed % 6);
+                    slots.persist(&catalog(*last)).unwrap();
+                    let device = device.crashed().unwrap_or_else(|| device.crash());
+                    let found = count(&device);
+                    let one_before = before.last().copied().unwrap_or(0);
+                    assert!([*last, one_before].contains(&found), "{counts:?}: {found}");
+                    let (slots, _) = load(&device).unwrap();
+                    assert_eq!(slots.repaired, 0, "that is no damage");
+                    for _ in 0..4 {
+                        assert_eq!(count(&device.crash()), found);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_catalog_without_a_good_copy_is_not_replaced_by_an_older_one() {
+            for damage in [Damage::Bit, Damage::Garbage] {
+                for counts in [&[3][..], &[3, 4], &[3, 4, 5]] {
+                    let device = persisted(counts);
+                    let newest = slot_block(SLOTS[(counts.len() - 1) % 2]);
+                    let good = device.block(0, newest);
+                    for copy in 0..2 {
+                        // A bit where there is something.
+                        let mut damaged = good.clone();
+                        damaged[40] ^= 1;
+                        device.put(copy, newest, &damaged);
+                        if damage == Damage::Garbage {
+                            device.damage(copy, newest, damage);
+                        }
+                    }
+                    let error = load(&device).err().unwrap().to_string();
+                    assert!(error.contains(ACCEPT_LOSS), "{error}");
+                    // One that is older does not matter.
+                    device.put(1, newest, &good);
+                    let older = slot_block(SLOTS[counts.len() % 2]);
+                    let mut damaged = device.block(0, older);
+                    damaged[40] ^= 1;
+                    if counts.len() > 1 {
+                        (0..2).for_each(|copy| device.put(copy, older, &damaged));
+                    }
+                    assert_eq!(count(&device), counts[counts.len() - 1]);
+                }
+            }
+        }
+
+        #[test]
+        fn a_check_repairs_the_catalog_even_without_a_good_copy() {
+            let device = persisted(&[3, 4, 5]);
+            let (slots, current) = load(&device).unwrap();
+            let block = slot_block(CATALOG_A_OFF);
+            assert_eq!(slots.check(&current).unwrap(), 0);
+            // What a lost write leaves: whole, but old.
+            let old = persisted(&[3]).block(0, block);
+            for damaged in [&old[..], &[0xAA; BLOCK], &[0; BLOCK]] {
+                device.put(1, block, damaged);
+                assert_eq!(slots.check(&current).unwrap(), 1);
+                assert!(device.is_same(block));
+                assert_eq!(slots.check(&current).unwrap(), 0);
+            }
+            for (off, damage) in SLOTS.into_iter().flat_map(|off| {
+                [Damage::Garbage, Damage::Zeros].map(|damage| (off, damage))
+            }) {
+                (0..2).for_each(|copy| device.damage(copy, slot_block(off), damage));
+                assert_eq!(slots.check(&current).unwrap(), 1, "{off} {damage:?}");
+                assert_eq!(slots.check(&current).unwrap(), 0);
+                assert_eq!(count(&device), 5);
+            }
+            for off in SLOTS {
+                (0..2).for_each(|copy| device.set_unreadable(copy, slot_block(off)));
+                assert_eq!(slots.check(&current).unwrap(), 1);
+                assert_eq!((device.unreadable(), count(&device)), (0, 5));
+            }
+        }
+
+        /// Older versions wrote zeros behind the payload.
+        #[test]
+        fn a_catalog_of_an_older_version_is_read() {
+            let device = persisted(&[3, 4]);
+            for off in SLOTS {
+                let mut old = device.block(0, slot_block(off));
+                let end = CATALOG_SLOT_HEADER + slot_header(&old).1;
+                assert!(!is_zero(&old[end..end + 8]) && is_zero(&old[end + 8..]));
+                old[end..end + 8].fill(0);
+                (0..2).for_each(|copy| device.put(copy, slot_block(off), &old));
+            }
+            assert_eq!(count(&device), 4);
+        }
+
+        #[test]
+        fn the_superblock_is_found_in_either_copy_and_never_made_anew() {
+            let whole = persisted(&[3]);
+            let sb = superblock();
+            let put = |device: &TwoCopies, copy, sb: &MetaSuperblock| {
+                device.put(copy, 0, &sb.to_block());
+            };
+            (0..2).for_each(|copy| put(&whole, copy, &sb));
+            let read = |device: &Arc<TwoCopies>| read_superblock(backend(device).as_ref());
+            for damage in DAMAGES {
+                for copy in 0..2 {
+                    let device = whole.fork();
+                    let mut damaged = device.block(copy, 0);
+                    damaged[60] ^= 4;
+                    device.put(copy, 0, &damaged);
+                    if damage != Damage::Bit {
+                        device.damage(copy, 0, damage);
+                    }
+                    let (found, damaged) = read(&device).unwrap();
+                    assert_eq!(found.unwrap().uuid, sb.uuid);
+                    assert!(damaged && device.is_same(0));
+                    assert!(!read(&device).unwrap().1);
+                    // Not even if there is none: that would be the end of everything.
+                    let device = whole.fork();
+                    for copy in 0..2 {
+                        device.put(copy, 0, &damaged_block(&sb));
+                        if damage != Damage::Bit {
+                            device.damage(copy, 0, damage);
+                        }
+                    }
+                    let before = device.fork();
+                    assert!(open_device_parts(backend(&device), true, 1).is_err(), "{damage:?}");
+                    let same = |block| device.block(0, block) == before.block(0, block);
+                    assert!((0..BLOCKS).all(same));
+                    // While the engine runs it is known.
+                    assert!(check_superblock(backend(&device).as_ref(), &sb).unwrap());
+                    (0..2).for_each(|copy| device.set_unreadable(copy, 0));
+                    assert!(check_superblock(backend(&device).as_ref(), &sb).unwrap());
+                    assert_eq!(read(&device).unwrap().0.unwrap().uuid, sb.uuid);
+                }
+            }
+            // The LD was growing. It is as large as the newer one says.
+            let mut larger = sb.clone();
+            larger.pages_bytes += 1 << 20;
+            for copy in 0..2 {
+                let device = whole.fork();
+                put(&device, copy, &larger);
+                let (found, damaged) = read(&device).unwrap();
+                assert_eq!(found.unwrap().pages_bytes, larger.pages_bytes);
+                assert!(!damaged && device.is_same(0));
+            }
+        }
+
+        fn damaged_block(sb: &MetaSuperblock) -> Vec<u8> {
+            let mut block = sb.to_block();
+            block[60] ^= 4;
+            block
+        }
+
+        /// Everything through the windows: one copy of every block on the LD damaged.
+        #[test]
+        fn metadb_on_a_damaged_mirror() {
+            let config = || {
+                let mut config = crate::config::MetaConfig::default();
+                config.dedup_cuckoo_buckets = 256;
+                config.dedup_shards = 1;
+                config.shards_per_partition = 1;
+                metadb_config_from_onyx(std::path::Path::new("meta-ld"), &config)
+            };
+            let device = TwoCopies::new(BLOCKS, 1);
+            let parts = open_device_parts(backend(&device), true, 1).unwrap();
+            assert!(parts.fresh);
+            let (pages, journal) = (parts.page_device.clone(), parts.journal_device.clone());
+            let db = Db::create_on_device(config(), pages, journal).unwrap();
+            let volumes: Vec<_> = (0..5).map(|_| db.create_volume().unwrap()).collect();
+            db.flush().unwrap();
+            let last = db.create_volume().unwrap();
+            drop(db);
+            for copies in [&[0][..], &[1], &[0, 1]] {
+                let device = device.fork();
+                for block in 0..BLOCKS {
+                    device.damage(copies[block % copies.len()], block, Damage::Garbage);
+                }
+                let parts = open_device_parts(backend(&device), true, 1).unwrap();
+                assert!(parts.repaired && !parts.fresh);
+                let db = open_db(config(), &parts).unwrap();
+                assert!(volumes.iter().chain([&last]).all(|v| db.volumes().contains(v)));
+                let mut check = db.check_pages(0, 100).unwrap();
+                while let Some(next) = check.next {
+                    assert!(check.bad.is_empty(), "{check:?}");
+                    check = db.check_pages(next, 100).unwrap();
+                }
+                assert!(db.meta_pages_repaired() > 0 && db.meta_pages_bad() == 0);
+            }
+            // The way out is said.
+            let pages = parts.sb.pages_off as usize / BLOCK;
+            for (copy, slot) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                device.damage(copy, pages + slot, Damage::Garbage);
+            }
+            let parts = open_device_parts(backend(&device), true, 1).unwrap();
+            assert!(open_db(config(), &parts).is_err());
+        }
     }
 }

@@ -180,6 +180,7 @@ impl BufferFlusher {
                     accum,
                     max_hits,
                     &tracked,
+                    pool,
                     meta,
                     metrics,
                     candidate,
@@ -312,6 +313,7 @@ impl BufferFlusher {
         accum: Accum,
         max_hits: usize,
         tracked: &HashMap<u64, Tracked>,
+        pool: &WriteBufferPool,
         meta: &MetaStore,
         metrics: &EngineMetrics,
         candidate: &crate::dedup::CandidateCache,
@@ -371,8 +373,8 @@ impl BufferFlusher {
             let (response_tx, response_rx) = bounded(1);
             if commit_worker_txs.is_empty() {
                 let started = Instant::now();
-                let result = meta
-                    .atomic_batch_dedup_hits_with_promote(&vol_id, &hits, &promote_entries, &seqs)
+                let volume = (&vol_id, *vol_created_at);
+                let result = Self::commit_latest_hits(pool, meta, volume, &hits, &promote_entries, &seqs)
                     .map(|(results, newly_zeroed)| writer::DedupHitCommitResponse::Committed {
                         results,
                         newly_zeroed,

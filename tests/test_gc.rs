@@ -482,6 +482,7 @@ fn gc_rewrite_overwritten_blocks() {
         &env.meta,
         &env.lifecycle,
         None,
+        &onyx_storage::metrics::EngineMetrics::default(),
     )
     .unwrap();
     assert_eq!(rewritten, 2);
@@ -638,6 +639,7 @@ fn gc_rewriter_skips_changed_lba() {
         &env.meta,
         &env.lifecycle,
         None,
+        &onyx_storage::metrics::EngineMetrics::default(),
     )
     .unwrap();
 
@@ -983,6 +985,7 @@ fn gc_rewriter_skips_lba_when_fragment_identity_changed_with_same_pba() {
         &env.meta,
         &env.lifecycle,
         None,
+        &onyx_storage::metrics::EngineMetrics::default(),
     )
     .unwrap();
     assert_eq!(
@@ -1119,6 +1122,7 @@ fn gc_rewrite_packed_fragment() {
             &env.meta,
             &env.lifecycle,
             None,
+            &onyx_storage::metrics::EngineMetrics::default(),
         )
         .unwrap();
         assert_eq!(rewritten, 1);

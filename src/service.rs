@@ -23,7 +23,7 @@ use crate::error::{OnyxError, OnyxResult};
 use crate::frontend::devices::{device_path, is_claimed, link_path, BlockDevices, DeviceNr};
 #[cfg(target_os = "linux")]
 use crate::frontend::ublk::OnyxUblkTarget;
-use crate::types::{CompressionAlgo, VolumeConfig, VolumeId};
+use crate::types::{CompressionAlgo, VolumeConfig};
 
 /// How often the control socket's listener checks its stop flag between
 /// connections (the main loop's own cadence).
@@ -523,7 +523,7 @@ impl ServiceController {
         volumes: &[VolumeConfig],
     ) -> OnyxResult<()> {
         for volume in volumes {
-            start_device(&self.devices, engine, config, volume)?;
+            start_device(&self.devices, engine, config, &volume.id.0)?;
         }
         Ok(())
     }
@@ -3061,7 +3061,7 @@ impl ServiceController {
                             let res = if parts[0] == "chunklet-rebuild" {
                                 crate::chunklet_ops::start_rebuild(&pool, ld)
                             } else {
-                                crate::chunklet_ops::start_scrub(&pool, ld)
+                                eng.start_scrub(ld)
                             };
                             match res {
                                 Ok(job_id) => {
@@ -3153,6 +3153,27 @@ impl ServiceController {
                             let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
                         }
                     }
+                    let _ = stream.flush();
+                }
+                "chunklet-find-block" | "chunklet-find" => {
+                    let guard = engine.load();
+                    let opt: &Option<OnyxEngine> = &guard;
+                    let number = parts.get(2).and_then(|n| n.parse::<u64>().ok());
+                    let found = match (opt.as_ref(), number) {
+                        (None, _) => Err("this needs a started engine".to_string()),
+                        (_, None) => Err(format!("usage: {} <name> <number>", parts[0])),
+                        (Some(engine), Some(number)) if parts[0] == "chunklet-find" => {
+                            engine.find_in_ld(parts[1], number).map_err(|e| e.to_string())
+                        }
+                        (Some(engine), Some(number)) => {
+                            engine.find_block(parts[1], number).map_err(|e| e.to_string())
+                        }
+                    };
+                    let reply = match found {
+                        Ok(found) => format!("{found}\nok\n"),
+                        Err(e) => format!("error: {e}\n"),
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
                     let _ = stream.flush();
                 }
                 "chunklet-job" => {
@@ -3346,40 +3367,41 @@ fn remove_leftovers_while_running(shutdown: Arc<AtomicBool>) {
 #[cfg(not(target_os = "linux"))]
 fn remove_leftovers_while_running(_shutdown: Arc<AtomicBool>) {}
 
-/// Serve `volume` as a block device. `None`: there are none on this system.
+/// Serve a volume as a block device. `None`: there are none on this system.
 fn start_device(
     devices: &BlockDevices,
     engine: &OnyxEngine,
     config: &OnyxConfig,
-    volume: &VolumeConfig,
+    name: &str,
 ) -> OnyxResult<Option<DeviceNr>> {
-    let name = &volume.id.0;
-    tracing::info!(volume = %name, "opening volume");
-    // Open as long as the device runs, which keeps `OnyxEngine::restore_snapshot` off it.
-    let served = engine.open_volume(name)?;
-    #[cfg(target_os = "linux")]
-    {
-        let zone_manager = engine
-            .zone_manager()
-            .ok_or_else(|| OnyxError::Config("no zone manager in meta-only mode".into()))?;
-        let target = OnyxUblkTarget::new(
-            &config.ublk,
-            zone_manager.clone(),
-            volume,
-            engine.volume_uuid(name)?,
-        )?;
-        let device = devices.start(name, move |ready| {
-            let _served = served;
-            affinity::bind_current(ThreadRole::Ublk, 0);
-            target.run(ready)
-        })?;
-        Ok(Some(device))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (devices, config, served);
-        Ok(None)
-    }
+    tracing::info!(volume = name, "opening volume");
+    engine.with_open_volume(name, |volume, served| {
+        // Open as long as the device runs, which keeps `OnyxEngine::restore_snapshot` off it.
+        let served = Arc::new(served);
+        #[cfg(target_os = "linux")]
+        {
+            let zone_manager = engine
+                .zone_manager()
+                .ok_or_else(|| OnyxError::Config("no zone manager in meta-only mode".into()))?;
+            let target = OnyxUblkTarget::new(
+                &config.ublk,
+                zone_manager.clone(),
+                volume,
+                served,
+                engine.volume_uuid(name)?,
+            )?;
+            let device = devices.start(name, move |ready| {
+                affinity::bind_current(ThreadRole::Ublk, 0);
+                target.run(ready)
+            })?;
+            Ok(Some(device))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (devices, config, volume, served);
+            Ok(None)
+        }
+    })
 }
 
 /// Where the block device of a volume is: `/dev/ublkb<number>`, and the path that is the same
@@ -3403,11 +3425,7 @@ fn serve_new_volume(
         if !engine.is_full_mode() {
             return Err(OnyxError::Config("the engine has no data device yet".into()));
         }
-        let volume = engine
-            .meta()
-            .get_volume(&VolumeId(name.to_string()))?
-            .ok_or_else(|| OnyxError::VolumeNotFound(name.to_string()))?;
-        start_device(devices, engine, config, &volume)
+        start_device(devices, engine, config, name)
     };
     let started = started().map(|device| device.and_then(|device| devices.wait_ready(device)));
     match started.map(|id| id.and_then(|_| paths_of(devices, engine, name))) {
@@ -3470,10 +3488,13 @@ fn with_roles(pool: &PoolSnapshot, config: &ChunkletConfig) -> serde_json::Value
 /// Delete a volume and its device. Returns the number of blocks freed.
 fn delete_volume(devices: &BlockDevices, engine: &OnyxEngine, name: &str) -> OnyxResult<usize> {
     refuse_in_use(devices, name)?;
+    // Not later: the next volume with this name may get a device as soon as it is there.
     engine.delete_volume_with(name, || {
         devices.stop(name);
-        if !devices.wait_gone(Some(name), DELETED_DEVICE_GOES).is_empty() {
-            tracing::warn!(name, "the ublk device of the deleted volume still has requests to finish");
+        || {
+            if !devices.wait_gone(Some(name), DELETED_DEVICE_GOES).is_empty() {
+                tracing::warn!(name, "the device of the deleted volume still has requests to finish");
+            }
         }
     })
 }

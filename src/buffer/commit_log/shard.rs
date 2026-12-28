@@ -1,3 +1,4 @@
+use super::room::Lv3Room;
 use super::*;
 
 mod payload;
@@ -106,7 +107,7 @@ impl BufferShard {
         }
     }
 
-    fn pending_range_maybe_contains_interned(
+    pub(super) fn pending_range_maybe_contains_interned(
         &self,
         vid: &Arc<str>,
         start_lba: Lba,
@@ -369,6 +370,7 @@ impl BufferShard {
         lv2_durability: Arc<Lv2DurabilityWaiter>,
         persistence_fence: Arc<OnceLock<String>>,
         write_holds: Arc<WriteHolds>,
+        room: Arc<Lv3Room>,
         ready_tx: Sender<u64>,
         shard_ready_tx: Sender<u64>,
     ) -> OnyxResult<(Self, u64)> {
@@ -453,6 +455,7 @@ impl BufferShard {
             .iter()
             .map(|e| e.value().disk_len as u64)
             .sum();
+        room.is_pending(pending_entries.iter().map(|e| u64::from(e.value().lba_count)).sum());
 
         // Build the pending_seqs index = seqs in log_order whose
         // pending_entries slot is still present (i.e. NOT in
@@ -488,6 +491,7 @@ impl BufferShard {
                 lba_index,
                 latest_lba_seq,
                 write_holds,
+                room,
                 before_hold: fast_dashmap(DASHMAP_SHARDS),
                 pending_lba_buckets,
                 pending_entries,
@@ -937,11 +941,12 @@ impl BufferShard {
     pub(super) fn reserve_append<'a>(
         &self,
         next_seq: &AtomicU64,
-        frontier_gate: &'a parking_lot::RwLock<()>,
+        frontier_gate: &'a parking_lot::RwLock<GoneVolumes>,
+        (vol_id, vol_created_at): (&str, u64),
         slot_count: u32,
         relocation_cancel: Option<&AtomicBool>,
         _profile_detail: bool,
-    ) -> OnyxResult<(AppendReservation, parking_lot::RwLockReadGuard<'a, ()>)> {
+    ) -> OnyxResult<(AppendReservation, parking_lot::RwLockReadGuard<'a, GoneVolumes>)> {
         // ── Ring lock: reserve space, wait if shard is temporarily full ──
         // The flush lane will drain entries and notify ring_space_cv.
         // The wait is TIMED (`buffer_backpressure_wait_ns` + `..._events`):
@@ -984,6 +989,10 @@ impl BufferShard {
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 let frontier_started = _profile_detail.then(Instant::now);
                 let frontier_guard = frontier_gate.read();
+                if frontier_guard.has(vol_id, vol_created_at) {
+                    self.record_reserve_wait(wait_start);
+                    return Err(OnyxError::VolumeDeleted(vol_id.to_string()));
+                }
                 #[cfg(any(test, feature = "diagnostic-metrics"))]
                 if let Some(started) = frontier_started {
                     frontier_lock_ns = frontier_lock_ns.saturating_add(Self::elapsed_ns(started));
@@ -1144,7 +1153,11 @@ impl BufferShard {
                 .fetch_add(stored.is_some() as u64, Ordering::Relaxed);
         }
         // A snapshot that is being made still needs what it replaces, see `holds`.
-        let hold = self.write_holds.written(&vid, start_lba.0, start_lba.0 + lba_count as u64);
+        // GC only moves what is there: a discard that waits takes that as well.
+        let hold = match relocation_source {
+            Some(_) => self.write_holds.from_seq(&vid),
+            None => self.write_holds.written(&vid, start_lba.0, start_lba.0 + lba_count as u64),
+        };
         let hold = hold.filter(|&from_seq| reservation.seq >= from_seq);
         let needed_by_snapshot = |seq: u64| hold.is_some_and(|from_seq| seq < from_seq);
         let mut superseded_ranges = Vec::new();
@@ -1204,6 +1217,7 @@ impl BufferShard {
             self.pending_count.fetch_add(1, Ordering::Relaxed);
             self.pending_bytes
                 .fetch_add(disk_len as u64, Ordering::Relaxed);
+            self.room.is_pending(lba_count.into());
         }
         detail_lap!(buffer_append_index_publish_ns);
         // Publish to the bounded coalescer index only AFTER pending_entries is
@@ -1501,6 +1515,13 @@ impl BufferShard {
         }
     }
 
+    /// `removed` was taken out of `pending_entries`.
+    fn no_longer_pending(&self, removed: &PendingEntry) {
+        self.pending_count.fetch_sub(1, Ordering::Relaxed);
+        self.pending_bytes.fetch_sub(removed.disk_len as u64, Ordering::Relaxed);
+        self.room.is_in_lv3(removed.lba_count.into());
+    }
+
     /// Drop the indices + cache state for an entry that was inserted but
     /// then failed to publish to the sync thread. Idempotent.
     fn evict_pending_entry(&self, seq: u64, pending: &Arc<PendingEntry>) {
@@ -1508,9 +1529,7 @@ impl BufferShard {
         self.forget_lbas(&vid, pending);
         self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
         if let Some((_, removed)) = self.pending_entries.remove(&seq) {
-            self.pending_count.fetch_sub(1, Ordering::Relaxed);
-            self.pending_bytes
-                .fetch_sub(removed.disk_len as u64, Ordering::Relaxed);
+            self.no_longer_pending(&removed);
             if let Some(ref p) = removed.payload {
                 Self::release_payload_bytes(self.payload_bytes_in_memory.as_ref(), p.len() as u64);
             }
@@ -1566,18 +1585,6 @@ impl BufferShard {
 
     pub(super) fn capacity(&self) -> u64 {
         self.ring.lock().capacity_bytes
-    }
-
-    pub(super) fn invalidate_lba_range(&self, vol_id: &str, start_lba: Lba, lba_count: u32) {
-        let vid = self.intern_vol_id(vol_id);
-        let mut key = LbaKey {
-            vol_id: vid,
-            lba: start_lba,
-        };
-        for i in 0..lba_count as u64 {
-            key.lba = Lba(start_lba.0 + i);
-            self.lba_index.remove(&key);
-        }
     }
 
     pub(super) fn is_latest_lba_seq(
@@ -2006,9 +2013,7 @@ impl BufferShard {
             let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
                 return Ok(());
             };
-            self.pending_count.fetch_sub(1, Ordering::Relaxed);
-            self.pending_bytes
-                .fetch_sub(removed_pending.disk_len as u64, Ordering::Relaxed);
+            self.no_longer_pending(&removed_pending);
             self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
             if let Some(ref p) = removed_pending.payload {
                 Self::release_payload_bytes(self.payload_bytes_in_memory.as_ref(), p.len() as u64);
@@ -2036,9 +2041,7 @@ impl BufferShard {
         let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
             return Ok(());
         };
-        self.pending_count.fetch_sub(1, Ordering::Relaxed);
-        self.pending_bytes
-            .fetch_sub(removed_pending.disk_len as u64, Ordering::Relaxed);
+        self.no_longer_pending(&removed_pending);
         self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
         if let Some(ref p) = removed_pending.payload {
             Self::release_payload_bytes(self.payload_bytes_in_memory.as_ref(), p.len() as u64);
@@ -2091,9 +2094,7 @@ impl BufferShard {
             let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
                 return Ok(());
             };
-            self.pending_count.fetch_sub(1, Ordering::Relaxed);
-            self.pending_bytes
-                .fetch_sub(removed_pending.disk_len as u64, Ordering::Relaxed);
+            self.no_longer_pending(&removed_pending);
             self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
             if let Some(ref p) = removed_pending.payload {
                 Self::release_payload_bytes(self.payload_bytes_in_memory.as_ref(), p.len() as u64);
@@ -2121,9 +2122,7 @@ impl BufferShard {
         let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
             return Ok(());
         };
-        self.pending_count.fetch_sub(1, Ordering::Relaxed);
-        self.pending_bytes
-            .fetch_sub(removed_pending.disk_len as u64, Ordering::Relaxed);
+        self.no_longer_pending(&removed_pending);
         self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
         if let Some(ref p) = removed_pending.payload {
             Self::release_payload_bytes(self.payload_bytes_in_memory.as_ref(), p.len() as u64);
@@ -2264,9 +2263,7 @@ impl BufferShard {
         let mut removed_entries = Vec::with_capacity(to_purge.len());
         for (seq, _) in &to_purge {
             if let Some((_, pending)) = self.pending_entries.remove(seq) {
-                self.pending_count.fetch_sub(1, Ordering::Relaxed);
-                self.pending_bytes
-                    .fetch_sub(pending.disk_len as u64, Ordering::Relaxed);
+                self.no_longer_pending(&pending);
                 let vid = self.intern_vol_id(&pending.vol_id);
                 self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
                 if let Some(ref p) = pending.payload {
@@ -2298,9 +2295,7 @@ impl BufferShard {
         let Some((_, removed_pending)) = self.pending_entries.remove(&seq) else {
             return Ok(false);
         };
-        self.pending_count.fetch_sub(1, Ordering::Relaxed);
-        self.pending_bytes
-            .fetch_sub(removed_pending.disk_len as u64, Ordering::Relaxed);
+        self.no_longer_pending(&removed_pending);
         self.remove_pending_buckets(&vid, pending.start_lba, pending.lba_count);
         if let Some(ref p) = removed_pending.payload {
             Self::release_payload_bytes(self.payload_bytes_in_memory.as_ref(), p.len() as u64);

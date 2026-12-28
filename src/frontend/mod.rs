@@ -1,6 +1,8 @@
 pub(crate) mod devices;
 
 #[cfg(target_os = "linux")]
+pub mod control;
+#[cfg(target_os = "linux")]
 pub mod leftovers;
 #[cfg(target_os = "linux")]
 mod links;
