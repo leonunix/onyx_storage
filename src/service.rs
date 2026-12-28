@@ -170,6 +170,8 @@ impl ServiceController {
             }
         }
 
+        remove_leftovers_while_running(self.shutdown.clone());
+
         // Main loop: poll shutdown and reload flags
         loop {
             if self.shutdown.load(Ordering::Relaxed) {
@@ -3291,6 +3293,35 @@ fn stop_ublk_device(id: u32) -> OnyxResult<()> {
 fn stop_ublk_device(_id: u32) -> OnyxResult<()> {
     Ok(())
 }
+
+/// Once a minute, delete the devices that killed engines left on this machine.
+#[cfg(target_os = "linux")]
+fn remove_leftovers_while_running(shutdown: Arc<AtomicBool>) {
+    const INTERVAL: Duration = Duration::from_secs(60);
+    let work = move || {
+        let mut known = Vec::new();
+        while !shutdown.load(Ordering::Relaxed) {
+            let leftovers = crate::frontend::leftovers::remove_leftovers();
+            if leftovers.removed > 0 {
+                tracing::info!(count = leftovers.removed, "removed ublk devices of killed engines");
+            }
+            for (id, error) in &leftovers.failed {
+                if !known.contains(id) {
+                    tracing::warn!(dev_id = id, %error, "a ublk device of a killed engine stays");
+                }
+            }
+            known = leftovers.failed.into_iter().map(|(id, _)| id).collect();
+            thread::sleep(INTERVAL);
+        }
+    };
+    // Nobody waits for it at the end: the kernel may keep it for long.
+    if let Err(error) = thread::Builder::new().name("ublk-leftovers".into()).spawn(work) {
+        tracing::warn!(%error, "no thread to remove ublk devices of killed engines");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remove_leftovers_while_running(_shutdown: Arc<AtomicBool>) {}
 
 /// Serve `volume` as a block device. `None`: there are none on this system.
 fn start_device(

@@ -184,6 +184,9 @@ onyx-storage -c config/default.toml create-volume -n newvol -s 1073741824 --comp
 onyx-storage -c config/default.toml list-volumes
 onyx-storage -c config/default.toml delete-volume -n newvol
 
+# Remove the ublk devices of engines that were killed (a running engine does it once a minute)
+onyx-storage -c config/default.toml cleanup-ublk
+
 # Graceful stop (via Unix socket, or Ctrl+C / SIGTERM)
 onyx-storage -c config/default.toml stop
 ```

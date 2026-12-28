@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(target_os = "linux")]
-use std::{fs, path::Path};
 
 use clap::{Parser, Subcommand};
 
@@ -10,7 +8,7 @@ use onyx_storage::config::OnyxConfig;
 use onyx_storage::engine::OnyxEngine;
 use onyx_storage::error::OnyxError;
 #[cfg(target_os = "linux")]
-use onyx_storage::frontend::ublk::OnyxUblkTarget;
+use onyx_storage::frontend::leftovers::remove_leftovers;
 use onyx_storage::service::{self, ServiceController};
 use onyx_storage::types::CompressionAlgo;
 
@@ -125,7 +123,8 @@ enum Command {
         #[arg(short, long)]
         volume: String,
     },
-    /// Kill stale Linux ublk devices left behind after abnormal exit
+    /// Remove the ublk devices of engines that were killed. A running engine does it once a
+    /// minute. Devices in use are left alone
     CleanupUblk,
     /// Initialize the chunklet RAID pool over `[chunklet].devices` and create
     /// the LV3/LV2/meta LDs. WIPES any existing pool state on those disks —
@@ -1060,33 +1059,6 @@ fn format_metadb_probe_human(
     out
 }
 
-#[cfg(target_os = "linux")]
-fn cleanup_stale_ublk_devices() -> anyhow::Result<usize> {
-    fn parse_dev_id(path: &Path) -> Option<u32> {
-        let name = path.file_name()?.to_str()?;
-        name.strip_prefix("ublkc")?.parse().ok()
-    }
-
-    let mut cleaned = 0usize;
-    for entry in fs::read_dir("/dev")? {
-        let entry = entry?;
-        let path = entry.path();
-        let Some(dev_id) = parse_dev_id(&path) else {
-            continue;
-        };
-        match OnyxUblkTarget::kill_device(dev_id) {
-            Ok(()) => {
-                cleaned += 1;
-                eprintln!("cleaned stale ublk device id {}", dev_id);
-            }
-            Err(err) => {
-                eprintln!("failed to clean ublk device id {}: {}", dev_id, err);
-            }
-        }
-    }
-    Ok(cleaned)
-}
-
 /// Raise `RLIMIT_NOFILE` to the hard limit and, under chunklet, warn if it is
 /// still low. chunklet's io_uring backend pins one ring (≈1 fd) per onyx IO
 /// thread (read-pool + per-shard flush writers + metadb writers) on top of
@@ -1478,8 +1450,18 @@ fn main() -> anyhow::Result<()> {
         Command::CleanupUblk => {
             #[cfg(target_os = "linux")]
             {
-                let cleaned = cleanup_stale_ublk_devices()?;
-                println!("cleaned {} stale ublk device(s)", cleaned);
+                let leftovers = remove_leftovers();
+                println!(
+                    "removed {} ublk device(s) that engines left behind; left alone: {} in use, \
+                     {} of other programs",
+                    leftovers.removed, leftovers.in_use, leftovers.foreign
+                );
+                for (id, error) in &leftovers.failed {
+                    eprintln!("device {id} could not be removed: {error}");
+                }
+                if !leftovers.failed.is_empty() {
+                    anyhow::bail!("{} device(s) could not be removed", leftovers.failed.len());
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {

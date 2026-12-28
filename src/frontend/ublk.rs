@@ -142,6 +142,9 @@ static IO_WRITE_POOL: AtomicBool = AtomicBool::new(true);
 /// Requests sent to the write pool.
 static WRITE_POOL_ROUTED: AtomicU64 = AtomicU64::new(0);
 
+/// Tells our devices from those of other programs (`leftovers.rs`).
+pub(super) const DEVICE_NAME_PREFIX: &str = "onyx-";
+
 const DEFAULT_WRITE_IO_WORKERS: usize = 8;
 
 pub fn io_write_pool_enabled() -> bool {
@@ -1198,7 +1201,7 @@ impl OnyxUblkTarget {
         let depth = self.config.queue_depth;
         let io_buf_bytes = self.config.io_buf_bytes;
         let dev_size = self.device_size_bytes;
-        let dev_name = format!("onyx-{}", self.vol_id);
+        let dev_name = format!("{DEVICE_NAME_PREFIX}{}", self.vol_id);
 
         let sess = UblkCtrlBuilder::default()
             .name(&dev_name)
