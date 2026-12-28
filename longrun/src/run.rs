@@ -110,8 +110,6 @@ fn cycle(ctl: &Arc<Ctl>, rng: &mut Rng, cycle: Cycle) {
             }
         }
     };
-    add(&ctl.counts.start_ms_sum, took.as_millis() as u64);
-    ctl.counts.start_ms_max.fetch_max(took.as_millis() as u64, Relaxed);
     doing.now("核对重启前最后的写入");
     let before = ctl.counts.sums();
     std::thread::scope(|s| {
@@ -137,6 +135,8 @@ fn cycle(ctl: &Arc<Ctl>, rng: &mut Rng, cycle: Cycle) {
         Why::Died => &ctl.counts.deaths,
     };
     add(count, 1);
+    add(&ctl.counts.start_ms_sum, took.as_millis() as u64);
+    ctl.counts.start_ms_max.fetch_max(took.as_millis() as u64, Relaxed);
     ctl.state.lock().unwrap().last_kill = unix_secs();
     let notes = if notes.is_empty() { String::new() } else { format!(",{}", notes.join(",")) };
     ctl.event(format!(
