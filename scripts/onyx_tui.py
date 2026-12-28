@@ -1039,7 +1039,7 @@ def draw(stdscr: Any, monitor: Monitor, interval: float) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Live TUI for Onyx status-json and metrics-json")
-    parser.add_argument("--config", default="config/nvme-detailed.toml")
+    parser.add_argument("--config", default="config/nvme-chunklet.toml")
     parser.add_argument("--socket-path")
     parser.add_argument("--interval", type=float, default=1.0)
     parser.add_argument("--timeout", type=float, default=2.0)

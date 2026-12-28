@@ -31,7 +31,7 @@ use onyx_storage::volume::VolumeWriteTicket;
     about = "Run fio-like workloads through the Onyx data API or embedded engine"
 )]
 struct Cli {
-    #[arg(short, long, default_value = "config/nvme-detailed.toml")]
+    #[arg(short, long, default_value = "config/default.toml")]
     config: std::path::PathBuf,
 
     /// Open the storage engine in this process. The default uses the running

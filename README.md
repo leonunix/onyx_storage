@@ -70,7 +70,7 @@ onyx-metadb (in-tree; persists on a chunklet meta LD when [meta] backend = "chun
     └── docs/      Architecture, RBAC, roadmap
 ```
 
-`dashboard/` is tracked from this repository as a Git submodule. It is the control-plane subproject for Onyx, versioned independently but mounted inside the main repository workflow.
+`metadb/` (metadata engine), `chunklet/` (RAID layer) and `dashboard/` (control plane) are repositories of their own, cloned into this directory. They are not part of this repository's history, and `git submodule` does not know them.
 
 ## Quick Start
 
@@ -83,6 +83,11 @@ onyx-metadb (in-tree; persists on a chunklet meta LD when [meta] backend = "chun
 ### Build
 
 ```bash
+git clone https://github.com/leonunix/onyx_storage.git
+cd onyx_storage
+git clone https://github.com/leonunix/onyx_metadb.git metadb
+git clone https://github.com/leonunix/onyx_chunklet.git chunklet
+git clone https://github.com/leonunix/oynx_storage_dashboard.git dashboard   # optional
 cargo build --release
 ```
 
@@ -95,7 +100,7 @@ make engine-build
 make engine-test
 ```
 
-`make` and `make all` build the Rust storage engine only. They do not build the dashboard submodule by default.
+`make` and `make all` build the Rust storage engine only. They do not build the dashboard.
 
 Build dashboard only when you explicitly need it:
 
@@ -105,12 +110,6 @@ make dashboard-frontend
 make dashboard-backend-build
 make dashboard-frontend-build
 make dashboard-build
-```
-
-If you cloned the repository fresh, initialize the submodule first:
-
-```bash
-git submodule update --init --recursive
 ```
 
 ### Make a pool

@@ -3004,7 +3004,7 @@ fn default_metadb_group_commit_timeout_us() -> u64 {
     1
 }
 fn default_metadb_wal_async_group_commit_window_us() -> u64 {
-    // Match metadb's own default; opt-in tuning lives in nvme-detailed.toml.
+    // metadb's own default.
     1000
 }
 fn default_metadb_journal_mode() -> MetadbJournalMode {

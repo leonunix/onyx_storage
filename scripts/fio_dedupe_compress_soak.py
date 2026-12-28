@@ -507,7 +507,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         description="Run a long fio dedupe+compression integrity soak against Onyx ublk"
     )
     parser.add_argument("--repo-root", default=".", help="Repository root")
-    parser.add_argument("--config", default="config/nvme-detailed.toml", help="Onyx config TOML")
+    parser.add_argument("--config", default="config/nvme-chunklet.toml", help="Onyx config TOML")
     parser.add_argument(
         "--engine-cmd",
         default="target/release/onyx-storage",

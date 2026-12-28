@@ -1,18 +1,14 @@
-/target
+/target*/
 CLAUDE.md
 AGENTS.md
 Cargo.lock
-dashboard/frontend/node_modules
-dashboard/frontend/dist
-dashboard/backend/.env.local
-dashboard/backend/internal/ui/dist
-bin/
-!src/bin/
-src/bin/*
-!src/bin/engine_bench.rs
+/bin/
 .dev/
 *.pyc
+# Repositories of their own
 /metadb/
 /chunklet/
+/dashboard/
 /longrun/target
+.claude/
 .codex

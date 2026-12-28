@@ -66,7 +66,14 @@ onyx-metadb (in-tree；[meta] backend = "chunklet" 时落在 chunklet meta LD �
 
 ### 构建
 
+`metadb/`（元数据引擎）、`chunklet/`（RAID 层）、`dashboard/`（控制面）各是独立的仓库，要克隆到本目录下（不是 git submodule）：
+
 ```bash
+git clone https://github.com/leonunix/onyx_storage.git
+cd onyx_storage
+git clone https://github.com/leonunix/onyx_metadb.git metadb
+git clone https://github.com/leonunix/onyx_chunklet.git chunklet
+git clone https://github.com/leonunix/oynx_storage_dashboard.git dashboard   # 可选
 cargo build --release
 ```
 
