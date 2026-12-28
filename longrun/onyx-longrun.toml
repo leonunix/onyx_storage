@@ -1,0 +1,151 @@
+# The acceptance run: six days on a pool of about 43 TiB. Copy to /etc/onyx-longrun.toml.
+# `onyx-longrun check-config` says whether it is understood; README.md, what it does.
+
+run_dir = "/var/lib/onyx-longrun"
+model_dir = "/dev/shm/onyx-longrun"
+seed = 20261229
+hours = 144
+
+[engine]
+program = "/usr/local/bin/onyx-storage"
+config = "/root/onyx_storage/config/nvme-chunklet.toml"
+unit = "onyx-storage.service"
+
+[every] # minutes on average
+kill = 60
+stop = 480
+snapshot = 15
+restore = 180
+temporary_volume = 30
+damage = 10
+metadata_damage = 60
+file_snapshot = 90
+switch = 45
+weather = 20
+others_check = 720
+idle = 700
+
+[at_hours]
+audit = [12, 36, 60, 80, 110, 132]
+# The first one after all of LV3 was read once: with a disk gone nothing may be wrong already
+# (`chunklet.scrub_lap_days` of the engine, 1.0).
+disk_removal = [46, 86, 122]
+full = [24, 100]
+
+[limits]
+snapshots = 3
+least_free_gib = 1200
+temporary_gib = 64
+
+[[volume]] # A database: small, most of it in few places, half of it in place again and again.
+name = "lr-db"
+size_gib = 200
+threads = 12
+mib_s = 200
+read_pct = 60
+trim_pct = 1
+sizes = [[6, 4], [3, 8], [1, 16]]
+pattern = "hot"
+sync_pct = 20
+
+[[volume]] # Virtual machines.
+name = "lr-vm"
+size_gib = 400
+threads = 12
+mib_s = 300
+read_pct = 50
+trim_pct = 2
+sizes = [[4, 4], [3, 32], [2, 128], [1, 256]]
+pattern = "even"
+sync_pct = 5
+
+[[volume]] # Backups, video.
+name = "lr-seq"
+size_gib = 400
+threads = 4
+mib_s = 300
+read_pct = 30
+sizes = [[1, 128], [2, 512], [2, 1024], [1, 4096]]
+pattern = "streams"
+
+[[volume]] # Much of it is given back.
+name = "lr-trim"
+size_gib = 200
+threads = 6
+mib_s = 100
+read_pct = 40
+trim_pct = 25
+sizes = [[2, 4], [2, 64], [1, 1024]]
+pattern = "even"
+sync_pct = 5
+
+[[volume]] # Writes smaller than a block of the engine.
+name = "lr-sector"
+size_gib = 8
+block = 512
+threads = 6
+mib_s = 20
+read_pct = 50
+trim_pct = 1
+sizes = [[4, 0.5], [2, 2.5], [2, 4], [1, 17.5]]
+pattern = "even"
+sync_pct = 20
+
+[[volume]] # Nearly everything is somewhere else too, or compresses to little.
+name = "lr-small"
+size_gib = 50
+compression = "zstd"
+threads = 6
+mib_s = 80
+read_pct = 50
+trim_pct = 1
+sizes = [[6, 4], [2, 16], [1, 128]]
+pattern = "hot"
+mix = { random = 0, quarter = 5, half = 10, three_quarters = 30, text = 20, repeated = 30, zero = 5 }
+
+[[volume]] # Few blocks, far apart.
+name = "lr-wide"
+size_gib = 40960
+used_gib = 64
+threads = 6
+mib_s = 80
+read_pct = 50
+trim_pct = 2
+sizes = [[3, 4], [2, 16], [1, 256]]
+pattern = "even"
+
+[[files]]
+name = "lr-xfs"
+size_gib = 150
+kind = "xfs"
+threads = 4
+mib_s = 60
+
+[[files]]
+name = "lr-ext4"
+size_gib = 150
+kind = "ext4"
+threads = 4
+mib_s = 60
+
+# Crashes of small engines and pools in memory, thousands of times, each at another moment.
+
+[[side_test]]
+name = "write-log"
+command = ["/usr/local/lib/onyx-longrun/onyx", "--exact", "buffer::commit_log::crash_model::acknowledged_writes_survive_any_crash"]
+env = { CRASH_SEED = "{seed}", CRASH_CHAINS = "60", TMPDIR = "{dir}" }
+
+[[side_test]]
+name = "write-log-wrapping"
+command = ["/usr/local/lib/onyx-longrun/onyx", "acknowledged_writes_survive_crashes_of_a_wrapping_ring"]
+env = { CRASH_SEED = "{seed}", TMPDIR = "{dir}" }
+
+[[side_test]]
+name = "raid6-parity"
+command = ["/usr/local/lib/onyx-longrun/chunklet", "parity_fits_after"]
+env = { CRASH_SEED = "{seed}", CRASH_ROUNDS = "40", TMPDIR = "{dir}" }
+
+[[side_test]]
+name = "metadata-copies"
+command = ["/usr/local/lib/onyx-longrun/metadb", "db::tests::copies"]
+env = { CRASH_SEED = "{seed}", CRASH_SEEDS = "30", TMPDIR = "{dir}" }
