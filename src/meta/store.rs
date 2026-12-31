@@ -401,11 +401,6 @@ impl MetaStore {
         Ok(extents)
     }
 
-    /// An error if clones of the volume keep it from being deleted.
-    pub(crate) fn refuse_if_cloned(&self, id: &VolumeId) -> OnyxResult<()> {
-        self.backend.refuse_if_cloned(id)
-    }
-
     /// Take a volume and its snapshots away from the user, for good.
     /// [`finish_deletion`](Self::finish_deletion) gives up what they hold; that
     /// takes as long as they are large and needs no lock.
@@ -477,17 +472,41 @@ impl MetaStore {
             .clone_snapshot(vol_id, snap_name, new_name, created_at)
     }
 
-    /// Restore `vol_id` in place to a named snapshot (destructive rollback).
-    /// Replays the snapshot→current diff through metadb's atomic remap path;
-    /// the caller MUST have quiesced the volume (stopped, buffer drained,
-    /// metadb synced) first. Diverged PBAs come
-    /// out of the freed-extent drains.
-    pub fn restore_snapshot(
+    /// Decide that `vol_id` goes back to a named snapshot, for good.
+    /// [`Self::finish_restore`] does it. `created_at` is the volume's new generation: writes of
+    /// older ones are over.
+    pub(crate) fn begin_restore(
         &self,
         vol_id: &VolumeId,
         snap_name: &str,
+        created_at: u64,
+    ) -> OnyxResult<()> {
+        self.backend.begin_restore(vol_id, snap_name, created_at)
+    }
+
+    /// Restore the volume to what was decided on: replays the snapshot→current diff through
+    /// metadb's remap path and makes that durable. The caller MUST have quiesced the volume.
+    /// Diverged PBAs come out of the freed-extent drains.
+    ///
+    /// After an error or a crash, before that or half-way, it can be called again.
+    /// `created_at` is the generation of the restored volume. `restored` runs before the
+    /// restore is off the record.
+    pub(crate) fn finish_restore(
+        &self,
+        vol_id: &VolumeId,
+        created_at: u64,
+        restored: impl FnOnce(),
     ) -> OnyxResult<SnapshotRestoreStats> {
-        self.backend.restore_snapshot(vol_id, snap_name)
+        self.backend.finish_restore(vol_id, created_at, restored)
+    }
+
+    /// Volumes whose restore has begun and not ended.
+    pub(crate) fn unfinished_restores(&self) -> Vec<VolumeId> {
+        self.backend.unfinished_restores()
+    }
+
+    pub(crate) fn is_being_restored(&self, vol_id: &VolumeId) -> bool {
+        self.backend.is_being_restored(vol_id)
     }
 
     pub fn put_mapping(

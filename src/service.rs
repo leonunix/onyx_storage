@@ -523,6 +523,11 @@ impl ServiceController {
         volumes: &[VolumeConfig],
     ) -> OnyxResult<()> {
         for volume in volumes {
+            // The log says why. The others need not wait for it.
+            if engine.is_being_restored(&volume.id.0) {
+                tracing::error!(volume = %volume.id.0, "no device: the volume is half restored");
+                continue;
+            }
             start_device(&self.devices, engine, config, &volume.id.0)?;
         }
         Ok(())

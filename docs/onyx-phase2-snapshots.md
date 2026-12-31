@@ -56,8 +56,17 @@ packed/multi-LBA L2P sharing).
    - **Buffer read-cache invalidation**: a flushed onyx buffer entry stays read-serving
      until its ring slot is reclaimed; `WriteBufferPool::purge_volume` now clears the
      volume's `lba_index` unconditionally so post-restore reads fall through to metadb.
-   onyx quiesces the volume first (must be **stopped**: reject if a live handle is open,
-   `purge_volume`, drain the flusher, `sync_durable`).
+   - **Crashes** (`src/engine/restore.rs`): a large diff takes many transactions, and the
+     writes since the snapshot go. So the restore is written into the volume catalog first,
+     in one write with a new generation for the volume; only then its buffered writes are
+     purged and the mappings changed. The note goes when metadb has them on disk, and only
+     then the command returns. An open that finds a note finishes the restore before it looks
+     at the free space and replays the write log. Meanwhile, and after a restore that failed,
+     the volume cannot be opened and the snapshot not be deleted. The catalog is of version 5
+     as long as there is a note, so that an older engine refuses it, and of version 4 again
+     after that. Until 2026-12-31 a crash during a restore lost the volume's writes of up to
+     the last 20 s, or left it half restored.
+   The volume must be **stopped**: the restore is refused if a live handle is open.
 
 ## Onyx-side identity model
 
@@ -117,10 +126,10 @@ semantics, both shipped" above), **not** a root-swap. metadb method
 `restore_volume_to_snapshot(snap_id)` (`metadb/src/db/snapshot.rs`) =
 `flush_with_gate(Forced)` → `diff_with_current` → one transaction of
 `l2p_remap(value.with_seq(0))` / `delete` (chunked at `RESTORE_MAX_OPS_PER_TX=16384`
-for huge diffs). onyx: `MetadbBackend/MetaStore::restore_snapshot` resolve the catalog
-`snapshot_id`; `engine.restore_snapshot` quiesces (reject-if-open + `purge_volume` +
-flusher-idle + `sync_durable`), then restores and bumps `snapshot_restore_ops`. Tests:
-`metadb/tests/db_restore.rs` (7) + `tests/test_engine.rs::full_engine_restore_snapshot_rolls_back`.
+for huge diffs). onyx: `MetaStore::begin_restore` / `finish_restore`, driven by
+`src/engine/restore.rs`. Tests: `metadb/tests/db_restore.rs` (7) + `tests/test_engine.rs`
+(`full_engine_restore_snapshot_rolls_back`, `a_crash_during_a_restore_loses_nothing`,
+`a_crash_does_not_undo_a_restore`).
 
 ## Dashboard surface (track B)
 

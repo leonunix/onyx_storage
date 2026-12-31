@@ -8,14 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::MetaConfig;
 use crate::error::{OnyxError, OnyxResult};
-use crate::types::{VolumeConfig, VolumeUuid};
+use crate::types::{VolumeConfig, VolumeId, VolumeUuid};
 
 pub(super) const CATALOG_FILE: &str = "onyx-volume-catalog.bin";
 // v1: volumes only. v2: adds the snapshot registry (name → metadb SnapshotId).
 // v3: adds the deletions that have begun. v4: adds the UUIDs of the volumes.
-// Older files load with those sets empty and new UUIDs; persist always writes
-// the current version.
+// Older files load with those sets empty and new UUIDs.
 const CATALOG_VERSION: u32 = 4;
+// v5: v4 with the restores that have begun behind it. Only written while there are any: an
+// engine that does not know of them must not open the pool then, and may at any other time.
+const CATALOG_VERSION_RESTORING: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct VolumeCatalogFile {
@@ -81,6 +83,13 @@ pub(crate) enum Deletion {
     Snapshot(u64),
 }
 
+/// A volume that is to be what the snapshot holds, and may be so in parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Restore {
+    pub(super) volume: VolumeOrdinal,
+    pub(super) snapshot: u64,
+}
+
 /// One named snapshot. `(volume, name)` is the user-facing identity; `snapshot_id`
 /// is the metadb `SnapshotId` (u64) the COW primitives operate on.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,6 +110,8 @@ pub(super) struct VolumeCatalog {
     /// A deletion cut short by a crash, an error or a shutdown is finished
     /// after the next open.
     pub(super) deleting: Vec<Deletion>,
+    /// The same for restores. At most one for each volume.
+    pub(super) restoring: Vec<Restore>,
     /// Read from an older version: the UUIDs are new and not written down yet.
     pub(super) upgraded: bool,
 }
@@ -128,6 +139,7 @@ impl VolumeCatalog {
             let volumes = volumes.into_iter();
             volumes.map(|volume| VolumeCatalogEntry::new(volume.ordinal, volume.config)).collect()
         };
+        let mut restoring = Vec::new();
         let (volumes, snapshots, deleting) = match version {
             1 => {
                 let file: VolumeCatalogFileV1 =
@@ -149,10 +161,16 @@ impl VolumeCatalog {
                     bincode::deserialize(bytes).map_err(|e| OnyxError::Config(e.to_string()))?;
                 (file.volumes, file.snapshots, file.deleting)
             }
+            5 => {
+                let file: VolumeCatalogFile;
+                (file, restoring) =
+                    bincode::deserialize(bytes).map_err(|e| OnyxError::Config(e.to_string()))?;
+                (file.volumes, file.snapshots, file.deleting)
+            }
             other => {
                 return Err(OnyxError::Config(format!(
                     "unsupported metadb volume catalog version {}, expected <= {}",
-                    other, CATALOG_VERSION
+                    other, CATALOG_VERSION_RESTORING
                 )));
             }
         };
@@ -170,6 +188,7 @@ impl VolumeCatalog {
             by_id,
             snapshots,
             deleting,
+            restoring,
             upgraded: version < CATALOG_VERSION,
         })
     }
@@ -181,13 +200,19 @@ impl VolumeCatalog {
         volumes.sort_by_key(|entry| entry.ordinal);
         let mut snapshots = self.snapshots.clone();
         snapshots.sort_by(|a, b| (a.vol_ord, a.snapshot_id).cmp(&(b.vol_ord, b.snapshot_id)));
-        let file = VolumeCatalogFile {
+        let mut file = VolumeCatalogFile {
             version: CATALOG_VERSION,
             volumes,
             snapshots,
             deleting: self.deleting.clone(),
         };
-        bincode::serialize(&file).map_err(|e| OnyxError::Config(e.to_string()))
+        let bytes = if self.restoring.is_empty() {
+            bincode::serialize(&file)
+        } else {
+            file.version = CATALOG_VERSION_RESTORING;
+            bincode::serialize(&(file, &self.restoring))
+        };
+        bytes.map_err(|e| OnyxError::Config(e.to_string()))
     }
 
     pub(super) fn persist(&self, path: &Path) -> OnyxResult<()> {
@@ -199,6 +224,20 @@ impl VolumeCatalog {
         self.snapshots
             .iter()
             .find(|s| s.volume == volume && s.name == name)
+    }
+
+    pub(super) fn restore_of(&self, volume: VolumeOrdinal) -> Option<Restore> {
+        self.restoring.iter().copied().find(|restore| restore.volume == volume)
+    }
+
+    /// The write log may still hold writes to the volume, also ones that metadb has. After a
+    /// restore they are over, and nothing in the restored mappings would tell: they have no
+    /// seq that such a write loses against. It loses for being of an older generation.
+    pub(super) fn new_generation(&mut self, id: &VolumeId, created_at: u64) -> OnyxResult<()> {
+        let entry = self.by_id.get_mut(&id.0);
+        let entry = entry.ok_or_else(|| OnyxError::VolumeNotFound(id.0.clone()))?;
+        entry.config.created_at = created_at;
+        Ok(())
     }
 
     /// Forget what a crash between metadb and this catalog left behind: deleted

@@ -35,6 +35,10 @@ use crate::zone::manager::ZoneManager;
 mod deletions;
 mod durability;
 mod lineage;
+mod restore;
+
+#[doc(hidden)]
+pub use restore::{set_test_restore_hook, RestoreStep};
 
 use durability::DurabilityWatermarkHandle;
 use deletions::Deletions;
@@ -56,27 +60,6 @@ const SHARD_MIGRATION_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::
 pub type VolumeAliveFlag = Arc<AtomicBool>;
 
 type LiveHandleRegistry = Vec<(String, Weak<AtomicBool>)>;
-
-/// Keeps a volume in [`OnyxEngine::restoring`].
-struct RestoringVolume<'a> {
-    volumes: &'a Mutex<HashSet<String>>,
-    name: String,
-}
-
-impl<'a> RestoringVolume<'a> {
-    fn begin(volumes: &'a Mutex<HashSet<String>>, name: &str) -> OnyxResult<Self> {
-        if !volumes.lock().unwrap().insert(name.to_string()) {
-            return Err(OnyxError::Config(format!("volume '{name}' is already being restored")));
-        }
-        Ok(Self { volumes, name: name.to_string() })
-    }
-}
-
-impl Drop for RestoringVolume<'_> {
-    fn drop(&mut self) {
-        self.volumes.lock().unwrap().remove(&self.name);
-    }
-}
 
 fn register_live_handle(handles: &mut LiveHandleRegistry, name: &str, alive: &VolumeAliveFlag) {
     handles.retain(|(_, flag)| flag.strong_count() > 0);
@@ -150,8 +133,6 @@ pub struct OnyxEngine {
     /// Entries with dropped handles are cleaned up lazily on subsequent
     /// open_volume/delete_volume calls.
     live_handles: Mutex<LiveHandleRegistry>,
-    /// Volumes that a restore is working on; they cannot be opened.
-    restoring: Mutex<HashSet<String>>,
     lifecycle: Arc<VolumeLifecycleManager>,
     metrics: Arc<EngineMetrics>,
     /// Cold-data cache of per-volume capacity usage, keyed by volume name.
@@ -1102,7 +1083,6 @@ impl OnyxEngine {
         )?);
         let lifecycle = Arc::new(VolumeLifecycleManager::default());
         let metrics = Arc::new(EngineMetrics::default());
-        let generation_clock = Self::seed_generation_clock(&meta)?;
 
         // (no shared deletion state needed — per-handle alive flags are used)
 
@@ -1170,6 +1150,8 @@ impl OnyxEngine {
 
         let io_engine = Self::build_io_engine(device.clone(), &config.storage, metrics.clone())?;
         durability::flush_lv3_before_metadb(&meta, &io_engine);
+        Self::finish_restores(&meta)?;
+        let generation_clock = Self::seed_generation_clock(&meta)?;
 
         // 3. Space allocator
         // The allocator addresses PBAs through the IoEngine's `pba_offset`
@@ -1464,7 +1446,6 @@ impl OnyxEngine {
             read_pool,
             zone_manager: Some(zone_manager),
             live_handles: Mutex::new(Vec::new()),
-            restoring: Mutex::new(HashSet::new()),
             lifecycle,
             metrics,
             heat,
@@ -1526,7 +1507,6 @@ impl OnyxEngine {
             read_pool: None,
             zone_manager: None,
             live_handles: Mutex::new(Vec::new()),
-            restoring: Mutex::new(HashSet::new()),
             lifecycle,
             metrics,
             heat: None,
@@ -1600,16 +1580,14 @@ impl OnyxEngine {
                 tracing::info!(name, "delete_volume: volume not found, nothing to do");
                 return Ok(None);
             };
-            // Before the purge: a refused deletion must not cost a write.
-            self.meta.refuse_if_cloned(&vol_id)?;
-            if let Some(pool) = &self.buffer_pool {
-                pool.purge_volume(name)?;
-            }
             let deletion = self.meta.begin_delete_volume(&vol_id)?;
             self.invalidate_live_handles(name);
             if let Some(pool) = &self.buffer_pool {
                 pool.volume_is_gone(name, volume.created_at);
             }
+            // Not before the volume is gone: neither a refused deletion nor a crash may cost a
+            // write.
+            self.purge_log(name);
             self.metrics.remove_volume_metrics(name);
             self.usage_cache.remove(name);
             self.metrics
@@ -1637,6 +1615,14 @@ impl OnyxEngine {
         let freed_blocks = self.deletions.finish(deletion)?;
         tracing::info!(name, generation, freed_blocks, "volume deleted");
         Ok(freed_blocks)
+    }
+
+    /// Drop what the write log holds of a volume, now that it is of a generation that is over.
+    fn purge_log(&self, volume: &str) {
+        let purged = self.buffer_pool.as_ref().map(|pool| pool.purge_volume(volume));
+        if let Some(Err(error)) = purged {
+            tracing::warn!(volume, %error, "old writes stay in the log until the flusher drops them");
+        }
     }
 
     /// List all volumes.
@@ -1888,86 +1874,6 @@ impl OnyxEngine {
         })
     }
 
-    /// Restore a volume in place to a named snapshot (destructive rollback):
-    /// every write made since the snapshot is discarded. Backed by metadb's
-    /// `restore_volume_to_snapshot` (snapshot→current diff replayed through the
-    /// remap path), which can be run again if it is cut short; the diverged PBAs
-    /// are retired by the drain thread.
-    ///
-    /// The volume must be **stopped** (no live IO handle) — restore rewrites the
-    /// L2P out from under any reader. The engine quiesces residual buffered
-    /// writes and folds the metadb L2P buffer before diffing.
-    pub fn restore_snapshot(&self, volume: &str, snap_name: &str) -> OnyxResult<()> {
-        let one_at_a_time = self.lifecycle.snapshot_lock(volume);
-        let _one_at_a_time = one_at_a_time.lock().unwrap();
-        let vol_id = VolumeId(volume.to_string());
-        // Quiesce so the snapshot→current diff sees fully-settled state: drop any
-        // residual pending buffer entries and drain in-flight flush work for this
-        // volume. metadb's `restore_volume_to_snapshot` does a forced BFG sync
-        // itself (to fold staged commits + the L2P buffer for the diff), so no
-        // onyx-side `sync_durable` is needed here.
-        let (_restoring, generation) = self.lifecycle.with_write_lock(volume, || {
-            // Before the purge: a refused restore must not cost a write.
-            if self.has_active_handle(volume) {
-                return Err(OnyxError::Config(format!(
-                    "cannot restore volume '{volume}' while it is in use: \
-                     start the engine without it, or stop the engine, and try again"
-                )));
-            }
-            let snapshots = self.meta.list_snapshots(Some(volume))?;
-            if !snapshots.iter().any(|snap| snap.name == snap_name) {
-                return Err(OnyxError::Config(format!(
-                    "snapshot '{snap_name}' not found for volume '{volume}'"
-                )));
-            }
-            let generation = self.meta.get_volume(&vol_id)?.map(|volume| volume.created_at);
-            let restoring = RestoringVolume::begin(&self.restoring, volume)?;
-            if let Some(pool) = &self.buffer_pool {
-                pool.purge_volume(volume)?;
-            }
-            Ok((restoring, generation))
-        })?;
-        if let Some(generation) = generation {
-            if let Some(flusher) = self.flusher.lock().unwrap().as_ref() {
-                flusher.wait_volume_generation_idle(
-                    volume,
-                    generation,
-                    std::time::Duration::from_secs(60),
-                );
-            }
-        }
-
-        let stats = self.lifecycle.with_write_lock(volume, || {
-            // The write log may still hold writes made since the snapshot, although
-            // metadb has them, and a crash would bring them back: the restored
-            // mappings have no seq that they lose against. They belong to the old
-            // generation.
-            if let Some(mut volume) = self.meta.get_volume(&vol_id)? {
-                volume.created_at = self.next_volume_generation();
-                self.meta.put_volume(&volume)?;
-            }
-            self.meta.restore_snapshot(&vol_id, snap_name)
-        })?;
-
-        // Restore rewrote the L2P wholesale; drop any cached usage so a read
-        // within the TTL recomputes against the rolled-back state.
-        self.usage_cache.remove(volume);
-        self.metrics
-            .snapshot_restore_ops
-            .fetch_add(1, Ordering::Relaxed);
-        tracing::info!(
-            volume,
-            snapshot = snap_name,
-            lbas_remapped = stats.lbas_remapped,
-            lbas_deleted = stats.lbas_deleted,
-            "volume restored to snapshot"
-        );
-        // The restore remaps dead-listed the diverged PBAs; nudge a checkpoint so
-        // lineage GC surfaces them for the drain thread to retire.
-        let _ = self.meta.request_durable_checkpoint();
-        Ok(())
-    }
-
     /// Whether `name` currently has a live, served IO handle (an `OnyxVolume`
     /// is open). Restore and other L2P-rewriting ops must refuse while true.
     fn has_active_handle(&self, name: &str) -> bool {
@@ -1978,6 +1884,11 @@ impl OnyxEngine {
                     .upgrade()
                     .is_some_and(|flag| flag.load(Ordering::Acquire))
         })
+    }
+
+    /// Whether a restore of the volume has begun and not ended.
+    pub(crate) fn is_being_restored(&self, name: &str) -> bool {
+        self.meta.is_being_restored(&VolumeId(name.to_string()))
     }
 
     /// Open a volume for IO. Requires full engine mode.
@@ -1993,9 +1904,10 @@ impl OnyxEngine {
     ) -> OnyxResult<T> {
         self.lifecycle.with_read_lock(name, || {
             // The restore ends the generation that the handle would write with.
-            if self.restoring.lock().unwrap().contains(name) {
+            if self.is_being_restored(name) {
                 return Err(OnyxError::Config(format!(
-                    "volume '{name}' is being restored to a snapshot, try again when that is done"
+                    "volume '{name}' is being restored to a snapshot, try again when that is \
+                     done; if it has failed, restore the volume again or restart the engine"
                 )));
             }
             let zm = self
@@ -2325,7 +2237,6 @@ impl OnyxEngine {
         Self::apply_metadb_page_pool(config);
         let lifecycle = Arc::new(VolumeLifecycleManager::default());
         let metrics = Arc::new(EngineMetrics::default());
-        let generation_clock = Self::seed_generation_clock(&meta)?;
 
         // Chunklet RAID Pool (opened once; meta + LV3 + LV2 share it) + LV3
         // device. If metadb already opened the pool (meta lives on the meta LD),
@@ -2406,6 +2317,8 @@ impl OnyxEngine {
 
         let io_engine = Self::build_io_engine(device.clone(), &config.storage, metrics.clone())?;
         durability::flush_lv3_before_metadb(&meta, &io_engine);
+        Self::finish_restores(&meta)?;
+        let generation_clock = Self::seed_generation_clock(&meta)?;
 
         // Space allocator
         // The allocator addresses PBAs through the IoEngine's `pba_offset`
@@ -2606,7 +2519,6 @@ impl OnyxEngine {
             read_pool,
             zone_manager: Some(zone_manager),
             live_handles: Mutex::new(Vec::new()),
-            restoring: Mutex::new(HashSet::new()),
             lifecycle,
             metrics,
             heat,

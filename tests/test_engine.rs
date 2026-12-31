@@ -754,12 +754,73 @@ fn a_crash_does_not_undo_a_restore() {
     let restored = first_bytes(&engine, "v", 12);
     assert_eq!(restored, [[0xAA; 8].as_slice(), &[0; 4]].concat());
 
-    // The restore asked for a checkpoint of its own.
-    thread::sleep(Duration::from_secs(1));
+    // What has returned is durable.
     let (crashed, _dir) = crashed_copy(&config);
     assert_eq!(first_bytes(&crashed, "v", 12), restored);
     fill_blocks(&crashed, "v", 2, 0xCC);
     assert_eq!(first_bytes(&crashed, "v", 3), [0xCC, 0xCC, 0xAA]);
+}
+
+/// However far a restore has got when the engine is killed, the volume is as it was, with every
+/// write that has returned, or as in the snapshot. Never in between, and no other volume minds.
+#[test]
+#[serial]
+fn a_crash_during_a_restore_loses_nothing() {
+    use onyx_storage::engine::{set_test_restore_hook, OnyxEngine, RestoreStep};
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    // What is written is in the log alone, however long ago it was flushed.
+    config.meta.checkpoint_interval_ms = 600_000;
+    let engine = OnyxEngine::open(&config).unwrap();
+    for volume in ["restored", "other"] {
+        engine.create_volume(volume, 64 * 4096, CompressionAlgo::None).unwrap();
+        fill_blocks(&engine, volume, 8, 0xAA);
+    }
+    engine.create_snapshot("restored", "s").unwrap();
+    for volume in ["restored", "other"] {
+        fill_blocks(&engine, volume, 12, 0xBB);
+    }
+    let (sender, crashes) = std::sync::mpsc::channel();
+    let hook = {
+        let config = config.clone();
+        move |engine: &OnyxEngine, step: RestoreStep| {
+            sender.send((step, false, files_after_a_crash(&config))).unwrap();
+            if step == RestoreStep::Purged {
+                // Metadata gets there in parts, and any of them may be durable alone.
+                let meta = engine.meta();
+                let volume = VolumeId("restored".into());
+                let then = meta.get_mapping(&volume, Lba(3)).unwrap().unwrap();
+                [0, 1, 9].map(|lba| meta.delete_mapping(&volume, Lba(lba)).unwrap());
+                meta.put_mapping(&volume, Lba(20), &then).unwrap();
+                meta.sync_durable().unwrap();
+                sender.send((step, true, files_after_a_crash(&config))).unwrap();
+            }
+        }
+    };
+    set_test_restore_hook(Some(("restored".into(), Box::new(hook))));
+    engine.restore_snapshot("restored", "s").unwrap();
+    set_test_restore_hook(None);
+
+    let before = [[0xBB; 12].as_slice(), &[0; 9]].concat();
+    let after = [[0xAA; 8].as_slice(), &[0; 13]].concat();
+    assert_eq!(first_bytes(&engine, "restored", 21), after);
+    let crashes: Vec<_> = crashes.iter().collect();
+    let steps: Vec<_> = crashes.iter().map(|(step, half, _)| (*step, *half)).collect();
+    use RestoreStep::*;
+    let all = [(Checked, false), (Begun, false), (Purged, false), (Purged, true), (Restored, false)];
+    assert_eq!(steps, all);
+    for (step, half, (config, _dir)) in crashes {
+        let expected = if step == Checked { &before } else { &after };
+        let crashed = OnyxEngine::open(&config).unwrap();
+        assert_eq!(&first_bytes(&crashed, "restored", 21), expected, "{step:?} {half}");
+        assert_eq!(first_bytes(&crashed, "other", 21), before, "{step:?} {half}");
+        // The next crash is no danger to what is written now.
+        fill_blocks(&crashed, "restored", 2, 0xCC);
+        let (again, _dir) = crashed_copy(&config);
+        let expected = [&[0xCC; 2], &expected[2..]].concat();
+        assert_eq!(first_bytes(&again, "restored", 21), expected, "{step:?} {half}");
+        assert!(crashed.list_snapshots(Some("restored")).unwrap().len() == 1);
+    }
 }
 
 /// A restore ends the volume's generation. A handle that still has it must not come out of
@@ -1898,40 +1959,43 @@ fn stale_handle_stays_dead_across_delete_recreate_delete() {
     assert_eq!(h3.read(0, 4096).unwrap(), vec![0x88; 4096], "H3 must work");
 }
 
+/// Once a volume is deleted, the log need not be told: what it has of it belongs to nobody.
 #[test]
-fn delete_failure_does_not_kill_existing_handle() {
+fn a_volume_is_deleted_also_if_the_log_cannot_drop_its_writes() {
     let (config, _md, _bf, _df) = make_config();
     let engine = OnyxEngine::open(&config).unwrap();
-    let vol_size = 16 * 4096u64;
+    let create = || engine.create_volume("purge-fails", 16 * 4096, CompressionAlgo::None).unwrap();
+    create();
+    let old = engine.open_volume("purge-fails").unwrap();
+    old.write(0, &[0x5A; 8192]).unwrap();
+    install_purge_volume_failpoint("purge-fails");
+    engine.delete_volume("purge-fails").unwrap();
+    clear_purge_volume_failpoint("purge-fails");
+    assert!(old.read(0, 4096).is_err());
 
-    engine
-        .create_volume("vol-delete-fail", vol_size, CompressionAlgo::None)
-        .unwrap();
-    let handle = engine.open_volume("vol-delete-fail").unwrap();
-    let original = vec![0x5A; 4096];
-    handle.write(0, &original).unwrap();
+    create();
+    let new = engine.open_volume("purge-fails").unwrap();
+    new.write(4096, &[0xA5; 4096]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(blocks(&engine, "purge-fails", &[0, 1]), [0, 0xA5]);
+        assert!(wait_for_flush(engine.buffer_pool().unwrap(), 10_000));
+    }
+}
 
-    install_purge_volume_failpoint("vol-delete-fail");
-    let result = engine.delete_volume("vol-delete-fail");
-    clear_purge_volume_failpoint("vol-delete-fail");
-
-    assert!(
-        result.is_err(),
-        "delete should fail via injected purge failure"
-    );
-
-    let read_back = handle.read(0, 4096).unwrap();
-    assert_eq!(
-        read_back, original,
-        "handle must remain usable after failed delete"
-    );
-
-    let reopened = engine.open_volume("vol-delete-fail").unwrap();
-    assert_eq!(
-        reopened.read(0, 4096).unwrap(),
-        original,
-        "volume must still exist after failed delete"
-    );
+/// A deletion that is refused costs nothing, also not what is only in the log.
+#[test]
+fn a_refused_deletion_leaves_the_volume_as_it_is() {
+    let (config, _md, _bf, _df) = make_config();
+    let engine = OnyxEngine::open(&config).unwrap();
+    engine.create_volume("v", 16 * 4096, CompressionAlgo::None).unwrap();
+    let handle = engine.open_volume("v").unwrap();
+    engine.create_snapshot("v", "s").unwrap();
+    engine.clone_snapshot("v", "s", "clone").unwrap();
+    for content in 1..20 {
+        handle.write(0, &[content; 4096]).unwrap();
+        assert!(engine.delete_volume("v").is_err());
+        assert_eq!(handle.read(0, 4096).unwrap(), [content; 4096]);
+    }
 }
 
 /// Prove that old-generation buffer entries are NOT flushed into a recreated

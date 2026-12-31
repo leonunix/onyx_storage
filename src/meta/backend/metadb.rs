@@ -113,7 +113,9 @@ impl CatalogStore {
 }
 
 pub(crate) use catalog::Deletion;
-use catalog::{SnapshotCatalogEntry, VolumeCatalog, VolumeCatalogEntry, CATALOG_FILE};
+use catalog::{
+    Restore, SnapshotCatalogEntry, VolumeCatalog, VolumeCatalogEntry, CATALOG_FILE,
+};
 use checkpoint::AsyncCheckpoint;
 pub(crate) use values::coalesce_free_pbas_to_extents;
 use values::{
@@ -699,14 +701,6 @@ impl MetadbBackend {
     }
 
     /// Clones share the mappings of the volume they come from.
-    pub(crate) fn refuse_if_cloned(&self, id: &VolumeId) -> OnyxResult<()> {
-        let catalog = self.catalog.lock().unwrap();
-        let Some(entry) = catalog.by_id.get(&id.0) else {
-            return Ok(());
-        };
-        self.refuse_if_volume_cloned(&catalog, id, entry.ordinal)
-    }
-
     fn refuse_if_volume_cloned(
         &self,
         catalog: &VolumeCatalog,
@@ -733,6 +727,7 @@ impl MetadbBackend {
         let mut without = catalog.clone();
         without.by_id.remove(&id.0);
         without.snapshots.retain(|s| s.volume != id.0);
+        without.restoring.retain(|restore| restore.volume != ordinal);
         without.deleting.push(deletion);
         self.catalog_store.persist(&without)?;
         *catalog = without;
@@ -750,6 +745,12 @@ impl MetadbBackend {
         let Some(id) = catalog.find_snapshot(&vol_id.0, snap_name).map(|s| s.snapshot_id) else {
             return Ok(None);
         };
+        if catalog.restoring.iter().any(|restore| restore.snapshot == id) {
+            return Err(OnyxError::Config(format!(
+                "volume '{}' is being restored to snapshot '{snap_name}'",
+                vol_id.0
+            )));
+        }
         let clones = self.db.clones_of_snapshot(id);
         if self.rc_authoritative_reclaim() && !clones.is_empty() {
             let what = format!("snapshot '{snap_name}' of volume '{}'", vol_id.0);
@@ -825,6 +826,13 @@ impl MetadbBackend {
             return Err(OnyxError::Config(format!(
                 "snapshot '{}' already exists for volume '{}'",
                 snap_name, vol_id.0
+            )));
+        }
+        if catalog.restore_of(entry.ordinal).is_some() {
+            return Err(OnyxError::Config(format!(
+                "volume '{}' is half-way between two states: restoring it to a snapshot has \
+                 not succeeded yet",
+                vol_id.0
             )));
         }
         Ok((entry.ordinal, entry.config.clone()))
@@ -930,28 +938,68 @@ impl MetadbBackend {
         Ok(new_config)
     }
 
-    pub(crate) fn restore_snapshot(
+    /// See [`MetaStore::begin_restore`](crate::meta::store::MetaStore::begin_restore).
+    pub(crate) fn begin_restore(
         &self,
         vol_id: &VolumeId,
         snap_name: &str,
+        created_at: u64,
+    ) -> OnyxResult<()> {
+        let mut catalog = self.catalog.lock().unwrap();
+        let snapshot = catalog.find_snapshot(&vol_id.0, snap_name).ok_or_else(|| {
+            OnyxError::Config(format!(
+                "snapshot '{}' not found for volume '{}'",
+                snap_name, vol_id.0
+            ))
+        })?;
+        let restore = Restore { volume: snapshot.vol_ord, snapshot: snapshot.snapshot_id };
+        let mut begun = catalog.clone();
+        begun.new_generation(vol_id, created_at)?;
+        begun.restoring.retain(|other| other.volume != restore.volume);
+        begun.restoring.push(restore);
+        self.catalog_store.persist(&begun)?;
+        *catalog = begun;
+        Ok(())
+    }
+
+    /// See [`MetaStore::finish_restore`](crate::meta::store::MetaStore::finish_restore).
+    pub(crate) fn finish_restore(
+        &self,
+        vol_id: &VolumeId,
+        created_at: u64,
+        restored: impl FnOnce(),
     ) -> OnyxResult<SnapshotRestoreStats> {
-        let snapshot_id = {
-            let catalog = self.catalog.lock().unwrap();
-            catalog
-                .find_snapshot(&vol_id.0, snap_name)
-                .ok_or_else(|| {
-                    OnyxError::Config(format!(
-                        "snapshot '{}' not found for volume '{}'",
-                        snap_name, vol_id.0
-                    ))
-                })?
-                .snapshot_id
-        };
-        let report = self.db.restore_volume_to_snapshot(snapshot_id)?;
+        let volume = self.volume_ordinal(vol_id)?;
+        let restore = self.catalog.lock().unwrap().restore_of(volume);
+        let restore = restore.ok_or_else(|| {
+            OnyxError::Config(format!("volume '{}' is not being restored", vol_id.0))
+        })?;
+        let report = self.db.restore_volume_to_snapshot(restore.snapshot)?;
+        // Also if this changed nothing: an earlier attempt may have done so just now.
+        self.sync_durable()?;
+        restored();
+        let mut catalog = self.catalog.lock().unwrap();
+        let mut done = catalog.clone();
+        done.new_generation(vol_id, created_at)?;
+        done.restoring.retain(|other| other.volume != volume);
+        self.catalog_store.persist(&done)?;
+        *catalog = done;
         Ok(SnapshotRestoreStats {
             lbas_remapped: report.lbas_remapped,
             lbas_deleted: report.lbas_deleted,
         })
+    }
+
+    pub(crate) fn unfinished_restores(&self) -> Vec<VolumeId> {
+        let catalog = self.catalog.lock().unwrap();
+        let unfinished = catalog.by_id.values().filter(|v| catalog.restore_of(v.ordinal).is_some());
+        unfinished.map(|volume| volume.config.id.clone()).collect()
+    }
+
+    pub(crate) fn is_being_restored(&self, vol_id: &VolumeId) -> bool {
+        let catalog = self.catalog.lock().unwrap();
+        let volume = catalog.by_id.get(&vol_id.0);
+        volume.is_some_and(|volume| catalog.restore_of(volume.ordinal).is_some())
     }
 
     pub(crate) fn get_mapping(

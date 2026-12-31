@@ -60,6 +60,23 @@ fn volume_catalog_round_trips() {
     assert!(!loaded.upgraded);
 }
 
+/// An engine that does not know of restores must refuse a catalog with one under way, and
+/// read all others.
+#[test]
+fn a_catalog_with_a_restore_under_way_is_of_another_version() {
+    let version = |bytes: &[u8]| u32::from_le_bytes(bytes[..4].try_into().unwrap());
+    let mut catalog = VolumeCatalog { deleting: vec![Deletion::Snapshot(3)], ..Default::default() };
+    let without = catalog.encode().unwrap();
+    assert_eq!(version(&without), 4);
+    catalog.restoring = vec![Restore { volume: 7, snapshot: 9 }, Restore { volume: 8, snapshot: 1 }];
+    let with = catalog.encode().unwrap();
+    assert_eq!(version(&with), 5);
+    let loaded = VolumeCatalog::decode(&with).unwrap();
+    assert_eq!((loaded.restoring, loaded.deleting), (catalog.restoring, catalog.deleting));
+    assert!(!loaded.upgraded);
+    assert!(VolumeCatalog::decode(&without).unwrap().restoring.is_empty());
+}
+
 /// What tells volumes apart stays with a volume, and no other one ever gets it.
 #[test]
 fn a_volume_keeps_its_uuid() {
@@ -84,7 +101,8 @@ fn a_volume_keeps_its_uuid() {
     let first = backend.volume_uuid(&id("v")).unwrap();
     backend.put_volume(&volume(1 << 21)).unwrap();
     backend.create_snapshot(&id("v"), "s", 2).unwrap();
-    backend.restore_snapshot(&id("v"), "s").unwrap();
+    backend.begin_restore(&id("v"), "s", 3).unwrap();
+    backend.finish_restore(&id("v"), 4, || {}).unwrap();
     assert_eq!(backend.volume_uuid(&id("v")).unwrap(), first, "resized and restored");
     backend.clone_snapshot(&id("v"), "s", "clone", 3).unwrap();
     let clone = backend.volume_uuid(&id("clone")).unwrap();
