@@ -649,9 +649,11 @@ impl ZoneManager {
                 append(src)?
             } else {
                 PARTIAL_BLOCK_WRITES.fetch_add(1, Ordering::Relaxed);
-                let mut block = self
-                    .submit_read_with_generation(vol_id, Lba(lba), vol_created_at)?
-                    .unwrap_or_default();
+                let old = match self.buffer_pool.awaits_discard(vol_id, Lba(lba)) {
+                    true => None,
+                    false => self.submit_read_with_generation(vol_id, Lba(lba), vol_created_at)?,
+                };
+                let mut block = old.unwrap_or_default();
                 block.resize(bs, 0);
                 block[offset_in_block..offset_in_block + len].copy_from_slice(src);
                 append(&block)?

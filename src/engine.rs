@@ -3178,6 +3178,70 @@ mod tests {
         engine.shutdown().unwrap();
     }
 
+    /// What is known of a discard in the old one must not be taken for something about the next
+    /// volume with that name.
+    #[test]
+    fn a_new_volume_has_nothing_to_do_with_a_discard_of_the_old_one() {
+        let (_dir, engine) = small_engine();
+        let hold = engine.buffer_pool().unwrap().hold_writes("v");
+        engine.open_volume("v").unwrap().discard(0, 1 << 20).unwrap();
+        hold.release_writes();
+        let (start, lbas) = hold.next_discard().unwrap();
+        engine.zone_manager().unwrap().discard_mappings("v", start, lbas).unwrap();
+        engine.delete_volume("v").unwrap();
+        engine.clone_snapshot("source", "s", "v").unwrap();
+        let clone = engine.open_volume("v").unwrap();
+        clone.write(512, &[8; 512]).unwrap();
+        let mut expected = vec![7; 4096];
+        expected[512..1024].fill(8);
+        assert!(clone.read(0, 4096).unwrap() == expected);
+        assert_eq!(hold.next_discard(), None);
+        drop(hold);
+        engine.shutdown().unwrap();
+    }
+
+    /// Until the discard is done the old data can still be read. A write of a part of a block
+    /// must not keep the rest of it.
+    #[test]
+    fn a_write_of_a_part_brings_nothing_back_from_before_a_discard() {
+        let (_dir, engine) = small_engine();
+        let volume = engine.open_volume("v").unwrap();
+        volume.write(0, &[7; 6 * 4096]).unwrap();
+        let hold = engine.buffer_pool().unwrap().hold_writes("v");
+        volume.discard(4096, 4 * 4096).unwrap();
+        let write = |block: u64, sector: u64| {
+            volume.write(block * 4096 + sector * 512, &[8; 512]).unwrap();
+        };
+        write(0, 1);
+        write(1, 1);
+        write(1, 6);
+        hold.release_writes();
+        // Block 1 is not in it any more.
+        assert_eq!(hold.next_discard(), Some((Lba(2), 3)));
+        write(2, 1);
+        write(2, 6);
+        engine.zone_manager().unwrap().discard_mappings("v", Lba(2), 3).unwrap();
+        write(3, 1);
+        write(3, 6);
+        assert_eq!(hold.next_discard(), None);
+        drop(hold);
+        write(4, 1);
+        write(5, 1);
+        for (block, rest, sectors) in [
+            (0, 7, vec![1]),
+            (1, 0, vec![1, 6]),
+            (2, 0, vec![1, 6]),
+            (3, 0, vec![1, 6]),
+            (4, 0, vec![1]),
+            (5, 7, vec![1]),
+        ] {
+            let mut expected = vec![rest; 4096];
+            sectors.iter().for_each(|sector| expected[sector * 512..][..512].fill(8));
+            assert!(volume.read(block * 4096, 4096).unwrap() == expected, "block {block}");
+        }
+        engine.shutdown().unwrap();
+    }
+
     /// A deletion that comes while a volume gets its device has to find that device.
     #[test]
     fn a_volume_stays_until_its_device_is_registered() {

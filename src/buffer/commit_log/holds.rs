@@ -16,6 +16,8 @@
 //! space back while a write in it is held, and a trim of a whole volume takes minutes. So
 //! the writes do not wait for the discards: what is written after a discard is taken out of
 //! it, and only while a piece of it is under way, writes to that piece wait.
+//! A write of a part of a block must not take the rest of it from the old data then: it would
+//! be there for good ([`WriteBufferPool::awaits_discard`]).
 //!
 //! A crash meanwhile just means that there is no snapshot; the log has all writes. A discard
 //! that was still waiting is lost, which costs space until the next one, but no data.
@@ -139,9 +141,14 @@ impl WriteHolds {
         self.with(vol_id, |hold| hold.newer.overlaps(lba, lba + 1)) == Some(true)
     }
 
-    /// The volume is gone, or gets other contents.
+    /// The volume is gone, or gets other contents. The caller keeps discards of it away, so what
+    /// was under way is done, and the next contents have nothing to do with it.
     pub(super) fn forget_discards(&self, vol_id: &str) {
-        self.change(vol_id, |hold| hold.discards = Ranges::default());
+        self.change(vol_id, |hold| {
+            hold.discards = Ranges::default();
+            hold.under_way = None;
+            hold.newer = Ranges::default();
+        });
     }
 }
 
@@ -182,6 +189,17 @@ impl WriteBufferPool {
 
     pub(crate) fn holds_writes(&self) -> bool {
         self.write_holds.any()
+    }
+
+    /// Whether a discard of this block has returned and is not done yet. What is read of it
+    /// is from before that.
+    pub(crate) fn awaits_discard(&self, vol_id: &str, lba: Lba) -> bool {
+        let (start, end) = (lba.0, lba.0 + 1);
+        let awaits = self.write_holds.with(vol_id, |hold| {
+            let under_way = hold.under_way.is_some_and(|(from, to)| start < to && from < end);
+            hold.discards.overlaps(start, end) || under_way && !hold.newer.overlaps(start, end)
+        });
+        awaits == Some(true)
     }
 
     /// Take over a discard of a volume whose writes are held.

@@ -1010,7 +1010,8 @@ fn a_discard_takes_back_what_the_flusher_has_in_hand() {
 }
 
 /// Writes and discards in quick succession, of contents that repeat, with snapshots now and
-/// then. A block reads as its last write or discard at any time.
+/// then. A block reads as its last write or discard at any time. Some writes are of a part of
+/// a block that is not looked at.
 #[test]
 fn what_was_discarded_stays_away() {
     const THREADS: u64 = 6;
@@ -1053,6 +1054,11 @@ fn what_was_discarded_stays_away() {
                             let waits = before || snapshots.load(Ordering::SeqCst);
                             model[range.clone()].fill(0);
                             vague[range.clone()].fill(waits);
+                        } else if next(3) == 0 {
+                            // What it leaves alone is what the block had, or nothing.
+                            let part = at.0 * 4096 + 2048;
+                            zones.submit_write_partial("v", part, &[9; 512], created_at).unwrap();
+                            vague[range.start] = false;
                         } else {
                             let byte = 1 + next(5) as u8;
                             let data = vec![byte; lbas as usize * 4096];
