@@ -1,10 +1,10 @@
-# The acceptance run: six days on a pool of about 43 TiB. Copy to /etc/onyx-longrun.toml.
+# The acceptance run: days on a pool of about 43 TiB. Copy to /etc/onyx-longrun.toml.
 # `onyx-longrun check-config` says whether it is understood; README.md, what it does.
 
 run_dir = "/var/lib/onyx-longrun"
 model_dir = "/dev/shm/onyx-longrun"
-seed = 20261229
-hours = 144
+seed = 20261231
+hours = 80 # more than before, and it goes on for longer after the next start
 
 [engine]
 program = "/usr/local/bin/onyx-storage"
@@ -15,7 +15,7 @@ unit = "onyx-storage.service"
 kill = 60
 stop = 480
 snapshot = 15
-restore = 180
+restore = 60
 temporary_volume = 30
 damage = 10
 metadata_damage = 240 # the check after it takes a quarter of an hour, with no kills meanwhile
@@ -26,11 +26,11 @@ others_check = 720
 idle = 700
 
 [at_hours]
-audit = [12, 36, 60, 80, 110, 132]
-# The first one after all of LV3 was read once: with a disk gone nothing may be wrong already
-# (`chunklet.scrub_lap_days` of the engine, 1.0).
-disk_removal = [46, 86, 122]
-full = [24, 100]
+audit = [5, 28, 48, 70, 94, 118, 140]
+# Not before all of LV3 was read once since something was damaged that the engine did not know of:
+# with a disk gone nothing may be wrong already (`chunklet.scrub_lap_days` of the engine, 1.0).
+disk_removal = [26, 58, 100, 130]
+full = [12, 40, 66, 110]
 
 [limits]
 snapshots = 3

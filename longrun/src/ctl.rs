@@ -68,12 +68,15 @@ pub fn add(count: &AtomicU64, n: u64) {
     count.fetch_add(n, Relaxed);
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Failure {
     pub id: usize,
     pub unix: u64,
     pub kind: String,
     pub text: String,
+    /// Of the same volume, after this one.
+    pub more: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +100,9 @@ pub struct State {
     pub epochs: u32,
     pub sums: Sums,
     pub failures: Vec<Failure>,
+    /// Volumes and snapshots (`volume@name`) with a failure, and which. Nobody touches them any
+    /// more, so that they can be looked at, and the test goes on with the others.
+    pub aside: BTreeMap<String, usize>,
     pub doing: BTreeMap<String, String>,
     pub recent: Vec<String>,
     pub volumes: Vec<SavedVolume>,
@@ -147,6 +153,8 @@ pub struct Ctl {
     /// Alarms that are no surprise now, until the time.
     pub expected: Mutex<BTreeMap<String, u64>>,
     pub state: Mutex<State>,
+    /// How many there are in the state, to ask without its lock.
+    aside: AtomicUsize,
     events: Mutex<File>,
 }
 
@@ -182,6 +190,7 @@ impl Ctl {
             left: Mutex::default(),
             damaging: Mutex::default(),
             expected: Mutex::default(),
+            aside: AtomicUsize::new(state.aside.len()),
             state: Mutex::new(state),
             events: Mutex::new(events),
         })
@@ -229,6 +238,55 @@ impl Ctl {
         self.line(&format!("[注意] {}", text.as_ref()));
     }
 
+    pub fn is_aside(&self, name: &str) -> bool {
+        self.aside.load(Acquire) > 0 && self.state.lock().unwrap().aside.contains_key(name)
+    }
+
+    /// It has to do with the failure of `other`.
+    pub fn set_aside_with(&self, name: &str, other: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(id) = state.aside.get(other).copied() {
+            state.aside.entry(name.into()).or_insert(id);
+            self.aside.store(state.aside.len(), Release);
+        }
+    }
+
+    /// Those that can be deleted or restored.
+    pub fn snapshots_of(&self, volume: &str) -> Vec<crate::snaps::Snapshot> {
+        let state = self.state.lock().unwrap();
+        let is_aside = |s: &crate::snaps::Snapshot| state.aside.contains_key(&format!("{}@{}", s.volume, s.name));
+        state.snapshots.iter().filter(|s| s.volume == volume && !is_aside(s)).cloned().collect()
+    }
+
+    /// Something is wrong with what is in this volume or snapshot. What else is wrong there is
+    /// most likely the same, and only counted.
+    pub fn failure_in(&self, name: &str, kind: &str, text: impl AsRef<str>, evidence: &[(&str, Vec<u8>)]) {
+        let text = text.as_ref();
+        let known = {
+            let mut state = self.state.lock().unwrap();
+            let next = state.failures.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+            let known = state.aside.get(name).copied();
+            let id = *state.aside.entry(name.into()).or_insert(next);
+            if let Some(failure) = state.failures.iter_mut().find(|f| f.id == id) {
+                failure.more += 1;
+            }
+            self.aside.store(state.aside.len(), Release);
+            known
+        };
+        let Some(id) = known else {
+            self.failure(kind, text, evidence);
+            self.event(format!("{name} 从现在起不再读写,也不删,保持现在的样子;其他的继续"));
+            return;
+        };
+        const MOST: u64 = 16 << 20;
+        let path = self.config.run_dir.join(format!("failures/{id:03}/more.txt"));
+        if let Ok(mut more) = OpenOptions::new().create(true).append(true).open(path) {
+            if more.metadata().is_ok_and(|file| file.len() < MOST) {
+                let _ = writeln!(more, "{} {kind}: {text}", clock(unix_secs(), self.config.tz_hours));
+            }
+        }
+    }
+
     /// Something that must not happen. The evidence is kept in a directory of its own.
     pub fn failure(&self, kind: &str, text: impl AsRef<str>, evidence: &[(&str, Vec<u8>)]) {
         let text = text.as_ref();
@@ -236,7 +294,7 @@ impl Ctl {
             let mut state = self.state.lock().unwrap();
             let id = state.failures.iter().map(|f| f.id).max().unwrap_or(0) + 1;
             let short: String = text.chars().take(2000).collect();
-            state.failures.push(Failure { id, unix: unix_secs(), kind: kind.into(), text: short });
+            state.failures.push(Failure { id, unix: unix_secs(), kind: kind.into(), text: short, more: 0 });
             id
         };
         self.line(&format!("[失败 {id}] {kind}: {text}"));
@@ -383,8 +441,17 @@ impl Ctl {
         None
     }
 
+    /// The volumes that are always there, without those that are set aside.
+    pub fn kept(&self) -> Vec<Arc<Vol>> {
+        let vols = self.vols.read().unwrap();
+        vols.iter().filter(|v| v.is_kept && !self.is_aside(&v.name)).cloned().collect()
+    }
+
     pub fn delete_volume(&self, name: &str) -> bool {
         assert!(name.starts_with(crate::config::PREFIX));
+        if self.is_aside(name) {
+            return false;
+        }
         let is_done = || Ok(!self.engine.volumes()?.iter().any(|v| v.name == name));
         match self.insist(&format!("delete-volume {name}"), is_done) {
             Some(Err(why)) => {
@@ -423,5 +490,46 @@ impl Doing<'_> {
 impl Drop for Doing<'_> {
     fn drop(&mut self) {
         self.ctl.state.lock().unwrap().doing.remove(&self.what);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_that_fails_is_set_aside_and_counts_once() {
+        let dir = std::env::temp_dir().join(format!("longrun-aside-{}", std::process::id()));
+        let settings = format!(
+            "run_dir = '{0}/run'\nmodel_dir = '{0}/models'\nseed = 1\nhours = 1\nvolume = []\n[engine]\nprogram = '/bin/true'\n\
+             config = '{0}/onyx.toml'\nunit = 'none.service'\n[limits]\nfailures = 3\n",
+            dir.display()
+        );
+        let new = || Ctl::new(toml::from_str(&settings).unwrap()).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("onyx.toml"), "[service]\nsocket_path = '/nonexistent'\n").unwrap();
+        let ctl = new();
+        for i in 0..50 {
+            ctl.failure_in("lr-a", "wrong", format!("block {i}"), &[]);
+        }
+        ctl.set_aside_with("lr-b@s", "lr-a");
+        ctl.set_aside_with("lr-c@s", "lr-b");
+        assert!(ctl.is_aside("lr-a") && ctl.is_aside("lr-b@s"));
+        assert!(!ctl.is_aside("lr-c@s") && !ctl.is_aside("lr-b"));
+        assert_eq!((ctl.failures(), ctl.state.lock().unwrap().failures[0].more), (1, 49));
+        let more = fs::read_to_string(dir.join("run/failures/001/more.txt")).unwrap();
+        assert_eq!(more.lines().count(), 49);
+        assert!(!ctl.is_stopping());
+        assert!(!ctl.delete_volume("lr-a"), "it is kept");
+        ctl.failure_in("lr-c", "wrong", "", &[]);
+        drop(ctl);
+
+        // It stays so for the next start.
+        let ctl = new();
+        assert!(ctl.is_aside("lr-a") && ctl.is_aside("lr-c"));
+        assert!(!ctl.is_stopping());
+        ctl.failure("something else", "", &[]);
+        assert!(ctl.is_stopping());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

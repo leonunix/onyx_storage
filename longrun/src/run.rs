@@ -113,10 +113,10 @@ fn cycle(ctl: &Arc<Ctl>, rng: &mut Rng, cycle: Cycle) {
     doing.now("核对重启前最后的写入");
     let before = ctl.counts.sums();
     std::thread::scope(|s| {
-        for vol in vols.iter().filter(|v| !v.is_restoring.load(Acquire)) {
+        for vol in vols.iter().filter(|v| !v.is_restoring.load(Acquire) && !ctl.is_aside(&v.name)) {
             s.spawn(move || {
                 if let Err(e) = vol.recover(ctl, cycle.why, down) {
-                    ctl.failure("引擎重启后卷不对", format!("{e:#}"), &[]);
+                    ctl.failure_in(&vol.name, "引擎重启后卷不对", format!("{e:#}"), &[]);
                 }
             });
         }
@@ -266,9 +266,14 @@ fn watcher(ctl: Arc<Ctl>) {
         };
         // Those of an engine that has gone since are its end.
         let real: Vec<_> = errors.iter().filter(|e| ctl.engine.is_up() && e.epoch == ctl.engine.epoch()).collect();
-        if let Some(first) = real.first() {
+        let mut volumes = std::collections::BTreeMap::<&str, Vec<_>>::new();
+        for error in &real {
+            volumes.entry(&error.volume).or_default().push(error);
+        }
+        for (volume, errors) in volumes {
+            let (first, n) = (errors[0], errors.len());
             let error = std::io::Error::from_raw_os_error(first.errno);
-            ctl.failure("IO 出错", format!("{} {}:{error}。20 秒内共 {} 次,引擎一直在运行", first.volume, first.what, real.len()), &[]);
+            ctl.failure_in(volume, "IO 出错", format!("{volume} {}:{error}。20 秒内共 {n} 次,引擎一直在运行", first.what), &[]);
         }
         let oldest = ctl.vols.read().unwrap().iter().map(|v| (v.oldest_io(), v.name.clone())).max();
         if let Some((secs, name)) = oldest {
@@ -403,7 +408,7 @@ fn volumes(ctl: &Arc<Ctl>) -> Result<Vec<Arc<Vol>>> {
     let saved = ctl.state.lock().unwrap().volumes.clone();
     let model_of = |name: &str| ctl.config.model_dir.join(format!("{name}.model")).exists();
     let mut vols = Vec::new();
-    for config in &ctl.config.volume {
+    for config in ctl.config.volume.iter().filter(|config| !ctl.is_aside(&config.name)) {
         let seed = seed_of(ctl.config.seed, &config.name);
         let old = there.iter().find(|v| v.name == config.name);
         let known = saved.iter().find(|s| s.name == config.name && old.is_some_and(|o| o.uuid == s.uuid));
@@ -432,7 +437,7 @@ fn volumes(ctl: &Arc<Ctl>) -> Result<Vec<Arc<Vol>>> {
 
 fn drop_snapshots(ctl: &Ctl, volume: &str) -> Result<()> {
     let all = ctl.engine.snapshots().map_err(|e| anyhow::anyhow!("{e}"))?;
-    for (_, name) in all.iter().filter(|(v, _)| v == volume) {
+    for (_, name) in all.iter().filter(|(v, n)| v == volume && !ctl.is_aside(&format!("{v}@{n}"))) {
         ctl.engine.command(&format!("snapshot-delete {volume} {name}")).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     Ok(())
@@ -440,7 +445,7 @@ fn drop_snapshots(ctl: &Ctl, volume: &str) -> Result<()> {
 
 fn drop_volumes(ctl: &Ctl, keep: impl Fn(&str) -> bool) -> Result<()> {
     for vol in ctl.engine.volumes().map_err(|e| anyhow::anyhow!("{e}"))? {
-        if vol.name.starts_with(PREFIX) && !keep(&vol.name) {
+        if vol.name.starts_with(PREFIX) && !keep(&vol.name) && !ctl.is_aside(&vol.name) {
             drop_snapshots(ctl, &vol.name)?;
             ctl.delete_volume(&vol.name);
         }
@@ -456,7 +461,8 @@ fn clean(ctl: &Ctl, keep: impl Fn(&str) -> bool) -> Result<()> {
     let known = ctl.state.lock().unwrap().snapshots.clone();
     let is_known = |v: &str, n: &str| known.iter().any(|s| s.volume == v && s.name == n && s.is_exact && s.file.exists());
     let all = ctl.engine.snapshots().map_err(|e| anyhow::anyhow!("{e}"))?;
-    for (volume, name) in all.iter().filter(|(v, n)| v.starts_with(PREFIX) && !is_known(v, n)) {
+    let is_aside = |v: &str, n: &str| ctl.is_aside(v) || ctl.is_aside(&format!("{v}@{n}"));
+    for (volume, name) in all.iter().filter(|(v, n)| v.starts_with(PREFIX) && !is_known(v, n) && !is_aside(v, n)) {
         ctl.engine.command(&format!("snapshot-delete {volume} {name}")).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     ctl.state.lock().unwrap().snapshots.retain(|s| all.iter().any(|(v, n)| *v == s.volume && *n == s.name));
@@ -471,8 +477,9 @@ pub fn run(config: Config) -> Result<()> {
         let is_new = state.started == 0;
         if is_new {
             state.started = unix_secs();
-            state.ends = state.started + (ctl.config.hours * 3600.0) as u64;
         }
+        // It may have been given more time.
+        state.ends = state.started + (ctl.config.hours * 3600.0) as u64;
         state.phase = "running".into();
         is_new
     };
@@ -502,7 +509,7 @@ pub fn run(config: Config) -> Result<()> {
         tasks::others(&ctl);
     }
     let mut files = Vec::new();
-    for config in &ctl.config.files {
+    for config in ctl.config.files.iter().filter(|config| !ctl.is_aside(&config.name)) {
         let one = Files::create(&ctl, config).with_context(|| config.name.clone())?;
         ctl.clients.write().unwrap().push(one.clone());
         files.push(one);
@@ -526,9 +533,10 @@ pub fn run(config: Config) -> Result<()> {
     let every = ctl.config.every.clone();
     for i in 0..2 {
         threads.extend(repeat(&ctl, &format!("snapshots{i}"), every.snapshot * 2.0, |ctl, rng| {
-            let vols: Vec<_> = ctl.vols.read().unwrap().iter().filter(|v| v.is_kept).cloned().collect();
-            let vol = rng.pick(&vols).clone();
-            Round { ctl, rng: Rng::new(rng.next()) }.go(&vol);
+            let vols = ctl.kept();
+            if !vols.is_empty() {
+                Round { ctl, rng: Rng::new(rng.next()) }.go(rng.pick(&vols));
+            }
         }));
     }
     threads.extend(repeat(&ctl, "restore", every.restore, |ctl, rng| {
@@ -538,9 +546,8 @@ pub fn run(config: Config) -> Result<()> {
                 return;
             }
         }
-        let vols: Vec<_> = ctl.vols.read().unwrap().iter().filter(|v| v.is_kept).cloned().collect();
         let has = |vol: &Arc<Vol>| ctl.state.lock().unwrap().snapshots.iter().any(|s| s.volume == vol.name && s.is_exact);
-        let vols: Vec<_> = vols.into_iter().filter(has).collect();
+        let vols: Vec<_> = ctl.kept().into_iter().filter(has).collect();
         if !vols.is_empty() {
             Round { ctl, rng: Rng::new(rng.next()) }.restore(rng.pick(&vols));
         }
@@ -604,10 +611,10 @@ pub fn run(config: Config) -> Result<()> {
 fn finish(ctl: &Arc<Ctl>, vols: &[Arc<Vol>], files: &[Arc<Files>]) {
     let doing = ctl.doing("收尾", "读出所有数据核对");
     let all = |ctl: &Ctl| {
-        for vol in vols {
+        for vol in vols.iter().filter(|vol| !ctl.is_aside(&vol.name)) {
             match vol.check_whole(ctl, 16) {
                 Ok(_) => {}
-                Err(e) => ctl.failure("引擎重启后卷不对", format!("{e:#}"), &[]),
+                Err(e) => ctl.failure_in(&vol.name, "引擎重启后卷不对", format!("{e:#}"), &[]),
             }
             vol.check_between(ctl, 2000);
         }
@@ -628,7 +635,7 @@ fn finish(ctl: &Arc<Ctl>, vols: &[Arc<Vol>], files: &[Arc<Files>]) {
     all(ctl);
     let mut round = Round { ctl, rng };
     let snapshots = ctl.state.lock().unwrap().snapshots.clone();
-    for snapshot in snapshots {
+    for snapshot in snapshots.into_iter().filter(|s| !ctl.is_aside(&s.volume)) {
         if let Some(vol) = vols.iter().find(|v| v.name == snapshot.volume) {
             doing.now(format!("核对快照 {}@{}", snapshot.volume, snapshot.name));
             round.check_again(vol, &snapshot);
@@ -654,7 +661,10 @@ fn finish(ctl: &Arc<Ctl>, vols: &[Arc<Vol>], files: &[Arc<Files>]) {
         }
     }
     let text = format!("开始时空闲 {first:.1} GiB,删掉测试的卷之后 {free:.1} GiB");
-    if free < first - 20.0 {
+    let left: Vec<String> = ctl.state.lock().unwrap().aside.keys().cloned().collect();
+    if !left.is_empty() {
+        ctl.event(format!("{text}。出过错的留着没有删:{}", left.join("、")));
+    } else if free < first - 20.0 {
         ctl.failure("空间没有全部回来", text, &[]);
     } else {
         ctl.event(text);

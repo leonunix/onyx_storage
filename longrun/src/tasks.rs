@@ -86,13 +86,14 @@ pub fn temporary_volume(ctl: &Arc<Ctl>, rng: &mut Rng) {
             }
         };
         let finish = |vol: &Vol| {
-            ctl.delete_volume(&vol.name);
-            let _ = fs::remove_file(vol.model_path(ctl));
+            if ctl.delete_volume(&vol.name) {
+                let _ = fs::remove_file(vol.model_path(ctl));
+            }
         };
         let whole = |what: &str| match vol.check_whole(ctl, 8) {
-            Ok(_) => true,
+            Ok(_) => !ctl.is_aside(&vol.name),
             Err(e) => {
-                ctl.failure("临时卷不对", format!("{what}:{e:#}"), &[]);
+                ctl.failure_in(&vol.name, "临时卷不对", format!("{what}:{e:#}"), &[]);
                 false
             }
         };
@@ -278,8 +279,7 @@ pub fn damage(ctl: &Ctl, rng: &mut Rng) {
     }
     let Ok(_damaging) = ctl.damaging.try_lock() else { return };
     check_what_was_left(ctl);
-    let vols = ctl.vols.read().unwrap().clone();
-    let vols: Vec<_> = vols.into_iter().filter(|v| v.is_kept).collect();
+    let vols = ctl.kept();
     if vols.is_empty() {
         return;
     }
@@ -352,7 +352,7 @@ pub fn damage(ctl: &Ctl, rng: &mut Rng) {
         let before = ctl.failures();
         let n = (unit as u32).max(1);
         if !vol.check(ctl, &mut hand, at, n) {
-            ctl.failure("坏块没有修好", format!("{} 块 {lba}:读出错,{found}", vol.name), &[]);
+            ctl.failure_in(&vol.name, "坏块没有修好", format!("{} 块 {lba}:读出错,{found}", vol.name), &[]);
             continue;
         }
         if ctl.failures() != before {
@@ -376,7 +376,7 @@ pub fn damage(ctl: &Ctl, rng: &mut Rng) {
             add(&ctl.counts.damages_repaired, 1);
         } else {
             let text = format!("{} 块 {lba}:读到的是对的,盘上 5 秒后还是坏的,位置 {which:?},{found}", vol.name);
-            ctl.failure("坏块没有写回", text, &[]);
+            ctl.failure_in(&vol.name, "坏块没有写回", text, &[]);
         }
     }
 }

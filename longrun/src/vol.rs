@@ -478,6 +478,35 @@ impl Vol {
 
     fn report(&self, ctl: &Ctl, hand: &mut Hand, at: u64, had: &[u8], before: &[u32], after: &[u32], wrong: &[usize]) {
         let block = self.block as usize;
+        let list = |word: &dyn Fn(u32) -> String| -> String {
+            let line = |i: &usize| {
+                let lba = self.place(at + *i as u64).0;
+                format!("{lba}: {} -> {} : {}", word(before[*i]), word(after[*i]), self.source.explain(&had[i * block..][..block], lba))
+            };
+            wrong.iter().map(line).collect::<Vec<_>>().join("\n")
+        };
+        let mark = || {
+            for i in wrong {
+                let word = self.model.get(at + *i as u64);
+                if word & STATE == IDLE {
+                    let _ = self.model.words()[(at + *i as u64) as usize].compare_exchange(word, word | BAD, AcqRel, Acquire);
+                }
+            }
+        };
+        let word = |w: u32| {
+            let state = match w & STATE {
+                WRITING => ",正在写",
+                TRIMMING => ",正在 TRIM",
+                BAD => ",已知是坏的",
+                _ => "",
+            };
+            let trimmed = if w & TRIMMED != 0 { "(已 TRIM)" } else { "" };
+            format!("第 {} 版{trimmed}{state}", w & VERSION)
+        };
+        if ctl.is_aside(&self.name) {
+            ctl.failure_in(&self.name, "数据不对", list(&word), &[]);
+            return mark();
+        }
         let first = at + wrong[0] as u64;
         // Is it still so?
         let mut again = Vec::new();
@@ -495,38 +524,19 @@ impl Vol {
         let lba = self.place(first).0;
         let i = wrong[0];
         let found = self.source.explain(&had[i * block..][..block], lba);
-        let word = |w: u32| {
-            let state = match w & STATE {
-                WRITING => ",正在写",
-                TRIMMING => ",正在 TRIM",
-                BAD => ",已知是坏的",
-                _ => "",
-            };
-            let trimmed = if w & TRIMMED != 0 { "(已 TRIM)" } else { "" };
-            format!("第 {} 版{trimmed}{state}", w & VERSION)
-        };
         let text = format!(
             "{} 块 {lba} 起 {} 块里有 {} 块不对。应该是{}(读完时{}),读到的是:{found}。再读三次:{}。引擎第 {} 次启动,本轮从 {} 版起",
             self.name, before.len(), wrong.len(), word(before[i]), word(after[i]), again.join(" / "),
             ctl.engine.epoch(), self.base.load(Acquire),
         );
-        let list: Vec<String> = wrong.iter().map(|i| {
-            let lba = self.place(at + *i as u64).0;
-            format!("{lba}: {} -> {} : {}", word(before[*i]), word(after[*i]), self.source.explain(&had[i * block..][..block], lba))
-        }).collect();
         let place = ctl.engine.ask(&format!("chunklet-find-block {} {}", self.name, lba * block as u64 / 4096), Duration::from_secs(20));
         let place = place.map_or_else(|e| e.to_string(), |lines| lines.join("\n"));
-        ctl.failure("数据不对", text, &[
+        ctl.failure_in(&self.name, "数据不对", text, &[
             ("read.bin", had.to_vec()),
-            ("blocks.txt", list.join("\n").into_bytes()),
+            ("blocks.txt", list(&word).into_bytes()),
             ("place.json", place.into_bytes()),
         ]);
-        for i in wrong {
-            let word = self.model.get(at + *i as u64);
-            if word & STATE == IDLE {
-                let _ = self.model.words()[(at + *i as u64) as usize].compare_exchange(word, word | BAD, AcqRel, Acquire);
-            }
-        }
+        mark();
     }
 
     // The load.
@@ -539,7 +549,7 @@ impl Vol {
                 sleep_ms(2);
                 continue;
             }
-            if !self.gate.enter() {
+            if ctl.is_aside(&self.name) || !self.gate.enter() {
                 // Its files would keep the device from going away.
                 hand.files = None;
                 sleep_ms(5);
@@ -654,7 +664,7 @@ impl Vol {
         let mut at = 0;
         let mut debt = 0.0;
         while !ctl.is_stopping() && !self.ends.load(Acquire) {
-            if !self.gate.enter() {
+            if ctl.is_aside(&self.name) || !self.gate.enter() {
                 hand.files = None;
                 sleep_ms(20);
                 continue;
@@ -727,7 +737,7 @@ impl Vol {
                 return false;
             };
             if buf.iter().any(|b| *b != 0) {
-                ctl.failure("数据不对", format!("{} 偏移 {at} 从没写过,读出来不是零", self.name), &[("read.bin", buf.to_vec())]);
+                ctl.failure_in(&self.name, "数据不对", format!("{} 偏移 {at} 从没写过,读出来不是零", self.name), &[("read.bin", buf.to_vec())]);
             }
         }
         true
@@ -832,7 +842,7 @@ impl Vol {
 
     fn unreadable(&self, ctl: &Ctl, at: u64, n: u32) {
         let place = self.place(at).0;
-        ctl.failure("读不出来", format!("{} 块 {place} 起 {n} 块在引擎重启后读不出来", self.name), &[]);
+        ctl.failure_in(&self.name, "读不出来", format!("{} 块 {place} 起 {n} 块在引擎重启后读不出来", self.name), &[]);
     }
 
     fn for_each(&self, work: &[(u64, u32)], act: impl Fn(&mut Hand, u64, u32) + Sync) {
@@ -911,7 +921,7 @@ impl Vol {
                     self.name, old & VERSION, if old & TRIMMED != 0 { ",已 TRIM" } else { "" },
                     new & VERSION, self.source.explain(data, lba),
                 );
-                ctl.failure("数据不对", text, &[("read.bin", data.to_vec())]);
+                ctl.failure_in(&self.name, "数据不对", text, &[("read.bin", data.to_vec())]);
                 old | BAD
             };
             self.model.set(at + i, settled);
@@ -940,7 +950,7 @@ impl Vol {
                 "{} 块 {lba} 已 TRIM(之前是第 {} 版),引擎重启后读到:{}",
                 self.name, word & VERSION, self.source.explain(data, lba)
             );
-            ctl.failure("数据不对", text, &[("read.bin", data.to_vec())]);
+            ctl.failure_in(&self.name, "数据不对", text, &[("read.bin", data.to_vec())]);
             self.model.set(at + i, word | BAD);
         }
     }

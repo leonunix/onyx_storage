@@ -143,6 +143,9 @@ impl Round<'_> {
         let good = resolve(ctl, vol, &snapshot, &clone, &moment);
         drop(moment);
         if !good {
+            if ctl.is_aside(&clone.name) {
+                ctl.set_aside_with(&format!("{}@{}", vol.name, snapshot.name), &clone.name);
+            }
             self.drop_volume(&clone);
             self.delete(&snapshot);
             return;
@@ -252,7 +255,7 @@ impl Round<'_> {
             }
         };
         let Some(there) = there else {
-            ctl.failure("克隆不见了", format!("{name} 建成之后列表里没有"), &[]);
+            ctl.failure_in(&name, "克隆不见了", format!("{name} 建成之后列表里没有"), &[]);
             return None;
         };
         let mut load = vol.load.clone();
@@ -294,7 +297,7 @@ impl Round<'_> {
         }
         ctl.unregister(clone);
         if let Err(e) = clone.check_whole(ctl, 8) {
-            ctl.failure("克隆不对", format!("{e:#}"), &[]);
+            ctl.failure_in(&clone.name, "克隆不对", format!("{e:#}"), &[]);
         }
     }
 
@@ -305,17 +308,23 @@ impl Round<'_> {
         let Some(clone) = self.clone_of(vol, snapshot, false) else { return false };
         clone.becomes(ctl, &words);
         drop(words);
-        let begin = ctl.failures();
         match clone.check_whole(ctl, 8) {
             Ok(true) => add(&ctl.counts.snapshot_checked, 1),
             Ok(false) => {}
-            Err(e) => ctl.failure("克隆不对", format!("{e:#}"), &[]),
+            Err(e) => ctl.failure_in(&clone.name, "克隆不对", format!("{e:#}"), &[]),
+        }
+        let is_good = !ctl.is_aside(&clone.name);
+        if !is_good {
+            ctl.set_aside_with(&format!("{}@{}", vol.name, snapshot.name), &clone.name);
         }
         self.drop_volume(&clone);
-        ctl.failures() == begin
+        is_good
     }
 
     fn drop_volume(&mut self, vol: &Arc<Vol>) {
+        if self.ctl.is_aside(&vol.name) {
+            return;
+        }
         if self.rng.percent(8) {
             self.ctl.kill_soon(self.rng.below(3000), "正在删克隆");
         }
@@ -325,6 +334,9 @@ impl Round<'_> {
 
     pub fn delete(&self, snapshot: &Snapshot) {
         let ctl = self.ctl;
+        if ctl.is_aside(&snapshot.volume) || ctl.is_aside(&format!("{}@{}", snapshot.volume, snapshot.name)) {
+            return;
+        }
         let is_gone = || Ok(!names(ctl, &snapshot.volume)?.contains(&snapshot.name));
         let command = format!("snapshot-delete {} {}", snapshot.volume, snapshot.name);
         if let Some(Err(why)) = ctl.insist(&command, is_gone) {
@@ -340,8 +352,10 @@ impl Round<'_> {
     fn make_room(&mut self, vol: &Vol) {
         loop {
             let ctl = self.ctl;
-            let have: Vec<Snapshot> =
-                ctl.state.lock().unwrap().snapshots.iter().filter(|s| s.volume == vol.name).cloned().collect();
+            let have = ctl.snapshots_of(&vol.name);
+            if ctl.is_aside(&vol.name) {
+                return;
+            }
             let free = ctl.engine.status().map_or(f64::MAX, |status| status.free_gib());
             let is_short = free < ctl.config.limits.least_free_gib as f64;
             if have.is_empty() || (have.len() < ctl.config.limits.snapshots && !is_short) || ctl.is_stopping() {
@@ -375,8 +389,8 @@ impl Round<'_> {
                 Err(_) => return,
             }
         };
-        let have: Vec<Snapshot> = ctl.state.lock().unwrap().snapshots.iter().filter(|s| s.volume == vol.name && s.is_exact).cloned().collect();
-        if have.is_empty() || !ctl.engine.is_up() {
+        let have: Vec<Snapshot> = ctl.snapshots_of(&vol.name).into_iter().filter(|s| s.is_exact).collect();
+        if have.is_empty() || !ctl.engine.is_up() || ctl.is_aside(&vol.name) {
             return;
         }
         let snapshot = self.rng.pick(&have).clone();
@@ -394,9 +408,9 @@ impl Round<'_> {
         vol.wait_empty(Duration::from_secs(600));
         // The threads let go of the device.
         sleep_ms(200);
-        let is_killed = self.rng.percent(25);
-        if is_killed {
-            ctl.kill_soon(self.rng.below(1500), "正在恢复快照");
+        // Also soon after it is done: from then on it must not be undone.
+        if self.rng.percent(50) {
+            ctl.kill_soon(self.rng.below(2500), "正在恢复快照");
         }
         let command = format!("snapshot-restore {} {}", vol.name, snapshot.name);
         let begin = now();
@@ -409,7 +423,7 @@ impl Round<'_> {
                 ctl.event(format!("卷 {} 恢复到 {} 前的快照 {},用了 {secs:.1} 秒", vol.name, span(unix_secs() - snapshot.taken), snapshot.name));
             }
             Err(Failed::Refused(why)) => {
-                ctl.failure("恢复不成", format!("{}@{}:{why}", vol.name, snapshot.name), &[]);
+                ctl.failure_in(&vol.name, "恢复不成", format!("{}@{}:{why}", vol.name, snapshot.name), &[]);
                 vol.has_new_device();
             }
             Err(Failed::Down) => {
@@ -428,7 +442,7 @@ impl Round<'_> {
                     Some(false) => {
                         ctl.event(format!("恢复快照 {}@{} 的时候引擎没了,重启后是恢复前的样子", vol.name, snapshot.name));
                         if let Err(e) = vol.recover(ctl, Why::Killed, ctl.last_down.load(Acquire)) {
-                            ctl.failure("引擎重启后卷不对", format!("{e:#}"), &[]);
+                            ctl.failure_in(&vol.name, "引擎重启后卷不对", format!("{e:#}"), &[]);
                         }
                     }
                     None => {}
@@ -440,8 +454,13 @@ impl Round<'_> {
             vol.is_restoring.store(false, Release);
             drop(closed);
         }
-        // Look at all of it at once.
-        vol.check_all(ctl, 8);
+        // Look at all of it at once, and also after a crash in the meantime.
+        for _ in 0..5 {
+            if ctl.is_aside(&vol.name) || vol.check_all(ctl, 8) || ctl.is_stopping() {
+                break;
+            }
+            ctl.engine.wait_up(Duration::from_secs(300));
+        }
     }
 }
 
@@ -452,13 +471,15 @@ fn which(ctl: &Ctl, vol: &Vol, then: &[u32]) -> Option<bool> {
     let differ: Vec<u64> = (0..vol.model.len())
         .filter(|at| {
             let (now, then) = (now_words[*at as usize].load(Acquire), then[*at as usize]);
-            now & STATE == IDLE && then & STATE == IDLE && reads_as(now) != reads_as(then)
+            // A TRIM just before the crash can be undone. Then it reads as the snapshot does.
+            let is_open = now & TRIMMED != 0 && now & VERSION == reads_as(then);
+            now & STATE == IDLE && then & STATE == IDLE && reads_as(now) != reads_as(then) && !is_open
         })
         .collect();
     let mut rng = Rng::new(now());
     let (mut like_then, mut like_now) = (Vec::new(), Vec::new());
     let Ok(file) = vol.open(0) else {
-        ctl.failure("读不出来", format!("{} 恢复之后打不开", vol.name), &[]);
+        ctl.failure_in(&vol.name, "读不出来", format!("{} 恢复之后打不开", vol.name), &[]);
         return None;
     };
     let mut buf = Buf::new(4096);
@@ -467,7 +488,7 @@ fn which(ctl: &Ctl, vol: &Vol, then: &[u32]) -> Option<bool> {
         let at = *rng.pick(&differ);
         let lba = vol.place(at).0;
         if std::os::unix::fs::FileExt::read_exact_at(&file, &mut buf[..len], lba * len as u64).is_err() {
-            ctl.failure("读不出来", format!("{} 块 {lba} 恢复之后读不出来", vol.name), &[]);
+            ctl.failure_in(&vol.name, "读不出来", format!("{} 块 {lba} 恢复之后读不出来", vol.name), &[]);
             return None;
         }
         let is = |word: u32| vol.source.is(&buf[..len], lba, reads_as(word));
@@ -483,7 +504,7 @@ fn which(ctl: &Ctl, vol: &Vol, then: &[u32]) -> Option<bool> {
             "{}:恢复到一半。{} 个块是快照的样子(如 {}),{} 个是恢复前的样子(如 {})",
             vol.name, like_then.len(), like_then[0], like_now.len(), like_now[0]
         );
-        ctl.failure("恢复只做了一半", text, &[]);
+        ctl.failure_in(&vol.name, "恢复只做了一半", text, &[]);
         return None;
     }
     Some(!like_then.is_empty())
@@ -538,7 +559,7 @@ fn resolve(ctl: &Ctl, vol: &Vol, snapshot: &Snapshot, clone: &Vol, moment: &Mome
                         sleep_ms(200);
                         tries += usize::from(was_up);
                         if tries > 300 {
-                            ctl.failure("读不出来", format!("克隆 {} 偏移 {from}:{read:?}", clone.name), &[]);
+                            ctl.failure_in(&clone.name, "读不出来", format!("克隆 {} 偏移 {from}:{read:?}", clone.name), &[]);
                             is_bad.store(true, Relaxed);
                             return;
                         }
@@ -563,7 +584,7 @@ fn resolve(ctl: &Ctl, vol: &Vol, snapshot: &Snapshot, clone: &Vol, moment: &Mome
                             if !is_bad.swap(true, Relaxed) {
                                 let place = ctl.engine.ask(&format!("chunklet-find-block {} {lba}", clone.name), Duration::from_secs(20));
                                 let place = place.map_or_else(|e| e.to_string(), |lines| lines.join("\n"));
-                                ctl.failure("快照不对", text, &[("read.bin", data.to_vec()), ("place.json", place.into_bytes())]);
+                                ctl.failure_in(&clone.name, "快照不对", text, &[("read.bin", data.to_vec()), ("place.json", place.into_bytes())]);
                             }
                             return;
                         };
@@ -595,7 +616,7 @@ fn resolve(ctl: &Ctl, vol: &Vol, snapshot: &Snapshot, clone: &Vol, moment: &Mome
             "{}@{}:块 {} 的写入在快照里,块 {} 的不在,可是后者返回之后 {:.3} 毫秒前者才开始",
             snapshot.volume, snapshot.name, last.1, first.1, (last.0 - first.0) as f64 / 1e6
         );
-        ctl.failure("快照不是同一个时刻", text, &[]);
+        ctl.failure_in(&clone.name, "快照不是同一个时刻", text, &[]);
         return false;
     }
     add(&ctl.counts.snapshot_checked, 1);

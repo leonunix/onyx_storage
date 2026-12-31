@@ -69,7 +69,12 @@ fn status(run_dir: &Path, tz: i64) -> Result<()> {
     println!("时间      {} 开始,已经 {},计划到 {}", clock(state.started, tz), span(end.saturating_sub(state.started)), clock(state.ends, tz));
     println!("失败      {} 个,注意 {} 条", state.failures.len(), s.warnings);
     for failure in &state.failures {
-        println!("  [{}] {} {}:{}", failure.id, clock(failure.unix, tz), failure.kind, failure.text);
+        let more = if failure.more > 0 { format!("(同一个卷后来还有 {} 处)", failure.more) } else { String::new() };
+        println!("  [{}] {} {}:{}{more}", failure.id, clock(failure.unix, tz), failure.kind, failure.text);
+    }
+    if !state.aside.is_empty() {
+        let aside: Vec<String> = state.aside.iter().map(|(name, id)| format!("{name}(失败 {id})")).collect();
+        println!("放在一边  {},保持出错时的样子,测试用其他的卷继续", aside.join("、"));
     }
     println!("数据      写 {},读 {},逐块核对 {} 块,TRIM {},所有卷从头到尾读了 {} 遍", tib(s.written), tib(s.read), s.checked, tib(s.trimmed), s.sweeps);
     let starts = (s.kills + s.stops + s.deaths).max(1);

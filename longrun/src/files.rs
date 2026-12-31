@@ -47,6 +47,7 @@ enum Pending {
 }
 
 struct Dir {
+    volume: String,
     path: PathBuf,
     files: BTreeMap<String, Content>,
     pending: Pending,
@@ -241,7 +242,7 @@ impl Dir {
                 let content = self.files[&name].clone();
                 let read = self.read(&path.join(&name))?;
                 if let Err(why) = is_like(&read, &content, source) {
-                    ctl.failure("文件不对", format!("{}: {why}", path.join(&name).display()), &[]);
+                    ctl.failure_in(&self.volume, "文件不对", format!("{}: {why}", path.join(&name).display()), &[]);
                 }
                 add(&ctl.counts.file_checks, 1);
                 content.versions.len() * BLOCK
@@ -392,6 +393,7 @@ impl Files {
         let seed = hash3(ctl.config.seed, unix_secs(), crate::vol::seed_of(3, &config.name));
         let dir = |i: usize| {
             Mutex::new(Dir {
+                volume: config.name.clone(),
                 path: at.join(format!("d{i}")),
                 files: BTreeMap::new(),
                 pending: Pending::Nothing,
@@ -460,7 +462,7 @@ impl Files {
 
     pub fn worker(self: Arc<Self>, ctl: Arc<Ctl>, i: usize) {
         while !ctl.is_stopping() && !self.ends.load(Acquire) {
-            if self.closed.load(Acquire) || self.tokens.load(Relaxed) <= 0 {
+            if self.closed.load(Acquire) || self.tokens.load(Relaxed) <= 0 || ctl.is_aside(&self.config.name) {
                 sleep_ms(5);
                 continue;
             }
@@ -524,8 +526,7 @@ impl Files {
             let is_done = || matches!(self.dirs[i].lock().unwrap().pending, Pending::Nothing);
             self.mount_again(ctl, &format!("{e:#}"), is_done);
         } else {
-            ctl.failure("文件不对", format!("{}: {e:#}", self.config.name), &[]);
-            dir_reset(&self.dirs[i]);
+            ctl.failure_in(&self.config.name, "文件不对", format!("{}: {e:#}", self.config.name), &[]);
         }
     }
 
@@ -556,7 +557,7 @@ impl Files {
             if !ctl.engine.is_up() {
                 return;
             }
-            ctl.failure("文件系统挂不上", format!("{}: {e:#}", self.config.name), &[]);
+            ctl.failure_in(&self.config.name, "文件系统挂不上", format!("{}: {e:#}", self.config.name), &[]);
             self.ends.store(true, Release);
             return;
         }
@@ -573,15 +574,14 @@ impl Files {
                 s.spawn(move || {
                     let result = dir.lock().unwrap().check(ctl, &self.source);
                     if let (Err(e), true) = (result, ctl.engine.is_up()) {
-                        ctl.failure("文件不对", format!("{}: {e:#}", self.config.name), &[]);
-                        dir_reset(dir);
+                        ctl.failure_in(&self.config.name, "文件不对", format!("{}: {e:#}", self.config.name), &[]);
                     }
                 });
             }
         });
     }
 
-    fn check_file_system(&self, ctl: &Ctl, uuid: &str) {
+    fn check_file_system(&self, ctl: &Ctl, volume: &str, uuid: &str) {
         let path = device(uuid).to_string_lossy().into_owned();
         let (program, args): (&str, &[&str]) = match self.config.kind.as_str() {
             "xfs" => ("xfs_repair", &["-n", &path]),
@@ -590,7 +590,7 @@ impl Files {
         match run(Path::new(program), args, Duration::from_secs(3600)) {
             Ok((true, _)) => add(&ctl.counts.file_system_checks, 1),
             Ok((false, text)) if ctl.engine.is_up() => {
-                ctl.failure("文件系统坏了", format!("{} {program} 报告有错", self.config.name), &[("fsck.txt", text.into_bytes())]);
+                ctl.failure_in(volume, "文件系统坏了", format!("{} {program} 报告有错", self.config.name), &[("fsck.txt", text.into_bytes())]);
             }
             Ok(_) => {}
             Err(e) => ctl.warn(format!("{} {program}: {e:#}", self.config.name)),
@@ -602,7 +602,7 @@ impl Files {
         self.closed.store(true, Release);
         self.wait_idle();
         match self.unmount() {
-            Ok(()) => self.check_file_system(ctl, &self.uuid),
+            Ok(()) => self.check_file_system(ctl, &self.config.name, &self.uuid),
             Err(e) => ctl.warn(format!("{}: {e:#}", self.config.name)),
         }
         self.come_back(ctl);
@@ -610,6 +610,9 @@ impl Files {
 
     /// A snapshot of the mounted file system has all that was synced, also in a clone of it.
     pub fn snapshot_round(&self, ctl: &Ctl) -> Result<()> {
+        if ctl.is_aside(&self.config.name) {
+            return Ok(());
+        }
         let n = now();
         let (snapshot, clone) = (format!("s{n}"), format!("lr-f{n}"));
         let _spare = ctl.engine.spare();
@@ -636,6 +639,7 @@ impl Files {
         let mut wrong = None;
         for (i, files) in then.into_iter().enumerate() {
             let mut dir = Dir {
+                volume: clone.clone(),
                 path: at.join(format!("d{i}")),
                 files,
                 pending: Pending::Nothing,
@@ -650,9 +654,12 @@ impl Files {
         }
         unmount(&at)?;
         let _ = fs::remove_dir(&at);
-        self.check_file_system(ctl, &uuid);
+        self.check_file_system(ctl, &clone, &uuid);
         if let Some(wrong) = wrong {
-            ctl.failure("快照里的文件不对", wrong, &[]);
+            ctl.failure_in(&clone, "快照里的文件不对", wrong, &[]);
+        }
+        if ctl.is_aside(&clone) {
+            ctl.set_aside_with(&format!("{}@{snapshot}", self.config.name), &clone);
         } else {
             ctl.event(format!("{} 的快照克隆后挂上,{all} 个文件全部正确", self.config.name));
         }
@@ -666,6 +673,9 @@ impl Files {
 
     /// At the end of the test.
     pub fn finish(&self, ctl: &Ctl) {
+        if ctl.is_aside(&self.config.name) {
+            return self.went_down();
+        }
         // Nobody may have noticed: the writers have ended.
         if self.gave_up.load(Acquire) || ctl.was_full_lately() && is_alive(&self.at).is_err() {
             self.mount_again(ctl, "收尾之前", || false);
@@ -674,7 +684,7 @@ impl Files {
         self.wait_idle();
         self.check_dirs(ctl);
         match self.unmount() {
-            Ok(()) => self.check_file_system(ctl, &self.uuid),
+            Ok(()) => self.check_file_system(ctl, &self.config.name, &self.uuid),
             Err(e) => ctl.warn(format!("{}: {e:#}", self.config.name)),
         }
     }
@@ -686,17 +696,6 @@ impl Files {
     pub fn name(&self) -> &str {
         &self.config.name
     }
-}
-
-/// After a failure: begin again with an empty directory, so that it is reported once.
-fn dir_reset(dir: &Mutex<Dir>) {
-    let mut dir = dir.lock().unwrap();
-    dir.files.clear();
-    dir.pending = Pending::Nothing;
-    dir.counter += 1;
-    let bad = dir.path.with_extension(format!("bad{}", now()));
-    let _ = fs::rename(&dir.path, bad);
-    let _ = fs::create_dir_all(&dir.path);
 }
 
 pub fn unmount(at: &Path) -> Result<()> {
@@ -725,11 +724,11 @@ impl Client for Files {
     }
 
     fn came_back(&self, ctl: &Ctl, _why: Why) {
-        if self.ends.load(Acquire) {
+        if self.ends.load(Acquire) || ctl.is_aside(&self.config.name) {
             return;
         }
         self.come_back(ctl);
-        if unix_secs() % 3 == 0 {
+        if unix_secs() % 3 == 0 && !ctl.is_aside(&self.config.name) {
             self.check_offline(ctl);
         }
     }
