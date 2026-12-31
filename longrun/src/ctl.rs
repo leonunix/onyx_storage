@@ -153,6 +153,8 @@ pub struct Ctl {
     /// Alarms that are no surprise now, until the time.
     pub expected: Mutex<BTreeMap<String, u64>>,
     pub state: Mutex<State>,
+    /// When a slow read or write was reported.
+    last_slow: AtomicU64,
     /// How many there are in the state, to ask without its lock.
     aside: AtomicUsize,
     events: Mutex<File>,
@@ -190,6 +192,7 @@ impl Ctl {
             left: Mutex::default(),
             damaging: Mutex::default(),
             expected: Mutex::default(),
+            last_slow: AtomicU64::new(0),
             aside: AtomicUsize::new(state.aside.len()),
             state: Mutex::new(state),
             events: Mutex::new(events),
@@ -466,10 +469,23 @@ impl Ctl {
         self.vols.read().unwrap().iter().find(|v| v.name == name).cloned()
     }
 
-    pub fn slowest(&self, count: &AtomicU64, ns: u64) {
-        count.fetch_max(ns / 1000, Relaxed);
-        if ns > 5_000_000_000 {
-            add(&self.counts.slow_ios, 1);
+    /// A read or a write of a volume has taken this long.
+    pub fn took(&self, name: &str, is_read: bool, ns: u64) {
+        const SLOW: u64 = 5_000_000_000;
+        let (what, slowest) = match is_read {
+            true => ("读", &self.counts.slowest_read_us),
+            false => ("写", &self.counts.slowest_write_us),
+        };
+        slowest.fetch_max(ns / 1000, Relaxed);
+        if ns <= SLOW {
+            return;
+        }
+        add(&self.counts.slow_ios, 1);
+        // There are many at once. The first says when.
+        let (now, last) = (now(), self.last_slow.load(Relaxed));
+        let is_first = now > last + 60_000_000_000;
+        if is_first && self.last_slow.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+            self.event(format!("{name} 的一次{what}用了 {:.1} 秒", ns as f64 / 1e9));
         }
     }
 }

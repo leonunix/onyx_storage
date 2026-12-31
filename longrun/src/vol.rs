@@ -365,7 +365,7 @@ impl Vol {
                 }
                 add(&ctl.counts.writes, 1);
                 add(&ctl.counts.written, len as u64);
-                ctl.slowest(&ctl.counts.slowest_write_us, acked - issued);
+                ctl.took(&self.name, false, acked - issued);
             }
             Err(e) => {
                 self.note(issued, u64::MAX, at, &versions);
@@ -417,11 +417,9 @@ impl Vol {
     fn failed(&self, ctl: &Ctl, what: &'static str, e: &std::io::Error, retry: Retry) {
         let errno = e.raw_os_error().unwrap_or(-1);
         self.no_space_until.store(now() + 2_000_000_000, Relaxed);
-        if errno == libc::ENOSPC {
+        // The kernel says so too of a device that is gone, when the engine was killed.
+        if errno == libc::ENOSPC && ctl.may_be_full.load(Relaxed) > 0 {
             add(&ctl.counts.no_space, 1);
-            if ctl.may_be_full.load(Relaxed) == 0 {
-                ctl.io_error(&self.name, what, errno);
-            }
         } else {
             ctl.io_error(&self.name, what, errno);
         }
@@ -448,7 +446,7 @@ impl Vol {
         }
         add(&ctl.counts.reads, 1);
         add(&ctl.counts.read, len as u64);
-        ctl.slowest(&ctl.counts.slowest_read_us, done - issued);
+        ctl.took(&self.name, true, done - issued);
         let wrong = self.wrong(&hand.buf[..len], at, &before, &after);
         add(&ctl.counts.checked, u64::from(n));
         if !wrong.is_empty() {
