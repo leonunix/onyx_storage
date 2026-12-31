@@ -1822,7 +1822,8 @@ impl MetadbBackend {
     }
 
     /// Every unit that a volume or a snapshot has in one of `extents`, once, as one of its
-    /// mappings. One scan of all mappings, from up to `threads` threads.
+    /// mappings. One scan of all mappings, from up to `threads` threads. Nothing waits for it: a
+    /// unit that moves to another LBA meanwhile can be missing.
     ///
     /// By the time the caller looks at a unit it can be gone, and its blocks have something else,
     /// unless they were pinned before this call. An error as soon as `is_wanted` says no.
@@ -1847,7 +1848,7 @@ impl MetadbBackend {
             return Ok(Vec::new());
         }
         let units = Mutex::new(HashMap::new());
-        self.db.scan_l2p_reachable_parallel(threads, |value| {
+        self.db.scan_l2p_reachable_now(threads, |value| {
             if !is_wanted() {
                 return Err(onyx_metadb::MetaDbError::Stopped);
             }

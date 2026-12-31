@@ -947,7 +947,8 @@ impl MetaStore {
     }
 
     /// Every unit that a volume or a snapshot has in one of `extents`, once, as one of its
-    /// mappings. One scan of all mappings, from up to `threads` threads.
+    /// mappings. One scan of all mappings, from up to `threads` threads. Nothing waits for it: a
+    /// unit that moves to another LBA meanwhile can be missing.
     ///
     /// By the time the caller looks at a unit it can be gone, and its blocks have something else,
     /// unless they were pinned before this call.
