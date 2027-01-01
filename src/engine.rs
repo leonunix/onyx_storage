@@ -1574,6 +1574,7 @@ impl OnyxEngine {
         name: &str,
         disappeared: impl FnOnce() -> Then,
     ) -> OnyxResult<usize> {
+        self.deletions.wait_for_clones(name, None)?;
         let begun = self.lifecycle.with_write_lock(name, || {
             let vol_id = VolumeId(name.to_string());
             let Some(volume) = self.meta.get_volume(&vol_id)? else {
@@ -1823,6 +1824,7 @@ impl OnyxEngine {
     /// it still held. As with a volume, only the name goes under the volume's
     /// lock, which its reads and writes take too.
     pub fn delete_snapshot(&self, volume: &str, snap_name: &str) -> OnyxResult<usize> {
+        self.deletions.wait_for_clones(volume, Some(snap_name))?;
         let begun = self.lifecycle.with_write_lock(volume, || {
             self.meta
                 .begin_delete_snapshot(&VolumeId(volume.to_string()), snap_name)

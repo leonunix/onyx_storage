@@ -765,6 +765,28 @@ impl MetadbBackend {
         Ok(Some(deletion))
     }
 
+    /// The clones that keep a volume or one of its snapshots from being deleted, if all of
+    /// them are being deleted themselves.
+    pub(crate) fn clones_going(&self, vol_id: &VolumeId, snap_name: Option<&str>) -> Vec<Deletion> {
+        let catalog = self.catalog.lock().unwrap();
+        let clones = if let Some(snap_name) = snap_name {
+            let snapshot = catalog.find_snapshot(&vol_id.0, snap_name);
+            snapshot
+                .filter(|_| self.rc_authoritative_reclaim())
+                .map(|snapshot| self.db.clones_of_snapshot(snapshot.snapshot_id))
+        } else {
+            let volume = catalog.by_id.get(&vol_id.0);
+            volume.map(|volume| self.db.clones_of_volume(volume.ordinal))
+        };
+        let clones = clones.unwrap_or_default().into_iter().map(Deletion::Volume);
+        let clones: Vec<Deletion> = clones.collect();
+        if clones.iter().all(|clone| catalog.deleting.contains(clone)) {
+            clones
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Deletions that have begun and not ended.
     pub(crate) fn unfinished_deletions(&self) -> Vec<Deletion> {
         self.catalog.lock().unwrap().deleting.clone()

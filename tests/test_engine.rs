@@ -1353,6 +1353,58 @@ fn a_volume_works_while_its_snapshot_is_deleted_and_a_shutdown_interrupts_that()
     assert_eq!(vol.read(STRIDE, 4096).unwrap(), [2; 4096]);
 }
 
+/// The user does not see a clone any more that is being deleted, so it must not get in the
+/// way of deleting what it comes from, also after a restart.
+#[test]
+fn deleting_waits_for_clones_that_are_being_deleted() {
+    let (mut config, _md, _bf, _df) = make_config();
+    config.dedup.enabled = false;
+    config.meta.rc_authoritative_reclaim = true;
+    const STRIDE: u64 = 1 << 30;
+    const WRITES: u64 = 100;
+    let mut engine = Arc::new(OnyxEngine::open(&config).unwrap());
+    engine.create_volume("v", WRITES * STRIDE, CompressionAlgo::None).unwrap();
+    for (snapshot, clone) in [("s1", "c1"), ("s2", "c2"), ("s3", "c3")] {
+        engine.create_snapshot("v", snapshot).unwrap();
+        engine.clone_snapshot("v", snapshot, clone).unwrap();
+        let vol = engine.open_volume(clone).unwrap();
+        for i in 0..WRITES {
+            vol.write(i * STRIDE, &[1; 4096]).unwrap();
+        }
+    }
+    assert!(wait_for_flush(&engine.buffer_pool().unwrap(), 20_000));
+    let begin = |engine: &Arc<OnyxEngine>, clone: &'static str| {
+        let deleting = std::thread::spawn({
+            let engine = engine.clone();
+            move || engine.delete_volume(clone)
+        });
+        while engine.list_volumes().unwrap().iter().any(|v| v.id.0 == clone) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!deleting.is_finished(), "over before the snapshot's turn");
+        deleting
+    };
+
+    let deleting = begin(&engine, "c1");
+    engine.delete_snapshot("v", "s1").unwrap();
+    deleting.join().unwrap().unwrap();
+
+    let deleting = begin(&engine, "c2");
+    engine.shutdown().unwrap();
+    assert!(deleting.join().unwrap().is_err());
+    drop(engine);
+    engine = Arc::new(OnyxEngine::open(&config).unwrap());
+    engine.delete_snapshot("v", "s2").unwrap();
+
+    // One that stays is another matter.
+    let why = engine.delete_snapshot("v", "s3").unwrap_err().to_string();
+    assert!(why.contains("'c3'"), "{why}");
+    let deleting = begin(&engine, "c3");
+    engine.delete_volume("v").unwrap();
+    deleting.join().unwrap().unwrap();
+    assert!(engine.list_volumes().unwrap().is_empty());
+}
+
 /// It would replace the generation of a volume that is in use, and what is written with the
 /// old one is dropped.
 #[test]

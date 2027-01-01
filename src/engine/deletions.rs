@@ -1,12 +1,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::affinity::{self, ThreadRole};
 use crate::error::{OnyxError, OnyxResult};
 use crate::meta::backend::metadb::{Deletion, Freed};
 use crate::meta::store::MetaStore;
 use crate::space::pba_lifecycle::PbaLifecycle;
+use crate::types::VolumeId;
 
 /// The slow half of deleting volumes and snapshots: giving up what they hold,
 /// after the user has seen them disappear. On a large volume that takes a while,
@@ -25,6 +27,8 @@ struct Work {
     stop: AtomicBool,
     /// Read-locked by every deletion under way.
     running: RwLock<()>,
+    /// What this run will not get to the end of.
+    failed: Mutex<Vec<Deletion>>,
 }
 
 impl Deletions {
@@ -35,6 +39,7 @@ impl Deletions {
                 pba_lifecycle: pba_lifecycle.cloned(),
                 stop: AtomicBool::new(false),
                 running: RwLock::new(()),
+                failed: Mutex::default(),
             }),
             resumed: Mutex::new(None),
         }
@@ -65,6 +70,26 @@ impl Deletions {
         *self.resumed.lock().unwrap() = Some(thread);
     }
 
+    /// Before a volume or snapshot is deleted. A clone that is being deleted is gone for the
+    /// user, who could do nothing about a refusal because of it. It may take minutes, or go on
+    /// from an earlier run.
+    pub(super) fn wait_for_clones(&self, volume: &str, snapshot: Option<&str>) -> OnyxResult<()> {
+        let volume = VolumeId(volume.to_string());
+        loop {
+            let clones = self.work.meta.clones_going(&volume, snapshot);
+            let failed = |clone| self.work.failed.lock().unwrap().contains(clone);
+            if clones.is_empty() || clones.iter().any(failed) {
+                return Ok(());
+            }
+            if self.work.stop.load(Ordering::Relaxed) {
+                return Err(OnyxError::Config(
+                    "the engine is shutting down; nothing was deleted".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Returns the number of blocks freed.
     pub(super) fn finish(&self, deletion: Deletion) -> OnyxResult<usize> {
         self.work.finish(deletion)
@@ -82,6 +107,14 @@ impl Deletions {
 
 impl Work {
     fn finish(&self, deletion: Deletion) -> OnyxResult<usize> {
+        let done = self.try_finish(deletion);
+        if done.is_err() {
+            self.failed.lock().unwrap().push(deletion);
+        }
+        done
+    }
+
+    fn try_finish(&self, deletion: Deletion) -> OnyxResult<usize> {
         /// To retire blocks takes several times as long as to delete their mappings.
         const RETIRERS: usize = 4;
         let _running = self.running.read().unwrap();

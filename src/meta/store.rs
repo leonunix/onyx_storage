@@ -417,6 +417,12 @@ impl MetaStore {
         self.backend.begin_delete_snapshot(vol_id, snap_name)
     }
 
+    /// The clones that keep a volume or one of its snapshots from being deleted, if all of
+    /// them are being deleted themselves.
+    pub(crate) fn clones_going(&self, vol_id: &VolumeId, snap_name: Option<&str>) -> Vec<Deletion> {
+        self.backend.clones_going(vol_id, snap_name)
+    }
+
     /// Deletions that have begun and not ended.
     pub(crate) fn unfinished_deletions(&self) -> Vec<Deletion> {
         self.backend.unfinished_deletions()
