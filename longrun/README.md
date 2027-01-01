@@ -21,6 +21,8 @@ systemctl stop onyx-longrun                            # 停下;再启动会接�
 
 引擎必须是 systemd 服务(`engine.unit`),并且带 `Restart=on-failure`:被杀掉以后由 systemd 拉起来。
 
+同一台机器上要同时跑第二份(另一个引擎、另一份设置),给它另设 `run_dir`、`model_dir` 和 `mount_dir`;`mount_dir` 相同会拒绝启动。
+
 要多跑几天:把设置里的 `hours` 改大,重启 `onyx-longrun` 就行,时间从测试开始那一刻算。
 
 机器重启后也会自己接着跑。但"应该有什么内容"放在内存里,重启后会丢,这时卷会重新建、从头写;进度、失败记录和总数都保留。

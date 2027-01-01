@@ -1,5 +1,7 @@
 //! The test itself: the volumes, the ends of the engine, and what comes when.
 
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
@@ -460,7 +462,8 @@ fn drop_volumes(ctl: &Ctl, keep: impl Fn(&str) -> bool) -> Result<()> {
 
 /// Volumes of this test that nothing is known of: clones, temporary ones.
 fn clean(ctl: &Ctl, keep: impl Fn(&str) -> bool) -> Result<()> {
-    let _ = run_program(Path::new("sh"), &["-c", "for m in /run/onyx-longrun/*/; do umount \"$m\" 2>/dev/null; done"], Duration::from_secs(300));
+    let mounts = ctl.config.mount_dir.to_string_lossy();
+    let _ = run_program(Path::new("sh"), &["-c", "for m in \"$1\"/*/; do umount \"$m\" 2>/dev/null; done", "sh", &mounts], Duration::from_secs(300));
     drop_volumes(ctl, keep)?;
     // Snapshots of which nobody knows what they should have in them.
     let known = ctl.state.lock().unwrap().snapshots.clone();
@@ -474,7 +477,18 @@ fn clean(ctl: &Ctl, keep: impl Fn(&str) -> bool) -> Result<()> {
     Ok(())
 }
 
+/// A second run with the same directory would take the file systems of the first one away.
+fn lock_mounts(dir: &Path) -> Result<File> {
+    std::fs::create_dir_all(dir)?;
+    let file = File::create(dir.join("lock"))?;
+    // SAFETY: the descriptor is that of `file`.
+    let is_free = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    anyhow::ensure!(is_free, "另一个测试正在用 {},给这一个另设 mount_dir", dir.display());
+    Ok(file)
+}
+
 pub fn run(config: Config) -> Result<()> {
+    let _mounts = lock_mounts(&config.mount_dir)?;
     let ctl = Arc::new(Ctl::new(config)?);
     let is_new = {
         let mut state = ctl.state.lock().unwrap();
@@ -675,4 +689,19 @@ fn finish(ctl: &Arc<Ctl>, vols: &[Arc<Vol>], files: &[Arc<Files>]) {
         ctl.event(text);
     }
     ctl.event(format!("测试结束,失败 {} 个", ctl.failures()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_runs_do_not_share_a_mount_directory() {
+        let dir = std::env::temp_dir().join(format!("onyx-longrun-mounts-{}", std::process::id()));
+        let first = lock_mounts(&dir).unwrap();
+        assert!(lock_mounts(&dir).is_err());
+        drop(first);
+        lock_mounts(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

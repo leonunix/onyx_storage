@@ -389,7 +389,7 @@ impl Files {
             "ext4" => system("mkfs.ext4", &["-F", "-q", "-E", "lazy_itable_init=0,lazy_journal_init=0", &path])?,
             other => bail!("不认识的文件系统 {other}"),
         };
-        let at = PathBuf::from("/run/onyx-longrun").join(&config.name);
+        let at = ctl.config.mount_dir.join(&config.name);
         let seed = hash3(ctl.config.seed, unix_secs(), crate::vol::seed_of(3, &config.name));
         let dir = |i: usize| {
             Mutex::new(Dir {

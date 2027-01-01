@@ -14,6 +14,9 @@ pub struct Config {
     pub run_dir: PathBuf,
     /// What the volumes should have in them. In memory.
     pub model_dir: PathBuf,
+    /// Where the file systems are mounted. Each run on a machine needs one of its own.
+    #[serde(default = "mount_dir")]
+    pub mount_dir: PathBuf,
     pub seed: u64,
     pub hours: f64,
     #[serde(default = "eight")]
@@ -33,6 +36,10 @@ pub struct Config {
     /// Tests that run next to it, again and again: `{seed}` is another number each time.
     #[serde(default)]
     pub side_test: Vec<SideTest>,
+}
+
+fn mount_dir() -> PathBuf {
+    "/run/onyx-longrun".into()
 }
 
 fn eight() -> i64 {
