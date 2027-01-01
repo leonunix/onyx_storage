@@ -490,7 +490,7 @@ impl Files {
                         ctl.io_error(&self.config.name, "文件", errno);
                     }
                     drop(dir);
-                    self.look_again(&ctl, i, is_full);
+                    self.look_again(&ctl, i, is_full.then(|| e.to_string()));
                 }
             }
             if i == 0 && self.config.kind != "xfs" && self.trims_at.load(Relaxed) + 900 < unix_secs() {
@@ -501,8 +501,9 @@ impl Files {
     }
 
     /// Something failed. If that was the engine, the recovery looks at everything. If it was not,
-    /// the file system may still be good: only what was going on is not known.
-    fn look_again(&self, ctl: &Ctl, i: usize, is_full: bool) {
+    /// the file system may still be good: only what was going on is not known. `no_space`: it
+    /// found no space, which also can be why the file system gave up.
+    fn look_again(&self, ctl: &Ctl, i: usize, no_space: Option<String>) {
         let until = now() + 25_000_000_000;
         while now() < until {
             if self.closed.load(Acquire) || ctl.is_stopping() {
@@ -514,18 +515,15 @@ impl Files {
         if self.closed.load(Acquire) || matches!(dir.pending, Pending::Nothing) {
             return;
         }
-        let Err(e) = dir.check(ctl, &self.source) else {
-            self.gave_up.store(false, Release);
-            return;
-        };
-        if !ctl.engine.is_up() {
+        if let Some(why) = no_space {
+            // Not before it was mounted again: a file that could not grow has its new length in
+            // memory, and after the next mount the old one.
+            drop(dir);
+            let is_done = || matches!(self.dirs[i].lock().unwrap().pending, Pending::Nothing);
+            self.mount_again(ctl, &why, is_done);
             return;
         }
-        drop(dir);
-        if is_full {
-            let is_done = || matches!(self.dirs[i].lock().unwrap().pending, Pending::Nothing);
-            self.mount_again(ctl, &format!("{e:#}"), is_done);
-        } else {
+        if let (Err(e), true) = (dir.check(ctl, &self.source), ctl.engine.is_up()) {
             ctl.failure_in(&self.config.name, "文件不对", format!("{}: {e:#}", self.config.name), &[]);
         }
     }
@@ -542,7 +540,7 @@ impl Files {
         if let Err(e) = self.unmount() {
             ctl.warn(format!("{}: {e:#}", self.config.name));
         }
-        ctl.event(format!("{} 因为没有空间停了({why}),重新挂上", self.config.name));
+        ctl.event(format!("{} 没有空间({why}),重新挂上再核对", self.config.name));
         self.come_back(ctl);
     }
 

@@ -686,6 +686,7 @@ fn fill_to_the_end(ctl: &Arc<Ctl>, rng: &mut Rng, name: &str, gib: f64, doing: &
     let pieces: Vec<AtomicU8> = (0..size).map(|_| AtomicU8::new(0)).collect();
     let next = AtomicU64::new(0);
     let refused_since = AtomicU64::new(0);
+    let first_refused = AtomicU64::new(0);
     let ends = AtomicBool::new(false);
     let open = |ctl: &Ctl| loop {
         if ctl.is_stopping() || ends.load(Acquire) {
@@ -722,7 +723,9 @@ fn fill_to_the_end(ctl: &Arc<Ctl>, rng: &mut Rng, name: &str, gib: f64, doing: &
                                 break;
                             }
                             Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
-                                let _ = refused_since.compare_exchange(0, now(), AcqRel, Acquire);
+                                for since in [&refused_since, &first_refused] {
+                                    let _ = since.compare_exchange(0, now(), AcqRel, Acquire);
+                                }
                                 sleep_ms(500);
                             }
                             Err(_) => match open(ctl) {
@@ -737,13 +740,14 @@ fn fill_to_the_end(ctl: &Arc<Ctl>, rng: &mut Rng, name: &str, gib: f64, doing: &
                 }
             });
         }
-        // Full is when nobody got anything in for some minutes.
-        while !ctl.is_stopping() {
+        // Full is when nobody got anything in for some minutes. But what the others discard comes
+        // here, a piece now and then, for hours.
+        let is_over = |since: &AtomicU64, minutes: u64| {
+            let since = since.load(Acquire);
+            since > 0 && now() - since > minutes * 60_000_000_000
+        };
+        while !ctl.is_stopping() && !is_over(&refused_since, 3) && !is_over(&first_refused, 15) {
             sleep_ms(1000);
-            let since = refused_since.load(Acquire);
-            if since > 0 && now() - since > 180_000_000_000 {
-                break;
-            }
         }
         ends.store(true, Release);
     });

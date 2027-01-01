@@ -157,7 +157,12 @@ fn audit(ctl: &Ctl) {
     };
     let run = |args: &[&str], judge: &dyn Fn(&str) -> std::result::Result<String, String>| {
         let begin = now();
-        match ctl.engine.offline(args) {
+        let answer = ctl.engine.offline(args);
+        if let Ok((_, text)) = &answer {
+            let name = format!("audit-{}-{}.txt", unix_secs(), args[0]);
+            let _ = std::fs::write(ctl.config.run_dir.join(name), text);
+        }
+        match answer {
             Ok((is_ok, text)) => match judge(&text) {
                 Ok(what) if is_ok => ctl.event(format!("{}:{what},用了 {}", args[0], span((now() - begin) / 1_000_000_000))),
                 Ok(what) | Err(what) => {
